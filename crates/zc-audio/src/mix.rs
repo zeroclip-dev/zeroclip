@@ -55,6 +55,11 @@ impl AudioSource for MasterMix {
         TrackId::Master
     }
 
+    fn prepare(&mut self) {
+        // Reanchor before any source starts so initial blocks land after `mixed_until`.
+        skip_to(&self.bus, sample_index(zc_win::clock::now() - MIX_LAG));
+    }
+
     fn start(
         &mut self,
         config: &AudioStart,

@@ -131,6 +131,10 @@ pub trait AudioSource: Send {
     /// Which track this source produces.
     fn track(&self) -> TrackId;
 
+    /// Prepares the source before audio sources start (used by the Master mix to
+    /// reanchor its bus before any source writes). Default: no-op.
+    fn prepare(&mut self) {}
+
     /// Starts capturing and encoding into `sink`.
     ///
     /// # Errors

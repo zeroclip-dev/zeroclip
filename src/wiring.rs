@@ -13,8 +13,9 @@
 //! - Per-app audio: each enabled app track → `zc_audio::AppAudioSource`, on track
 //!   `3 + i` for the i-th enabled app, found by its executable's process tree
 //!
-//! Ports are built once at startup, so turning game audio, the mic or an app track on or off
-//! applies at the next launch; push-to-talk ⇄ always-on is live.
+//! Ports are built at startup, and audio ports are rebuilt live via [`audio_ports`] whenever
+//! audio settings change (game audio, mic, app tracks, compressor, device, or mix gains);
+//! push-to-talk ⇄ always-on also flips the gate live.
 //!
 //! Tests don't come through here: they give the engine synthetic sources instead
 //! (`zc_engine::synthetic`).
@@ -25,14 +26,13 @@ use zc_core::media::TrackId;
 use zc_core::mix::{MixBus, MixInput, db_to_gain};
 use zc_core::ports::{AudioSource, SourceError};
 use zc_core::settings::{AppTrack, MicMode, Settings};
-use zc_engine::Ports;
+use zc_engine::{AudioPorts, Ports};
 
-/// Builds the adapters for the current settings.
+/// Builds the audio sources and shared Master mix bus for the current settings.
 ///
 /// The enabled sources share one Master mix bus: the game is input 0 when it is on, the
-/// microphone follows it, and the app tracks come after both. Each source's level in the mix is
-/// set here, so it applies from the next start.
-pub fn ports(settings: &Settings) -> Ports {
+/// microphone follows it, and the app tracks come after both.
+pub fn audio_ports(settings: &Settings) -> AudioPorts {
     let audio = &settings.audio;
     let mic_on = audio.mic != MicMode::Off;
     let game_input = audio.game_audio.then_some(0);
@@ -74,9 +74,7 @@ pub fn ports(settings: &Settings) -> Ports {
             (app.label.clone(), Box::new(source) as Box<dyn AudioSource>)
         })
         .collect();
-    Ports {
-        video: Some(Box::new(zc_video::GpuVideoSource::new())),
-        input: Some(Box::new(zc_input::RawInputSource::new())),
+    AudioPorts {
         game_audio: audio.game_audio.then(|| {
             Box::new(zc_audio::GameAudioSource::new().with_mix(mix_for(game_input)))
                 as Box<dyn AudioSource>
@@ -94,6 +92,20 @@ pub fn ports(settings: &Settings) -> Ports {
         app_audio,
         master_audio: bus
             .map(|bus| Box::new(zc_audio::MasterMix::new(bus)) as Box<dyn AudioSource>),
+    }
+}
+
+/// Builds all platform adapters for the current settings, including live audio rebuild support.
+pub fn ports(settings: &Settings) -> Ports {
+    let audio = audio_ports(settings);
+    Ports {
+        video: Some(Box::new(zc_video::GpuVideoSource::new())),
+        input: Some(Box::new(zc_input::RawInputSource::new())),
+        game_audio: audio.game_audio,
+        mic: audio.mic,
+        app_audio: audio.app_audio,
+        master_audio: audio.master_audio,
+        rebuild_audio: Some(audio_ports),
         seek_penalty: Some(zc_win::drive::seek_penalty),
         lock_memory: Some(pin_memory),
         total_memory: Some(zc_win::memory::total_physical_mib),

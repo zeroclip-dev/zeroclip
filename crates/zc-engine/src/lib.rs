@@ -28,4 +28,4 @@ pub mod recorder;
 pub mod spool;
 pub mod synthetic;
 
-pub use actor::{Engine, EngineConfig, EngineError, EngineHandle, Ports};
+pub use actor::{AudioPorts, Engine, EngineConfig, EngineError, EngineHandle, Ports};

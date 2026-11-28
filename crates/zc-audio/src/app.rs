@@ -44,6 +44,57 @@ impl ResolveTimer {
         self.next = now + self.every;
         true
     }
+
+    /// Starts the cooldown interval from `now`.
+    fn arm(&mut self, now: Hns) {
+        self.next = now + self.every;
+    }
+
+    /// Clears any pending cooldown so the next [`due`](Self::due) fires immediately.
+    fn reset(&mut self) {
+        self.next = Hns::ZERO;
+    }
+}
+
+/// Tracks failed loopback activations so a broken PID backs off for [`RESOLVE_EVERY`], while a
+/// different non-zero PID retries immediately.
+#[derive(Debug)]
+struct PidRetry {
+    failed_pid: u32,
+    timer: ResolveTimer,
+}
+
+impl PidRetry {
+    fn new(every: Hns) -> Self {
+        Self { failed_pid: 0, timer: ResolveTimer::new(every) }
+    }
+
+    /// Whether capture should try activating `pid` at `now`.
+    fn should_try(&mut self, pid: u32, now: Hns) -> bool {
+        if pid == 0 {
+            self.failed_pid = 0;
+            self.timer.reset();
+            return false;
+        }
+        if pid != self.failed_pid {
+            self.failed_pid = 0;
+            self.timer.reset();
+            return true;
+        }
+        self.timer.due(now)
+    }
+
+    /// Records that activating or streaming `pid` failed at `now`, starting the cooldown.
+    fn record_failure(&mut self, pid: u32, now: Hns) {
+        self.failed_pid = pid;
+        self.timer.arm(now);
+    }
+
+    /// Clears any failure backoff after a successful activation.
+    fn record_success(&mut self) {
+        self.failed_pid = 0;
+        self.timer.reset();
+    }
 }
 
 /// Looks up the app's pid every [`RESOLVE_EVERY`] on a helper thread, so the real-time capture
@@ -57,14 +108,16 @@ struct PidWatcher {
 
 impl PidWatcher {
     fn spawn(resolve: Arc<Mutex<PidResolver>>, exe: String) -> Self {
-        let pid = Arc::new(AtomicU32::new(0));
+        // Resolve the initial PID immediately on spawn (already off the caller's thread, after
+        // `ready(Ok(()))`) so capture doesn't wait a full `RESOLVE_EVERY` interval at startup.
+        let initial = resolve_pid(&resolve, &exe).unwrap_or(0);
+        let pid = Arc::new(AtomicU32::new(initial));
         let stop = Arc::new(AtomicBool::new(false));
         let (cell, flag) = (Arc::clone(&pid), Arc::clone(&stop));
         let handle = std::thread::Builder::new()
             .name("zc-app-pid".into())
             .spawn(move || {
                 while !flag.load(Ordering::Acquire) {
-                    cell.store(resolve_pid(&resolve, &exe).unwrap_or(0), Ordering::Relaxed);
                     // Sliced, so a stop doesn't wait out the whole interval.
                     for _ in 0..20 {
                         if flag.load(Ordering::Acquire) {
@@ -72,6 +125,10 @@ impl PidWatcher {
                         }
                         std::thread::sleep(std::time::Duration::from_millis(100));
                     }
+                    if flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    cell.store(resolve_pid(&resolve, &exe).unwrap_or(0), Ordering::Relaxed);
                 }
             })
             .ok();
@@ -186,34 +243,37 @@ impl AudioSource for AppAudioSource {
             };
             let _mmcss = Mmcss::join();
             let format = pcm16_format(config.sample_rate, config.channels);
-            let mut timer = ResolveTimer::new(RESOLVE_EVERY);
+            let mut retry = PidRetry::new(RESOLVE_EVERY);
             let watcher = PidWatcher::spawn(resolve, exe.clone());
             // The pid being captured (0: none) and its stream.
             let (mut current, mut stream) = (0u32, None::<Stream>);
             // Set once process loopback turns out to be unsupported: nothing more to try.
             let mut unsupported = false;
             while !stop.load(Ordering::Acquire) {
-                if !unsupported && timer.due(zc_win::clock::now()) {
+                if !unsupported {
                     let pid = watcher.pid();
                     if pid != current {
                         stream = None;
-                        current = pid;
-                        if pid != 0 {
+                        current = 0;
+                        if retry.should_try(pid, zc_win::clock::now()) {
                             match loopback::activate(pid)
                                 .and_then(|c| Stream::start(c, true, &format))
                             {
                                 Ok(s) => {
                                     tracing::info!(%exe, pid, "capturing app audio");
                                     stream = Some(s);
+                                    current = pid;
+                                    retry.record_success();
                                 }
                                 Err(SourceError::Unsupported(e)) => {
                                     tracing::info!(%e, "per-app audio not recorded on this system");
                                     unsupported = true;
                                 }
-                                // `current` back to 0, so the next tick tries again.
+                                // `current` stays 0, so `retry` backs off for this PID while
+                                // allowing an immediate attempt if a different PID appears.
                                 Err(e) => {
                                     tracing::warn!(%exe, pid, %e, "can't capture this app's audio");
-                                    current = 0;
+                                    retry.record_failure(pid, zc_win::clock::now());
                                 }
                             }
                         }
@@ -233,10 +293,12 @@ impl AudioSource for AppAudioSource {
                             }
                             encode.push(pcm, frames, qpc, &*sink)
                         }) {
-                            // Drop the stream and retry on the next tick.
+                            // Drop the stream and back off before retrying this PID.
                             tracing::warn!(%exe, %e, "app audio capture stopped");
+                            let failed_pid = current;
                             stream = None;
                             current = 0;
+                            retry.record_failure(failed_pid, zc_win::clock::now());
                         }
                     }
                     None => std::thread::sleep(std::time::Duration::from_millis(100)),
@@ -276,5 +338,33 @@ mod tests {
         assert!(timer.due(s(12)), "2 s after the first");
         assert!(timer.due(s(30)), "a long pause fires once");
         assert!(!timer.due(s(30)), "and does not catch up");
+    }
+
+    #[test]
+    fn pid_watcher_resolves_initial_pid_immediately() {
+        let resolve: Arc<Mutex<PidResolver>> =
+            Arc::new(Mutex::new(Box::new(|exe| (exe == "Discord.exe").then_some(4242))));
+        let watcher = PidWatcher::spawn(resolve, "Discord.exe".into());
+        assert_eq!(watcher.pid(), 4242);
+    }
+
+    #[test]
+    fn pid_retry_backs_off_same_pid_and_bypasses_for_new_pid() {
+        let s = Hns::from_secs;
+        let mut retry = PidRetry::new(Hns::from_secs(2));
+
+        assert!(!retry.should_try(0, s(10)), "pid 0 is never activated");
+        assert!(retry.should_try(100, s(10)), "first attempt for pid 100 runs immediately");
+        retry.record_failure(100, s(10));
+
+        assert!(!retry.should_try(100, s(11)), "same pid backs off during cooldown");
+        assert!(retry.should_try(200, s(11)), "new pid bypasses cooldown immediately");
+
+        retry.record_failure(200, s(11));
+        assert!(!retry.should_try(200, s(12)), "new failed pid uses its own cooldown");
+        assert!(retry.should_try(200, s(13)), "same pid retries once cooldown expires");
+
+        retry.record_success();
+        assert!(retry.should_try(200, s(13)), "success clears cooldown");
     }
 }

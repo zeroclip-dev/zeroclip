@@ -5,7 +5,7 @@ use std::time::Duration;
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::{
     AUDCLNT_E_DEVICE_INVALIDATED, DEVICE_STATE_ACTIVE, IAudioClient, IMMDevice,
-    IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eCommunications,
+    IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eCommunications, eConsole,
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ};
 use windows_core::HSTRING;
@@ -24,9 +24,10 @@ use crate::capture::{Encode, Mmcss, Stream, Worker, pcm16_format};
 
 /// Audio track 3: the microphone, gated by push-to-talk.
 ///
-/// The chosen capture device, or the default *communications* one (the headset
-/// mic, usually), in shared mode. The communications role is the one voice apps use, so
-/// it is the mic the user expects, and the endpoint comes from
+/// The chosen capture device, or the system default recording device (`eConsole` first, falling
+/// back to `eCommunications` if no console endpoint is set), in shared mode. Checking `eConsole`
+/// first picks the user's primary Windows Default recording device rather than a secondary
+/// headset/webcam communications mic, and the endpoint comes from
 /// [`IMMDeviceEnumerator::GetDefaultAudioEndpoint`](https://learn.microsoft.com/en-us/windows/win32/api/mmdeviceapi/nf-mmdeviceapi-immdeviceenumerator-getdefaultaudioendpoint)
 /// with [`ERole`](https://learn.microsoft.com/en-us/windows/win32/api/mmdeviceapi/ne-mmdeviceapi-erole).
 /// Device selection goes through the [MMDevice API](https://learn.microsoft.com/en-us/windows/win32/coreaudio/mmdevice-api). A closed gate writes silence, so the track keeps its length and
@@ -142,8 +143,9 @@ fn enumerate() -> Result<Vec<MicDevice>, SourceError> {
     Ok(found)
 }
 
-/// Opens the chosen endpoint, or the default communications one. The endpoint is
-/// activated as an [`IAudioClient`](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nn-audioclient-iaudioclient)
+/// Opens the chosen endpoint, or the default recording one (`eConsole` first, falling back to
+/// `eCommunications`). The endpoint is activated as an
+/// [`IAudioClient`](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nn-audioclient-iaudioclient)
 /// with [`IMMDevice::Activate`](https://learn.microsoft.com/en-us/windows/win32/api/mmdeviceapi/nf-mmdeviceapi-immdevice-activate).
 /// A chosen device that is unplugged is reported as unavailable rather than replaced.
 fn open_mic(config: &AudioStart, chosen: Option<&str>) -> Result<Stream, SourceError> {
@@ -156,7 +158,8 @@ fn open_mic(config: &AudioStart, chosen: Option<&str>) -> Result<Stream, SourceE
                 SourceError::Unsupported("the chosen microphone isn't connected".into())
             })?,
             None => devices
-                .GetDefaultAudioEndpoint(eCapture, eCommunications)
+                .GetDefaultAudioEndpoint(eCapture, eConsole)
+                .or_else(|_| devices.GetDefaultAudioEndpoint(eCapture, eCommunications))
                 .map_err(|_| SourceError::Unsupported("no microphone".into()))?,
         };
         device.Activate(CLSCTX_ALL, None).context("IMMDevice::Activate")?

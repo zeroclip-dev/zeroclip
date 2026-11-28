@@ -35,6 +35,30 @@ use crate::output::{self, OutputConfig};
 use crate::recorder::{Copied, Recorder, RecorderStats};
 use crate::spool;
 
+/// Rebuilt audio adapters returned by [`Ports::rebuild_audio`].
+#[derive(Default)]
+pub struct AudioPorts {
+    /// Game audio loopback (`zc-audio`).
+    pub game_audio: Option<Box<dyn AudioSource>>,
+    /// Microphone (`zc-audio`).
+    pub mic: Option<Box<dyn AudioSource>>,
+    /// Per-app audio tracks (`zc-audio`), one per enabled `AppTrack` in settings order.
+    pub app_audio: Vec<(String, Box<dyn AudioSource>)>,
+    /// The Master mix, track 1 (`zc-audio`).
+    pub master_audio: Option<Box<dyn AudioSource>>,
+}
+
+impl fmt::Debug for AudioPorts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AudioPorts")
+            .field("game_audio", &self.game_audio.is_some())
+            .field("mic", &self.mic.is_some())
+            .field("app_audio", &self.app_audio.len())
+            .field("master_audio", &self.master_audio.is_some())
+            .finish()
+    }
+}
+
 /// The platform adapters the engine drives. Every one is optional: the app runs,
 /// and the UI works, before the phase that delivers a given adapter lands.
 #[derive(Default)]
@@ -51,6 +75,9 @@ pub struct Ports {
     /// The Master mix, track 1 (`zc-audio`). Starts after the sources above, and only if
     /// one of them started.
     pub master_audio: Option<Box<dyn AudioSource>>,
+    /// Rebuilds the audio sources and Master mix when audio settings change. `None` keeps the
+    /// initial adapters (used by synthetic tests).
+    pub rebuild_audio: Option<fn(&Settings) -> AudioPorts>,
     /// Raw Input hotkeys + foreground tracking (`zc-input`, Phase 2).
     pub input: Option<Box<dyn InputSource>>,
     /// Drive-type probe for the output folder (`zc-win`). Without it the drive is
@@ -71,6 +98,7 @@ impl fmt::Debug for Ports {
             .field("mic", &self.mic.is_some())
             .field("app_audio", &self.app_audio.len())
             .field("master_audio", &self.master_audio.is_some())
+            .field("rebuild_audio", &self.rebuild_audio.is_some())
             .field("input", &self.input.is_some())
             .field("seek_penalty", &self.seek_penalty.is_some())
             .field("lock_memory", &self.lock_memory.is_some())
@@ -1318,6 +1346,10 @@ impl Actor {
         let health = self.health_emitter();
         let sink: SharedSink = self.recorder.clone();
         let gate_open = self.settings.audio.mic == MicMode::AlwaysOn;
+        // Reanchor the Master mix bus before any source starts so initial blocks land in place.
+        if let Some(master) = self.ports.master_audio.as_mut() {
+            master.prepare();
+        }
         let mut errors = Vec::new();
         let mut tracks = Vec::new();
         if self.settings.audio.game_audio
@@ -1537,6 +1569,26 @@ impl Actor {
         self.status.mic = self.mic_state();
     }
 
+    /// Rebuilds the audio adapters for the current settings, preserving the tracked game's PID.
+    fn rebuild_audio_ports(&mut self) {
+        let Some(rebuild) = self.ports.rebuild_audio else {
+            return;
+        };
+        if self.audio_running {
+            self.stop_audio();
+        }
+        let audio = rebuild(&self.settings);
+        self.ports.game_audio = audio.game_audio;
+        self.ports.mic = audio.mic;
+        self.ports.app_audio = audio.app_audio;
+        self.ports.master_audio = audio.master_audio;
+        if let (Some(tracked), Some(game_audio)) =
+            (self.tracked.as_ref(), self.ports.game_audio.as_mut())
+        {
+            game_audio.set_target_process(Some(tracked.pid));
+        }
+    }
+
     /// Restarts running audio sources after an audio setting changed.
     fn restart_audio(&mut self, clear_buffer: bool) {
         tracing::info!("audio settings changed; restarting audio sources");
@@ -1547,6 +1599,7 @@ impl Actor {
             ));
         }
         self.stop_audio();
+        self.rebuild_audio_ports();
         if clear_buffer {
             self.recorder.clear();
         }
@@ -1634,9 +1687,12 @@ impl Actor {
                 }
                 if audio_restart {
                     if video_restarted && self.status.capturing {
+                        self.rebuild_audio_ports();
                         self.start_audio();
                     } else if self.audio_running {
                         self.restart_audio(true);
+                    } else {
+                        self.rebuild_audio_ports();
                     }
                 }
                 let dir = resolve_output_dir(
@@ -3956,6 +4012,109 @@ mod tests {
         assert_eq!(game.starts.lock().unwrap().len(), 2, "game audio stayed stopped");
         assert_eq!(mic.starts.lock().unwrap().len(), 3, "mic restarted");
         assert_eq!(game.stops.load(Ordering::Relaxed), 2);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn rebuild_audio_runs_when_running_and_idle_and_preserves_game_pid() {
+        static REBUILDS: AtomicUsize = AtomicUsize::new(0);
+        static REBUILT_PIDS: Mutex<Vec<Option<u32>>> = Mutex::new(Vec::new());
+
+        #[derive(Clone)]
+        struct RebuiltGame;
+        impl AudioSource for RebuiltGame {
+            fn track(&self) -> TrackId {
+                TrackId::GameAudio
+            }
+            fn start(
+                &mut self,
+                _: &AudioStart,
+                _: SharedSink,
+                _: Emit<HealthEvent>,
+            ) -> Result<(), SourceError> {
+                Ok(())
+            }
+            fn stop(&mut self) {}
+            fn set_target_process(&mut self, pid: Option<u32>) {
+                REBUILT_PIDS.lock().unwrap().push(pid);
+            }
+        }
+
+        fn rebuild(_: &Settings) -> AudioPorts {
+            REBUILDS.fetch_add(1, Ordering::Relaxed);
+            AudioPorts { game_audio: Some(Box::new(RebuiltGame)), ..AudioPorts::default() }
+        }
+
+        // Idle Game mode (not capturing, audio not running): rebuild_audio still runs so the
+        // next game focus starts with the new audio settings.
+        let mut settings = Settings::default();
+        settings.profiles.games.iter_mut().for_each(|g| g.session_recording = false);
+        let input = FakeInput::default();
+        let ports = Ports {
+            input: Some(Box::new(input.clone())),
+            video: Some(Box::new(FakeVideo { fail: false, targets: Arc::default() })),
+            game_audio: Some(Box::new(FakeAudio::default())),
+            rebuild_audio: Some(rebuild),
+            ..Ports::default()
+        };
+        let (engine, _) = spawn_in(settings.clone(), ports);
+        wait_for(&engine, |e| matches!(e, EngineEvent::Status(_)));
+
+        settings.audio.bitrate_kbps = 128;
+        engine.send(Command::ApplySettings(Box::new(settings.clone()))).unwrap();
+        wait_for(&engine, |e| matches!(e, EngineEvent::Status(_)));
+        assert_eq!(REBUILDS.load(Ordering::Relaxed), 1, "rebuilt while idle");
+
+        // Now focus a profiled game so `tracked` is Some(42) and audio is running.
+        let emit = input.0.lock().unwrap().clone().expect("input started");
+        emit(OsEvent::Foreground { pid: 42, hwnd: 100, exe: CS2.into(), fullscreen: false });
+        wait_for_focus(&engine, CS2, true);
+
+        // Changing audio settings while running rebuilds again and re-applies pid 42.
+        settings.audio.bitrate_kbps = 256;
+        engine.send(Command::ApplySettings(Box::new(settings))).unwrap();
+        wait_for(&engine, |e| matches!(e, EngineEvent::Status(_)));
+        assert_eq!(REBUILDS.load(Ordering::Relaxed), 2, "rebuilt while running");
+        assert!(
+            REBUILT_PIDS.lock().unwrap().contains(&Some(42)),
+            "rebuilt game_audio got tracked game pid"
+        );
+        engine.shutdown();
+    }
+
+    #[test]
+    fn start_audio_calls_master_prepare_before_source_start() {
+        static EVENTS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+        struct OrderedSource(TrackId, &'static str);
+        impl AudioSource for OrderedSource {
+            fn track(&self) -> TrackId {
+                self.0
+            }
+            fn prepare(&mut self) {
+                EVENTS.lock().unwrap().push("master.prepare");
+            }
+            fn start(
+                &mut self,
+                _: &AudioStart,
+                _: SharedSink,
+                _: Emit<HealthEvent>,
+            ) -> Result<(), SourceError> {
+                EVENTS.lock().unwrap().push(self.1);
+                Ok(())
+            }
+            fn stop(&mut self) {}
+        }
+
+        let ports = Ports {
+            game_audio: Some(Box::new(OrderedSource(TrackId::GameAudio, "game.start"))),
+            master_audio: Some(Box::new(OrderedSource(TrackId::Master, "master.start"))),
+            ..Ports::default()
+        };
+        let (engine, _) = spawn_in(screen_settings(), ports);
+        wait_for(&engine, |e| matches!(e, EngineEvent::Status(_)));
+        let events = EVENTS.lock().unwrap().clone();
+        assert_eq!(events, vec!["master.prepare", "game.start", "master.start"]);
         engine.shutdown();
     }
 
