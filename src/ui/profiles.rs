@@ -2,7 +2,8 @@
 //! session, per game. Edits go to `app.draft`; the save bar at the bottom writes them.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -17,16 +18,14 @@ use zc_core::Hns;
 use zc_core::profile::{GameProfile, ProfileSet, clamp_window, exe_name};
 use zc_core::settings::{DvrStorage, MAX_APP_TRACKS};
 
-use super::components::button::{
-    button, button_danger, button_ghost, button_primary, button_primary_if,
-};
+use super::components::button::{button, button_danger, button_ghost, button_primary};
 use super::components::exe_icon;
 use super::components::labeled_toggle::labeled_toggle;
 use super::components::open_apps::{
     has_live_track, live_tracks, same_exe, set_audio_track, set_game_profile, track_slot_free,
 };
+use super::components::save_bar::{SAVED_NOTICE_DURATION, SaveBarProps, save_bar};
 use super::components::slider::{SliderState, slider};
-use super::components::status_dot::status_dot;
 use super::components::text_field::text_field;
 use super::icons::icon;
 use super::settings::Draft;
@@ -45,8 +44,6 @@ const PAGE_MAX_W: f32 = 920.0;
 const WIDE_MIN_W: f32 = 760.0;
 /// Show the profile filter input once at least this many per-game overrides exist.
 const FILTER_THRESHOLD: usize = 4;
-/// How long the inline "Changes saved" confirmation remains visible in the save bar.
-const SAVED_NOTICE_DURATION: Duration = Duration::from_millis(2_500);
 
 /// Buffer lengths offered by the dropdown, in seconds.
 const PRESETS: [u32; 7] = [30, 60, 120, 300, 600, 900, 1_800];
@@ -128,6 +125,10 @@ pub struct ProfilesView {
     /// When each executable's icon was last looked for, so a game that isn't running isn't
     /// searched for on every frame.
     icon_tried: HashMap<String, Instant>,
+    /// Cached icon PNG paths confirmed present on disk.
+    icon_ready: HashSet<PathBuf>,
+    /// Executables currently being probed/captured in the background.
+    icon_in_flight: HashSet<String>,
 }
 
 impl ProfilesView {
@@ -157,6 +158,8 @@ impl ProfilesView {
             saved_notice_at: None,
             pending_scroll_to_new: false,
             icon_tried: HashMap::new(),
+            icon_ready: HashSet::new(),
+            icon_in_flight: HashSet::new(),
         }
     }
 
@@ -1700,13 +1703,17 @@ impl Render for ProfilesView {
                     .children(scroll_items),
             )
             .child(save_bar(
-                dirty,
-                summary,
-                saved_recently,
-                profile_problems.len(),
-                bar_problems,
-                pad_x,
-                cx,
+                SaveBarProps {
+                    dirty,
+                    summary: summary.map(Into::into),
+                    saved_recently,
+                    issue_count: profile_problems.len(),
+                    problems: bar_problems,
+                    pad_x,
+                    max_width: Some(PAGE_MAX_W),
+                },
+                cx.listener(|this, _, window, cx| this.save_changes(window, cx)),
+                cx.listener(|this, _, window, cx| this.revert_changes(window, cx)),
             ))
             .children(open_dropdown)
             .into_any_element()
@@ -1737,19 +1744,39 @@ impl ProfilesView {
         let active_now = is_active_profile(profiles, active_game, i);
 
         let exe_icon_file =
-            (i > 0).then(|| exe_icon::cached(icons_dir, &profile.exe)).flatten().filter(|file| {
-                // ponytail: looks again every few seconds while the row shows, not on game
-                // start. Add that when the app watches for games.
+            (i > 0).then(|| exe_icon::cached(icons_dir, &profile.exe)).flatten().and_then(|file| {
+                if self.icon_ready.contains(&file) {
+                    return Some(file);
+                }
+                let exe_key = profile.exe.clone();
                 let due = self
                     .icon_tried
-                    .get(&profile.exe)
+                    .get(&exe_key)
                     .is_none_or(|t| t.elapsed() > Duration::from_secs(3));
-                let present = file.is_file();
-                if !present && due {
-                    self.icon_tried.insert(profile.exe.clone(), Instant::now());
-                    return exe_icon::capture(icons_dir, &profile.exe);
+                if due && !self.icon_in_flight.contains(&exe_key) {
+                    self.icon_in_flight.insert(exe_key.clone());
+                    self.icon_tried.insert(exe_key.clone(), Instant::now());
+                    let dir = icons_dir.to_path_buf();
+                    let ready_path = file.clone();
+                    cx.spawn(async move |this, cx| {
+                        let exe_for_bg = exe_key.clone();
+                        let ok = cx
+                            .background_executor()
+                            .spawn(async move {
+                                ready_path.is_file() || exe_icon::capture(&dir, &exe_for_bg)
+                            })
+                            .await;
+                        let _ = this.update(cx, |this, cx| {
+                            this.icon_in_flight.remove(&exe_key);
+                            if ok {
+                                this.icon_ready.insert(file);
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
                 }
-                present
+                None
             });
 
         let validation =
@@ -2449,160 +2476,6 @@ impl ProfilesView {
             .child(table_card)
             .into_any_element()
     }
-}
-
-/// Save and Revert, enabled while the draft differs from what's saved, plus validation problems.
-fn save_bar(
-    dirty: bool,
-    summary: Option<&'static str>,
-    saved_recently: bool,
-    profile_error_count: usize,
-    problems: Vec<String>,
-    pad_x: f32,
-    cx: &mut Context<ProfilesView>,
-) -> impl IntoElement {
-    let save: AnyElement = if dirty {
-        on_activate_key(
-            button_primary_if("save", "Save changes", true)
-                .on_click(cx.listener(|this, _, window, cx| this.save_changes(window, cx))),
-            cx.listener(|this, _, window, cx| this.save_changes(window, cx)),
-        )
-        .into_any_element()
-    } else {
-        button_primary_if("save", "Save changes", false).tab_stop(false).into_any_element()
-    };
-
-    let revert: AnyElement = if dirty {
-        on_activate_key(
-            button("revert", "Revert")
-                .on_click(cx.listener(|this, _, window, cx| this.revert_changes(window, cx))),
-            cx.listener(|this, _, window, cx| this.revert_changes(window, cx)),
-        )
-        .into_any_element()
-    } else {
-        div()
-            .id("revert")
-            .tab_stop(false)
-            .role(Role::Button)
-            .aria_label("Revert")
-            .h(px(theme::CONTROL_H))
-            .px_3()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(theme::RADIUS_MD))
-            .bg(rgb(theme::MUTED))
-            .border_1()
-            .border_color(rgb(theme::BORDER_SUBTLE))
-            .text_size(px(theme::TEXT_BODY))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(theme::TEXT_DIM))
-            .cursor_default()
-            .child("Revert")
-            .into_any_element()
-    };
-
-    let status_note: Option<AnyElement> =
-        if dirty && profile_error_count > 0 && !problems.is_empty() {
-            let label = if profile_error_count == 1 {
-                "1 issue to fix before saving".to_owned()
-            } else {
-                format!("{profile_error_count} issues to fix before saving")
-            };
-            Some(
-                div()
-                    .ml_2()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(status_dot(rgb(theme::DANGER)))
-                    .child(
-                        div()
-                            .text_size(px(theme::TEXT_CAPTION))
-                            .text_color(rgb(theme::DANGER))
-                            .child(label),
-                    )
-                    .into_any_element(),
-            )
-        } else if let Some(text) = summary {
-            Some(
-                div()
-                    .ml_2()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(status_dot(rgb(theme::BRAND)))
-                    .child(theme::caption(text))
-                    .into_any_element(),
-            )
-        } else if saved_recently {
-            Some(
-                div()
-                    .ml_2()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(icon("check", theme::BRAND))
-                    .child(
-                        div()
-                            .text_size(px(theme::TEXT_CAPTION))
-                            .text_color(rgb(theme::FG_SOFT))
-                            .child("Changes saved"),
-                    )
-                    .into_any_element(),
-            )
-        } else {
-            None
-        };
-
-    div()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .px(px(pad_x))
-        .py_3()
-        .bg(rgb(theme::BG))
-        .border_t_1()
-        .border_color(rgb(theme::BORDER_SUBTLE))
-        .children((!problems.is_empty()).then(|| {
-            div()
-                .w_full()
-                .max_w(px(PAGE_MAX_W))
-                .mx_auto()
-                .px_3()
-                .py_2()
-                .rounded(px(theme::RADIUS_MD))
-                .bg(rgb(theme::DANGER_SOFT))
-                .border_1()
-                .border_color(rgb(theme::DANGER_BORDER))
-                .flex()
-                .flex_col()
-                .gap_1()
-                .children(problems.into_iter().map(|p| {
-                    div()
-                        .text_size(px(theme::TEXT_CAPTION))
-                        .line_height(px(17.))
-                        .text_color(rgb(theme::DANGER))
-                        .child(p)
-                }))
-        }))
-        .child(
-            div()
-                .w_full()
-                .max_w(px(PAGE_MAX_W))
-                .mx_auto()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .child(save)
-                .child(revert)
-                .children(status_note),
-        )
 }
 
 #[cfg(test)]

@@ -18,9 +18,11 @@ pub mod theme;
 pub mod update_banner;
 pub mod video_player;
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, WindowControlArea, div, px, rgb,
+    Context, FontFeatures, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
+    ParentElement, Role, SharedString, StatefulInteractiveElement, Styled, WindowControlArea, div,
+    px, rgb,
 };
 use zc_core::Hns;
 use zc_core::media::Codec;
@@ -31,11 +33,38 @@ use icons::icon;
 
 gpui::actions!(zeroclip, [ToggleFullscreen]);
 
+/// OpenType tabular numerals so live counters, timers, and file sizes never jitter horizontally.
+pub fn tabular_features() -> FontFeatures {
+    FontFeatures(std::sync::Arc::new(vec![("tnum".to_owned(), 1)]))
+}
+
+fn switch_tab(
+    app: &mut ZeroClipApp,
+    tab: Tab,
+    window: &mut gpui::Window,
+    cx: &mut Context<ZeroClipApp>,
+) {
+    // Fullscreen belongs to the Player and Editor; don't carry it to other tabs.
+    if tab != app.tab && matches!(app.tab, Tab::Player | Tab::Editor) && window.is_fullscreen() {
+        window.toggle_fullscreen();
+    }
+    // Leaving the Editor or Player stops its playback; it isn't drawn, so nothing else would.
+    if app.tab == Tab::Editor && tab != Tab::Editor {
+        app.screens.editor().clone().update(cx, |editor, cx| editor.pause(cx));
+    }
+    if app.tab == Tab::Player && tab != Tab::Player {
+        app.screens.player().clone().update(cx, |player, cx| player.pause(cx));
+    }
+    app.tab = tab;
+    cx.notify();
+}
+
 pub fn shell(
     app: &ZeroClipApp,
     window: &gpui::Window,
     cx: &mut Context<ZeroClipApp>,
 ) -> impl IntoElement {
+    let fullscreen_media = window.is_fullscreen() && matches!(app.tab, Tab::Editor | Tab::Player);
     div()
         .size_full()
         .flex()
@@ -45,12 +74,31 @@ pub fn shell(
         .text_size(px(theme::TEXT_BODY))
         // F11 (bound in main.rs) toggles fullscreen.
         .on_action(|_: &ToggleFullscreen, window, _| window.toggle_fullscreen())
-        .child(top_bar(app, cx))
-        .children(focus_prompt::banner(app, cx))
-        .children(rescue::banner(app, cx))
-        .children(update_banner::banner(app, cx))
+        .on_key_down(cx.listener(|app, ev: &KeyDownEvent, window, cx| {
+            let m = &ev.keystroke.modifiers;
+            if !m.control || m.alt || m.platform || m.shift {
+                return;
+            }
+            let target = match ev.keystroke.key.as_str() {
+                "1" => Tab::Home,
+                "2" => Tab::Clips,
+                "3" => Tab::Profiles,
+                "4" => Tab::Editor,
+                "5" => Tab::Settings,
+                "6" => Tab::Player,
+                _ => return,
+            };
+            cx.stop_propagation();
+            switch_tab(app, target, window, cx);
+        }))
+        .when(!fullscreen_media, |d| {
+            d.child(top_bar(app, cx))
+                .children(focus_prompt::banner(app, cx))
+                .children(rescue::banner(app, cx))
+                .children(update_banner::banner(app, cx))
+        })
         .child(div().flex_1().min_h_0().overflow_hidden().child(app.screens.view(app.tab)))
-        .child(status_bar(app))
+        .when(!fullscreen_media, |d| d.child(status_bar(app)))
         .children(clip_menu::layer(app, window, cx))
 }
 
@@ -78,28 +126,17 @@ fn top_bar(app: &ZeroClipApp, cx: &mut Context<ZeroClipApp>) -> impl IntoElement
     } else {
         (theme::TEXT_DIM, theme::MUTED_FG, theme::SURFACE_RAISED, theme::BORDER, "Idle".to_owned())
     };
-    let tabs =
-        div().flex().flex_row().items_center().gap_1().children(Tab::ALL.into_iter().map(|tab| {
-            tab_button(tab.icon(), tab.label(), app.tab == tab).on_click(cx.listener(
-                move |app, _, window, cx| {
-                    // Fullscreen belongs to the Player and Editor; don't carry it to other tabs.
-                    if tab != app.tab
-                        && matches!(app.tab, Tab::Player | Tab::Editor)
-                        && window.is_fullscreen()
-                    {
-                        window.toggle_fullscreen();
-                    }
-                    // Leaving the Editor stops its playback; it isn't drawn, so nothing else would.
-                    if app.tab == Tab::Editor && tab != Tab::Editor {
-                        app.screens.editor().clone().update(cx, |editor, cx| editor.pause(cx));
-                    }
-                    if app.tab == Tab::Player {
-                        app.screens.player().clone().update(cx, |player, cx| player.pause(cx));
-                    }
-                    app.tab = tab;
-                    cx.notify();
-                },
-            ))
+    let tabs = div()
+        .id("top-nav-tabs")
+        .role(Role::TabList)
+        .aria_label("Main navigation")
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .children(Tab::ALL.into_iter().map(|tab| {
+            tab_button(tab.icon(), tab.label(), app.tab == tab)
+                .on_click(cx.listener(move |app, _, window, cx| switch_tab(app, tab, window, cx)))
         }));
     let status_pill = div()
         .h(px(26.))
@@ -115,6 +152,7 @@ fn top_bar(app: &ZeroClipApp, cx: &mut Context<ZeroClipApp>) -> impl IntoElement
         .border_color(rgb(pill_border))
         .text_size(px(theme::TEXT_CAPTION))
         .font_weight(FontWeight::MEDIUM)
+        .font_features(tabular_features())
         .text_color(rgb(text_color))
         .child(status_dot(rgb(dot_color)))
         .child(text);
@@ -147,9 +185,9 @@ fn top_bar(app: &ZeroClipApp, cx: &mut Context<ZeroClipApp>) -> impl IntoElement
         // The empty stretch is what you grab to move the window.
         .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
         .child(status_pill)
-        .child(window_button("win-min", "minus", WindowControlArea::Min, false))
-        .child(window_button("win-max", "square", WindowControlArea::Max, false))
-        .child(window_button("win-close", "x", WindowControlArea::Close, true))
+        .child(window_button("win-min", "minus", "Minimize", WindowControlArea::Min, false))
+        .child(window_button("win-max", "square", "Maximize", WindowControlArea::Max, false))
+        .child(window_button("win-close", "x", "Close", WindowControlArea::Close, true))
 }
 
 /// A minimise, maximise or close button. Windows acts on the control area itself, so there is
@@ -157,11 +195,16 @@ fn top_bar(app: &ZeroClipApp, cx: &mut Context<ZeroClipApp>) -> impl IntoElement
 fn window_button(
     id: &'static str,
     name: &str,
+    aria: &'static str,
     area: WindowControlArea,
     close: bool,
 ) -> gpui::Stateful<gpui::Div> {
+    let hover_icon = if close { theme::PRIMARY_FG } else { theme::FG };
     div()
         .id(id)
+        .group(id)
+        .role(Role::Button)
+        .aria_label(aria)
         .w(px(46.))
         .h_full()
         .flex()
@@ -183,7 +226,7 @@ fn window_button(
             }
         })
         .window_control_area(area)
-        .child(icon(name, theme::MUTED_FG))
+        .child(icon(name, theme::MUTED_FG).group_hover(id, move |s| s.text_color(rgb(hover_icon))))
 }
 
 fn status_item(label: &'static str, value: impl Into<SharedString>) -> gpui::Div {
@@ -193,7 +236,12 @@ fn status_item(label: &'static str, value: impl Into<SharedString>) -> gpui::Div
         .items_center()
         .gap_1()
         .child(div().text_color(rgb(theme::TEXT_DIM)).child(label))
-        .child(div().text_color(rgb(theme::MUTED_FG)).child(value.into()))
+        .child(
+            div()
+                .font_features(tabular_features())
+                .text_color(rgb(theme::MUTED_FG))
+                .child(value.into()),
+        )
 }
 
 fn status_sep() -> gpui::Div {

@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use gpui::{
     App, Bounds, DispatchPhase, InteractiveElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, SharedString, Stateful,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Role, SharedString, Stateful,
     StatefulInteractiveElement, Styled, Window, canvas, div, px, relative, rgb, transparent_black,
 };
 
@@ -129,10 +129,12 @@ pub fn slider(
     let down = state.clone();
     let (on_down, on_key) = (on_change.clone(), on_change);
     div()
-        .id(id)
+        .id(id.clone())
         .group(group_id)
         .relative()
         .tab_stop(true)
+        .role(Role::Slider)
+        .aria_label(id)
         .border_1()
         .border_color(transparent_black())
         .focus_visible(|s| s.border_color(rgb(theme::RING)))

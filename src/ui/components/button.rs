@@ -107,6 +107,7 @@ pub fn button_primary_if(
         button_primary(id, label)
     } else {
         base(id, label)
+            .tab_stop(false)
             .bg(rgb(theme::MUTED))
             .border_color(rgb(theme::BORDER_SUBTLE))
             .text_color(rgb(theme::TEXT_DIM))

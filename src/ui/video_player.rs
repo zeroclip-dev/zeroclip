@@ -82,6 +82,8 @@ pub struct VideoPlayerView {
     selected_track: usize,
     /// Whether the floating audio-track picker popover is open.
     track_menu_open: bool,
+    /// Last painted bounds of the track picker trigger, so outside-click keeps toggle clicks clean.
+    track_trigger_bounds: Rc<Cell<Bounds<gpui::Pixels>>>,
     problem: Option<String>,
     loading: bool,
     /// Bumped on every open, so a slow probe of an earlier clip is ignored.
@@ -154,6 +156,7 @@ impl VideoPlayerView {
             audio_tracks: Vec::new(),
             selected_track: 0,
             track_menu_open: false,
+            track_trigger_bounds: Rc::new(Cell::new(Bounds::default())),
             problem: None,
             loading: false,
             generation: 0,
@@ -928,7 +931,7 @@ fn should_hide_fullscreen_controls(
 }
 
 fn tabular_features() -> FontFeatures {
-    FontFeatures(std::sync::Arc::new(vec![("tnum".to_owned(), 1)]))
+    super::tabular_features()
 }
 
 fn clock(t: Hns) -> String {
@@ -1008,13 +1011,11 @@ impl Render for VideoPlayerView {
         // F11 toggles the OS window directly, so follow it for the Esc handling and header.
         self.fullscreen = window.is_fullscreen();
         if self.window_activation_sub.is_none() {
+            self.window_active = window.is_window_active();
             self.window_activation_sub =
                 Some(cx.observe_window_activation(window, |this, window, cx| {
                     this.handle_window_activation(window.is_window_active(), cx);
                 }));
-        }
-        if !window.is_window_active() {
-            self.handle_window_activation(false, cx);
         }
         // Frames that left the screen are removed from the GPU cache, or playback fills it.
         for old in self.player.spent.drain(..) {
@@ -1546,7 +1547,24 @@ impl Render for VideoPlayerView {
                 cx.listener(|this, _: &MouseUpEvent, _, cx| {
                     this.end_scrub(cx);
                 }),
-            );
+            )
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                let k = &ev.keystroke;
+                if !ready || k.modifiers.control || k.modifiers.alt || k.modifiers.platform {
+                    return;
+                }
+                let now = this.player.playhead;
+                let step = if k.modifiers.shift { Hns::from_secs(1) } else { SKIP };
+                let target = match k.key.as_str() {
+                    "left" => now - step,
+                    "right" => now + step,
+                    "home" => Hns::ZERO,
+                    "end" => this.duration,
+                    _ => return,
+                };
+                cx.stop_propagation();
+                this.seek(target, cx);
+            }));
 
         let time_min_w = if self.duration >= Hns::from_secs(3_600) { 56.0 } else { 44.0 };
         let timeline_row = div()
@@ -1822,8 +1840,11 @@ impl Render for VideoPlayerView {
                 let current_label: SharedString = self.audio_tracks[current_track].clone().into();
                 let trigger_aria: SharedString = format!("Audio track, {current_label}").into();
                 let menu_open = self.track_menu_open;
+                let trigger_bounds = Rc::clone(&self.track_trigger_bounds);
+                let trigger_bounds_out = Rc::clone(&self.track_trigger_bounds);
                 let trigger = div()
                     .id("player-track-picker")
+                    .relative()
                     .tab_stop(true)
                     .role(Role::Button)
                     .aria_label(trigger_aria)
@@ -1846,11 +1867,23 @@ impl Render for VideoPlayerView {
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(theme::ACCENT)).border_color(rgb(theme::BORDER_STRONG)))
                     .active(|s| s.bg(rgb(theme::SURFACE_ACTIVE)))
+                    .child(
+                        canvas(move |b, _, _| trigger_bounds.set(b), |_, (), _, _| {})
+                            .absolute()
+                            .size_full(),
+                    )
                     .child(icon("headphones", theme::FG_SOFT).size(px(14.)))
                     .child(current_label)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.track_menu_open = !this.track_menu_open;
                         cx.notify();
+                    }))
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                        if ev.keystroke.key == "escape" && this.track_menu_open {
+                            cx.stop_propagation();
+                            this.track_menu_open = false;
+                            cx.notify();
+                        }
                     }));
 
                 let menu = menu_open.then(|| {
@@ -1893,6 +1926,20 @@ impl Render for VideoPlayerView {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.select_track(idx, cx);
                             }))
+                            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                                match ev.keystroke.key.as_str() {
+                                    "enter" | "space" => {
+                                        cx.stop_propagation();
+                                        this.select_track(idx, cx);
+                                    }
+                                    "escape" => {
+                                        cx.stop_propagation();
+                                        this.track_menu_open = false;
+                                        cx.notify();
+                                    }
+                                    _ => {}
+                                }
+                            }))
                     });
                     div()
                         .id("player-track-menu")
@@ -1909,6 +1956,34 @@ impl Render for VideoPlayerView {
                         .border_1()
                         .border_color(rgb(theme::BORDER_STRONG))
                         .shadow(theme::floating_shadow())
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down_out(cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            if this.track_menu_open
+                                && !trigger_bounds_out.get().contains(&ev.position)
+                            {
+                                this.track_menu_open = false;
+                                cx.notify();
+                            }
+                        }))
+                        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                            match ev.keystroke.key.as_str() {
+                                "escape" if this.track_menu_open => {
+                                    cx.stop_propagation();
+                                    this.track_menu_open = false;
+                                    cx.notify();
+                                }
+                                "down" => {
+                                    cx.stop_propagation();
+                                    window.focus_next(cx);
+                                }
+                                "up" => {
+                                    cx.stop_propagation();
+                                    window.focus_prev(cx);
+                                }
+                                _ => {}
+                            }
+                        }))
                         .child(
                             div()
                                 .px_2()
