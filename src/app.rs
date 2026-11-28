@@ -561,13 +561,18 @@ impl ZeroClipApp {
         if self.quitting || !self.settings.app.close_to_tray || self.tray.is_none() {
             return true;
         }
-        if let Err(error) = zc_win::main_window::set_shown(false) {
-            self.notify(
-                NoticeLevel::Error,
-                format!("Couldn't hide the window to the tray: {error}"),
-            );
-            return false;
-        }
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = zc_win::main_window::set_shown(false) {
+                let _ = this.update(cx, |app, cx| {
+                    app.notify(
+                        NoticeLevel::Error,
+                        format!("Couldn't hide the window to the tray: {error}"),
+                    );
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
         if !self.tray_hint_shown {
             self.tray_hint_shown = true;
             self.notify(NoticeLevel::Info, "ZeroClip keeps running in the tray.");
@@ -585,13 +590,19 @@ impl ZeroClipApp {
         for command in commands {
             match command {
                 TrayCommand::Show => {
-                    if let Err(error) = zc_win::main_window::set_shown(true) {
-                        self.notify(
-                            NoticeLevel::Error,
-                            format!("Couldn't show the window: {error}"),
-                        );
-                    }
-                    cx.activate(true);
+                    cx.spawn(async move |this, cx| {
+                        let result = zc_win::main_window::set_shown(true);
+                        if let Err(error) = result {
+                            let _ = this.update(cx, |app, cx| {
+                                app.notify(
+                                    NoticeLevel::Error,
+                                    format!("Couldn't show the window: {error}"),
+                                );
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .detach();
                 }
                 TrayCommand::SaveClip => self.send(Command::SaveClip),
                 TrayCommand::Quit => {
@@ -695,9 +706,11 @@ impl ZeroClipApp {
     }
 
     /// Rewrites a just-saved clip as a plain MP4 in the background, so any player can seek in it.
-    fn finish_clip(&self, path: PathBuf, cx: &mut Context<Self>) {
+    /// Returns `true` when background remux was scheduled (and will invalidate `self.clips` on
+    /// completion), or `false` for non-MP4 files so the caller can invalidate immediately.
+    fn finish_clip(&self, path: PathBuf, cx: &mut Context<Self>) -> bool {
         if path.extension().is_none_or(|e| !e.eq_ignore_ascii_case("mp4")) {
-            return;
+            return false;
         }
         let ffmpeg = self.settings.editor.ffmpeg_path.clone();
         cx.spawn(async move |this, cx| {
@@ -706,16 +719,15 @@ impl ZeroClipApp {
                 .spawn(async move { ui::clips::make_plain_in_place(ffmpeg.as_deref(), &path) })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                match result {
-                    Ok(()) => app.clips.invalidate(),
-                    Err(e) => {
-                        tracing::warn!("couldn't make the clip seekable in other players: {e}")
-                    }
+                if let Err(e) = result {
+                    tracing::warn!("couldn't make the clip seekable in other players: {e}");
                 }
+                app.clips.invalidate();
                 cx.notify();
             });
         })
         .detach();
+        true
     }
 
     /// Records which game `clip` came from (the tracked game, not whatever is focused now, so
@@ -747,9 +759,10 @@ impl ZeroClipApp {
                 EngineEvent::ClipSaved { path, duration } => {
                     self.saving_since = None;
                     self.tag_game(&path);
-                    self.finish_clip(path.clone(), cx);
+                    if !self.finish_clip(path.clone(), cx) {
+                        self.clips.invalidate();
+                    }
                     self.show_toast(ToastKind::ClipSaved { length: duration }, cx);
-                    self.clips.invalidate();
                     self.notify(
                         NoticeLevel::Info,
                         format!("Saved a {duration} clip: {}", path.display()),
@@ -773,9 +786,10 @@ impl ZeroClipApp {
                 }
                 EngineEvent::RecordingStopped { path, duration } => {
                     self.tag_game(&path);
-                    self.finish_clip(path.clone(), cx);
+                    if !self.finish_clip(path.clone(), cx) {
+                        self.clips.invalidate();
+                    }
                     self.show_toast(ToastKind::RecordingStopped { length: duration }, cx);
-                    self.clips.invalidate();
                     self.notify(
                         NoticeLevel::Info,
                         format!("Recorded {duration}: {}", path.display()),

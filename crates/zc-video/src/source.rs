@@ -291,24 +291,26 @@ impl FrameHandler {
         }
     }
 
-    /// Called by the encoder thread about every millisecond: answers screenshot
-    /// requests from the latest frame, and on a static screen (WGC delivers nothing)
-    /// repeats the last frame to keep GOPs on time.
-    fn tick(&mut self, now: Hns) {
-        if let Some((texture, _, size)) = &self.latest
+    /// Called by the encoder thread about every millisecond: takes any pending screenshot
+    /// texture + sender so the D3D11 staging copy runs outside the handler lock, and on a static
+    /// screen (WGC delivers nothing) repeats the last frame to keep GOPs on time.
+    fn tick(&mut self, now: Hns) -> Option<(ID3D11Texture2D, (u32, u32), SyncSender<Shot>)> {
+        let pending_shot = if let Some((texture, _, size)) = &self.latest
             && self.shared.screenshot_wanted.swap(false, Ordering::Acquire)
             && let Ok(mut slot) = self.shared.screenshot.try_lock()
             && let Some(tx) = slot.take()
         {
-            let shot = staging_copy(&self.device, &self.context, texture).map(|t| (t, *size));
-            let _ = tx.try_send(shot);
-        }
+            Some((texture.clone(), *size, tx))
+        } else {
+            None
+        };
         if self.shared.queued.load(Ordering::Acquire) < QUEUE_DEPTH
             && let Some(time) = self.pacer.repeat_due(now)
             && let Some(slot) = self.converter.repeat_last()
         {
             self.hand_off(Ok(slot), time);
         }
+        pending_shot
     }
 
     /// Counts a frame lost because the encoder's queue is full, at most once per frame interval.
@@ -347,11 +349,11 @@ impl FrameHandler {
                 self.shared.queued.fetch_add(1, Ordering::AcqRel);
                 // ponytail: FrameDelivered only on leaving a drop run. The engine's
                 // health channel allocates as it grows, and the Phase 4 watchdog only
-                // needs it to reset its drop count.
-                if self.dropping
-                    && let Some(last) = self.last
-                {
-                    (self.health)(HealthEvent::FrameDelivered { interval: time - last });
+                // needs it to reset its drop count. Always emit on recovery even when
+                // `self.last` is `None` (drops during initial warmup before any delivery).
+                if self.dropping {
+                    let interval = self.last.map_or(Hns::ZERO, |last| time - last);
+                    (self.health)(HealthEvent::FrameDelivered { interval });
                 }
                 self.dropping = false;
                 self.last = Some(time);
@@ -503,8 +505,10 @@ fn run(
                     EncoderEvent::DrainComplete | EncoderEvent::Other => {}
                 }
             }
-            if let Ok(mut handler) = handler.lock() {
-                handler.tick(clock::now());
+            let pending_shot = handler.try_lock().ok().and_then(|mut h| h.tick(clock::now()));
+            if let Some((texture, shot_size, tx)) = pending_shot {
+                let shot = staging_copy(&device, &context, &texture).map(|t| (t, shot_size));
+                let _ = tx.try_send(shot);
             }
             // ponytail: a 1 ms poll; switch to IMFAsyncCallback/BeginGetEvent if it
             // shows up in profiles.
@@ -512,20 +516,38 @@ fn run(
                 thread::sleep(Duration::from_millis(1));
                 continue;
             }
-            match frames.recv_timeout(Duration::from_millis(1)) {
-                Ok((slot, pts)) => {
-                    shared.queued.fetch_sub(1, Ordering::AcqRel);
-                    if shared.keyframe.swap(false, Ordering::Relaxed)
-                        && let Err(e) = encoder.force_keyframe()
-                    {
-                        tracing::warn!(%e, "couldn't force a keyframe");
+            while credits > 0 && !shared.stop.load(Ordering::Acquire) {
+                let next = match frames.try_recv() {
+                    Ok(frame) => Ok(frame),
+                    Err(mpsc::TryRecvError::Empty) => frames.recv_timeout(Duration::from_millis(1)),
+                    Err(mpsc::TryRecvError::Disconnected) => Err(RecvTimeoutError::Disconnected),
+                };
+                match next {
+                    Ok((slot, pts)) => {
+                        shared.queued.fetch_sub(1, Ordering::AcqRel);
+                        if shared.keyframe.swap(false, Ordering::Relaxed)
+                            && let Err(e) = encoder.force_keyframe()
+                        {
+                            tracing::warn!(%e, "couldn't force a keyframe");
+                        }
+                        encoder.submit(slot, pts)?;
+                        credits -= 1;
+                        submitted += 1;
+                        while let Some(event) = encoder.next_event()? {
+                            match event {
+                                EncoderEvent::NeedInput => credits += 1,
+                                EncoderEvent::HaveOutput => {
+                                    if encoder.take_output(&**sink)? {
+                                        health(HealthEvent::KeyframeEmitted);
+                                    }
+                                }
+                                EncoderEvent::DrainComplete | EncoderEvent::Other => {}
+                            }
+                        }
                     }
-                    encoder.submit(slot, pts)?;
-                    credits -= 1;
-                    submitted += 1;
+                    Err(RecvTimeoutError::Timeout) => break,
+                    Err(RecvTimeoutError::Disconnected) => return Ok(()),
                 }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => break,
             }
         }
         Ok(())

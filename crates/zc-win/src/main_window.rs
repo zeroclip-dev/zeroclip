@@ -1,15 +1,18 @@
 //! Hides and shows the app's main window, for the tray.
 //!
-//! The window is hidden with [`ShowWindow`](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-showwindow)
-//! (`SW_HIDE`): it leaves the screen and the taskbar, and the process keeps running. The window
-//! is found by title and owning process, because another program may have a window with the same
-//! title (a folder named ZeroClip, for example).
+//! The window is hidden with [`ShowWindowAsync`](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-showwindowasync)
+//! (`SW_HIDE`): it leaves the screen and the taskbar, and the process keeps running. Async show
+//! avoids sending synchronous `WM_SHOWWINDOW` / `WM_WINDOWPOSCHANGED` into GPUI's `WndProc`
+//! while `AppCell` is borrowed, and [`SetForegroundWindow`](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setforegroundwindow)
+//! runs on a short-lived worker thread so it never re-enters `WndProc` on the UI call stack.
+//! The window is found by title and owning process, because another program may have a window
+//! with the same title (a folder named ZeroClip, for example).
 
 use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowTextW, GetWindowThreadProcessId, SW_HIDE, SW_SHOW, SetForegroundWindow,
-    ShowWindow,
+    EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsIconic, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SetForegroundWindow, ShowWindowAsync,
 };
 use windows::core::BOOL;
 use zc_core::ports::SourceError;
@@ -32,14 +35,27 @@ pub fn set_shown(shown: bool) -> Result<(), SourceError> {
         code: 0,
         message: "the main window is not open".to_owned(),
     })?;
-    // SAFETY: `hwnd` came from `EnumWindows` in this process, so it names a live window. The
-    // return values only say whether the change happened; a failed show or focus leaves the
-    // window as it was, so they are ignored.
-    unsafe {
-        let _ = ShowWindow(hwnd, if shown { SW_SHOW } else { SW_HIDE });
-        if shown {
-            let _ = SetForegroundWindow(hwnd);
-        }
+    let cmd = if shown {
+        // SAFETY: `hwnd` came from `EnumWindows` in this process, so it names a live window,
+        // and `IsIconic` only reads window style state without sending messages.
+        if unsafe { IsIconic(hwnd) }.as_bool() { SW_RESTORE } else { SW_SHOW }
+    } else {
+        SW_HIDE
+    };
+    // SAFETY: `hwnd` is a live top-level window owned by this process.
+    let _ = unsafe { ShowWindowAsync(hwnd, cmd) };
+    if shown {
+        // `SetForegroundWindow` sends synchronous activation messages on the calling thread;
+        // hopping to a worker thread keeps it off GPUI's `AppCell` borrow stack.
+        let raw = hwnd.0 as usize;
+        let _ = std::thread::Builder::new().name("zc-foreground".into()).spawn(move || {
+            let hwnd = HWND(raw as *mut std::ffi::c_void);
+            // SAFETY: `hwnd` belongs to this process and `SetForegroundWindow` safely ignores
+            // stale handles if the window closed in the meantime.
+            unsafe {
+                let _ = SetForegroundWindow(hwnd);
+            }
+        });
     }
     Ok(())
 }

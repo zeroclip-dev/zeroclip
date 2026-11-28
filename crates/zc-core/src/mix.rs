@@ -144,6 +144,34 @@ impl MixBus {
         self.mixed_until.get_or_insert(sample);
     }
 
+    /// Moves the mix point forward to `to` without mixing, anchoring an unanchored bus or
+    /// skipping a long idle pause in bounded time. Discards any buffered samples before `to`,
+    /// preserves any samples already written at or after `to`, and never moves backwards.
+    pub fn reanchor(&mut self, to: i64) {
+        let Some(start) = self.mixed_until else {
+            self.mixed_until = Some(to);
+            return;
+        };
+        if to <= start {
+            return;
+        }
+        let gap = i128::from(to) - i128::from(start);
+        if gap >= i128::from(self.capacity) {
+            for ring in &mut self.rings {
+                ring.fill(0);
+            }
+        } else {
+            let channels = self.channels;
+            for sample in start..to {
+                let at = offset(sample, self.capacity, channels);
+                for ring in &mut self.rings {
+                    ring[at..at + channels].fill(0);
+                }
+            }
+        }
+        self.mixed_until = Some(to);
+    }
+
     /// The first sample not yet mixed, `None` before [`anchor`](Self::anchor).
     #[must_use]
     pub fn mixed_until(&self) -> Option<i64> {
@@ -432,5 +460,32 @@ mod tests {
         assert_eq!(bus.mixed_until(), Some(5), "the first anchor wins");
         assert_eq!(bus.mix_until(10, &mut out), 5);
         assert!(out.iter().all(|&s| s == 0), "the early block was dropped");
+    }
+
+    #[test]
+    fn mix_reanchor_skips_long_pauses_in_constant_work_and_never_moves_backwards() {
+        let mut unanchored = MixBus::new(1, 2);
+        unanchored.reanchor(1_000);
+        assert_eq!(unanchored.mixed_until(), Some(1_000));
+        unanchored.reanchor(500);
+        assert_eq!(unanchored.mixed_until(), Some(1_000), "never moves backwards");
+
+        // Short jump (< ring capacity): clears skipped slots while preserving samples written at >= to.
+        let mut short = bus(1);
+        short.write(0, 0, &block(50, 900));
+        short.write(0, 100, &block(10, 400));
+        short.reanchor(100);
+        assert_eq!(short.mixed_until(), Some(100));
+        let left = mix_left(&mut short, 110);
+        assert!(left.iter().all(|&s| s == 400), "samples at or after `to` are preserved");
+
+        // Huge jump (hours of pause, >> ring capacity): skips immediately and clears wrapped slots.
+        let mut huge = bus(1);
+        huge.write(0, 0, &block(10, 777));
+        let hours_later = 10 * 3_600 * RATE;
+        huge.reanchor(hours_later);
+        assert_eq!(huge.mixed_until(), Some(hours_later));
+        let left = mix_left(&mut huge, hours_later + 10);
+        assert!(left.iter().all(|&s| s == 0), "old wrapped slots were cleared");
     }
 }

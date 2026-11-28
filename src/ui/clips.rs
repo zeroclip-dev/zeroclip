@@ -490,10 +490,27 @@ pub fn make_plain_in_place(ffmpeg_path: Option<&Path>, clip: &Path) -> Result<()
     // A leftover of an earlier, killed run: ours to clear.
     let _ = std::fs::remove_file(&tmp);
     remux_plain(ffmpeg_path, clip, &tmp)?;
-    std::fs::rename(&tmp, clip).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("couldn't replace {}: {e}", clip.display())
-    })
+    // Thumbnail ffmpeg or Windows indexing may briefly hold the file open right after ClipSaved.
+    const RETRIES: usize = 6;
+    const DELAY: std::time::Duration = std::time::Duration::from_millis(50);
+    let mut attempt = 0;
+    loop {
+        match std::fs::rename(&tmp, clip) {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if attempt < RETRIES
+                    && (e.kind() == std::io::ErrorKind::PermissionDenied
+                        || e.raw_os_error() == Some(32)) =>
+            {
+                attempt += 1;
+                std::thread::sleep(DELAY);
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("couldn't replace {}: {e}", clip.display()));
+            }
+        }
+    }
 }
 
 /// Writes the thumbnail for `clip` to `thumb`. Returns whether the file now exists.

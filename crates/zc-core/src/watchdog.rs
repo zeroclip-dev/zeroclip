@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! RUNNING
-//!   │  10 consecutive dropped frames, or an encoder HRESULT fault
+//!   │  60 consecutive dropped frames, or an encoder HRESULT fault
 //!   ▼
 //! DRAINING   stop accepting frames; flush the encoder's in-flight samples into
 //!   │        the buffer; freeze the GOP index
@@ -119,7 +119,7 @@ pub struct WatchdogConfig {
 impl Default for WatchdogConfig {
     fn default() -> Self {
         Self {
-            max_consecutive_drops: 10,
+            max_consecutive_drops: 60,
             reinit_attempts_per_codec: 2,
             slow_disk_write: Hns::from_millis(500),
         }
@@ -266,9 +266,9 @@ mod tests {
     }
 
     #[test]
-    fn watchdog_drains_after_ten_consecutive_drops() {
+    fn watchdog_drains_after_sixty_consecutive_drops() {
         let mut w = watchdog(Codec::Hevc);
-        assert_eq!(drops(&mut w, 9), WatchdogAction::None);
+        assert_eq!(drops(&mut w, 59), WatchdogAction::None);
         assert_eq!(w.state(), WatchdogState::Running);
         assert_eq!(drops(&mut w, 1), WatchdogAction::Drain);
         assert_eq!(w.state(), WatchdogState::Draining);
@@ -277,10 +277,10 @@ mod tests {
     #[test]
     fn watchdog_resets_the_drop_count_when_a_frame_gets_through() {
         let mut w = watchdog(Codec::Hevc);
-        drops(&mut w, 9);
+        drops(&mut w, 59);
         let ok = HealthEvent::FrameDelivered { interval: Hns::from_millis(16) };
         assert_eq!(w.on_event(ok), WatchdogAction::None);
-        assert_eq!(drops(&mut w, 9), WatchdogAction::None);
+        assert_eq!(drops(&mut w, 59), WatchdogAction::None);
         assert_eq!(w.state(), WatchdogState::Running);
     }
 
@@ -316,7 +316,7 @@ mod tests {
     #[test]
     fn watchdog_ignores_frame_events_while_recovering() {
         let mut w = watchdog(Codec::Hevc);
-        drops(&mut w, 10);
+        drops(&mut w, 60);
         assert_eq!(w.state(), WatchdogState::Draining);
         assert_eq!(drops(&mut w, 25), WatchdogAction::None, "no second Drain");
         let fault = HealthEvent::EncoderFault { hresult: -1 };

@@ -1320,13 +1320,17 @@ impl Actor {
         let gate_open = self.settings.audio.mic == MicMode::AlwaysOn;
         let mut errors = Vec::new();
         let mut tracks = Vec::new();
-        if let Some(game) = self.ports.game_audio.as_mut() {
+        if self.settings.audio.game_audio
+            && let Some(game) = self.ports.game_audio.as_mut()
+        {
             match game.start(&config, Arc::clone(&sink), Arc::clone(&health)) {
                 Ok(()) => tracks.push(audio_track(game.track(), "Game", &config)),
                 Err(e) => errors.push(format!("Game audio unavailable: {e}")),
             }
         }
-        if let Some(mic) = self.ports.mic.as_mut() {
+        if self.settings.audio.mic != MicMode::Off
+            && let Some(mic) = self.ports.mic.as_mut()
+        {
             match mic.start(&config, Arc::clone(&sink), Arc::clone(&health)) {
                 Ok(()) => {
                     mic.set_gate(gate_open);
@@ -1338,6 +1342,16 @@ impl Actor {
         }
         // An app track that fails is reported and skipped; it never stops the recording.
         for (label, app) in &mut self.ports.app_audio {
+            let enabled = self
+                .settings
+                .audio
+                .app_tracks
+                .iter()
+                .find(|t| t.label.eq_ignore_ascii_case(label))
+                .is_none_or(|t| t.enabled);
+            if !enabled {
+                continue;
+            }
             match app.start(&config, Arc::clone(&sink), Arc::clone(&health)) {
                 Ok(()) => tracks.push(audio_track(app.track(), label, &config)),
                 Err(e) => errors.push(format!("{label} audio unavailable: {e}")),
@@ -1505,10 +1519,9 @@ impl Actor {
         }
     }
 
-    /// Stops the video and audio sources and keeps the DVR buffer. The input thread keeps running,
-    /// so the hotkeys work and the next game focus can start capture again.
-    fn stop_capture(&mut self) {
-        let Ports { video, game_audio, mic, app_audio, master_audio, .. } = &mut self.ports;
+    /// Stops every audio source (Master last) and resets the running audio state.
+    fn stop_audio(&mut self) {
+        let Ports { game_audio, mic, app_audio, master_audio, .. } = &mut self.ports;
         // Master last: it still mixes what the sources wrote before they stopped.
         let sources = [game_audio, mic]
             .into_iter()
@@ -1518,7 +1531,33 @@ impl Actor {
         for audio in sources {
             audio.stop();
         }
-        if let Some(video) = video {
+        self.audio_tracks.clear();
+        self.audio_running = false;
+        self.mic_running = false;
+        self.status.mic = self.mic_state();
+    }
+
+    /// Restarts running audio sources after an audio setting changed.
+    fn restart_audio(&mut self, clear_buffer: bool) {
+        tracing::info!("audio settings changed; restarting audio sources");
+        if self.recording.as_ref().is_some_and(|r| r.id.is_some()) {
+            self.stop_recording();
+            self.emit(EngineEvent::Warning(
+                "Audio settings changed, so the recording was stopped.".into(),
+            ));
+        }
+        self.stop_audio();
+        if clear_buffer {
+            self.recorder.clear();
+        }
+        self.start_audio();
+    }
+
+    /// Stops the video and audio sources and keeps the DVR buffer. The input thread keeps running,
+    /// so the hotkeys work and the next game focus can start capture again.
+    fn stop_capture(&mut self) {
+        self.stop_audio();
+        if let Some(video) = self.ports.video.as_mut() {
             video.stop();
         }
         // The next start carries on from the end of the buffered footage, not from the wall clock.
@@ -1532,9 +1571,6 @@ impl Actor {
         self.status.watchdog = WatchdogState::Running;
         tracing::info!(stats = ?self.recorder.stats(), "recorder totals");
         self.status.capturing = false;
-        self.audio_running = false;
-        self.mic_running = false;
-        self.status.mic = self.mic_state();
     }
 
     fn on_command(&mut self, command: Command) {
@@ -1564,6 +1600,7 @@ impl Actor {
             Command::ApplySettings(settings) => {
                 // Phase 4: also re-size the DVR buffer. Until then it keeps its startup size.
                 let video_changed = self.settings.video != settings.video;
+                let audio_restart = audio_restart_needed(&self.settings.audio, &settings.audio);
                 let dvr_toggled = self.settings.dvr.enabled != settings.dvr.enabled;
                 self.settings = *settings;
                 if dvr_toggled {
@@ -1586,8 +1623,21 @@ impl Actor {
                 // new settings, so there is nothing to restart now.
                 let restart = self.settings.video.capture_mode == CaptureMode::Screen
                     || self.status.capturing;
-                if video_changed && self.ports.video.is_some() && restart {
+                let video_restarted = video_changed && self.ports.video.is_some() && restart;
+                if audio_restart && self.audio_running && video_restarted {
+                    // Stop old audio before `restart_capture` clears the DVR buffer so stale
+                    // audio packets don't mix with the restarted video.
+                    self.stop_audio();
+                }
+                if video_restarted {
                     self.restart_capture();
+                }
+                if audio_restart {
+                    if video_restarted && self.status.capturing {
+                        self.start_audio();
+                    } else if self.audio_running {
+                        self.restart_audio(true);
+                    }
                 }
                 let dir = resolve_output_dir(
                     self.settings.recording.output_dir.as_deref(),
@@ -2071,10 +2121,8 @@ impl Actor {
             WatchdogAction::FlushToDisk => self.start_flush(),
             WatchdogAction::Reinit { codec } => Some(self.reinit(codec)),
             WatchdogAction::Resume => {
-                // The old GOPs are in the flushed file. `clear` keeps the master clock anchored,
-                // so PTS carries on from before the fault rather than from zero. The
-                // DVR skips frames until the IDR asked for here, which the source reports.
-                self.recorder.clear();
+                // The buffer was already cleared in `reinit` before the rebuilt encoder started,
+                // so its initial IDR keyframe stays intact while we request an immediate keyframe.
                 if let Some(video) = self.ports.video.as_mut() {
                     video.request_keyframe();
                 }
@@ -2117,6 +2165,10 @@ impl Actor {
                 "The encoder restarted, so the recording was stopped.".into(),
             ));
         }
+        // Clear the flushed pre-fault GOPs BEFORE starting the rebuilt encoder so its first IDR
+        // keyframe and initial packets are never wiped at `Resume`. `clear` keeps the master clock
+        // anchored so PTS carries on from before the fault.
+        self.recorder.clear();
         let sink: SharedSink = self.recorder.clone();
         let health = self.health_emitter();
         let Some(video) = self.ports.video.as_mut() else { return HealthEvent::ReinitFailed };
@@ -2131,7 +2183,7 @@ impl Actor {
                     )));
                 }
                 self.status.codec = Some(actual);
-                // A step down the ladder changes the track; the buffer is cleared at RESUMING,
+                // A step down the ladder changes the track; the buffer was cleared before start,
                 // so later clips hold only the new format.
                 self.video_track = format;
                 HealthEvent::ReinitSucceeded
@@ -2183,6 +2235,27 @@ impl Actor {
 /// The folder output goes to: the configured one, or the default when the setting is cleared.
 fn resolve_output_dir(configured: Option<&Path>, default: &Path) -> PathBuf {
     configured.unwrap_or(default).to_path_buf()
+}
+
+/// Whether changing audio settings from `old` to `new` requires restarting running audio
+/// sources. Toggling only between `AlwaysOn` and `PushToTalk` flips the mic gate live without
+/// interrupting capture.
+fn audio_restart_needed(
+    old: &zc_core::settings::AudioSettings,
+    new: &zc_core::settings::AudioSettings,
+) -> bool {
+    if old == new {
+        return false;
+    }
+    let only_live_mic_mode = old.game_audio == new.game_audio
+        && old.mic_device == new.mic_device
+        && old.mic_compressor == new.mic_compressor
+        && old.bitrate_kbps == new.bitrate_kbps
+        && old.mix_gain_db == new.mix_gain_db
+        && old.app_tracks == new.app_tracks
+        && old.mic != MicMode::Off
+        && new.mic != MicMode::Off;
+    !only_live_mic_mode
 }
 
 #[cfg(test)]
@@ -3784,5 +3857,190 @@ mod tests {
     fn dropping_the_handle_stops_the_engine() {
         let (engine, _) = spawn(Ports::default());
         drop(engine); // must not hang
+    }
+
+    #[test]
+    fn audio_restart_needed_only_skips_live_mic_mode_toggle() {
+        use zc_core::settings::AudioSettings;
+
+        let base = AudioSettings { mic: MicMode::AlwaysOn, ..AudioSettings::default() };
+        assert!(!audio_restart_needed(&base, &base));
+
+        let ptt = AudioSettings { mic: MicMode::PushToTalk, ..base.clone() };
+        assert!(!audio_restart_needed(&base, &ptt), "AlwaysOn <-> PushToTalk flips the gate live");
+
+        let off = AudioSettings { mic: MicMode::Off, ..base.clone() };
+        assert!(audio_restart_needed(&base, &off), "turning mic off restarts audio");
+
+        let bitrate = AudioSettings { bitrate_kbps: 128, ..base.clone() };
+        assert!(audio_restart_needed(&base, &bitrate));
+
+        let game_off = AudioSettings { game_audio: false, ..base.clone() };
+        assert!(audio_restart_needed(&base, &game_off));
+
+        let comp = AudioSettings { mic_compressor: false, ..base.clone() };
+        assert!(audio_restart_needed(&base, &comp));
+
+        let dev = AudioSettings { mic_device: Some("dev-1".into()), ..base.clone() };
+        assert!(audio_restart_needed(&base, &dev));
+
+        let mut gain = base.clone();
+        gain.mix_gain_db.mic = -6.0;
+        assert!(audio_restart_needed(&base, &gain));
+
+        let mut apps = base.clone();
+        apps.app_tracks[0].enabled = false;
+        assert!(audio_restart_needed(&base, &apps));
+    }
+
+    #[derive(Clone, Default)]
+    struct TrackedAudio {
+        track: Option<TrackId>,
+        starts: Arc<Mutex<Vec<u32>>>,
+        stops: Arc<AtomicUsize>,
+    }
+
+    impl AudioSource for TrackedAudio {
+        fn track(&self) -> TrackId {
+            self.track.unwrap_or(TrackId::GameAudio)
+        }
+        fn start(
+            &mut self,
+            config: &AudioStart,
+            _: SharedSink,
+            _: Emit<HealthEvent>,
+        ) -> Result<(), SourceError> {
+            self.starts.lock().unwrap().push(config.bitrate_bps);
+            Ok(())
+        }
+        fn stop(&mut self) {
+            self.stops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn changed_audio_settings_restart_running_audio_with_new_config() {
+        let mut settings = screen_settings();
+        settings.audio.mic = MicMode::AlwaysOn;
+        let game = TrackedAudio { track: Some(TrackId::GameAudio), ..TrackedAudio::default() };
+        let mic = TrackedAudio { track: Some(TrackId::Mic), ..TrackedAudio::default() };
+        let ports = Ports {
+            game_audio: Some(Box::new(game.clone())),
+            mic: Some(Box::new(mic.clone())),
+            ..Ports::default()
+        };
+        let (engine, _) = spawn_in(settings.clone(), ports);
+        wait_for(&engine, |e| matches!(e, EngineEvent::Status(s) if s.mic == MicState::Live));
+        assert_eq!(*game.starts.lock().unwrap(), [192_000]);
+        assert_eq!(*mic.starts.lock().unwrap(), [192_000]);
+
+        // Toggling AlwaysOn -> PushToTalk only flips the gate without restarting audio.
+        settings.audio.mic = MicMode::PushToTalk;
+        engine.send(Command::ApplySettings(Box::new(settings.clone()))).unwrap();
+        wait_for(&engine, |e| matches!(e, EngineEvent::Status(s) if s.mic == MicState::Muted));
+        assert_eq!(game.starts.lock().unwrap().len(), 1);
+        assert_eq!(mic.starts.lock().unwrap().len(), 1);
+
+        // Changing bitrate restarts running audio with the new bitrate.
+        settings.audio.bitrate_kbps = 128;
+        engine.send(Command::ApplySettings(Box::new(settings.clone()))).unwrap();
+        // Barrier: wait for status after ApplySettings.
+        wait_for(&engine, |e| matches!(e, EngineEvent::Status(_)));
+        assert_eq!(*game.starts.lock().unwrap(), [192_000, 128_000]);
+        assert_eq!(*mic.starts.lock().unwrap(), [192_000, 128_000]);
+
+        // Disabling game_audio stops it and does not restart it.
+        settings.audio.game_audio = false;
+        engine.send(Command::ApplySettings(Box::new(settings))).unwrap();
+        wait_for(&engine, |e| matches!(e, EngineEvent::Status(_)));
+        assert_eq!(game.starts.lock().unwrap().len(), 2, "game audio stayed stopped");
+        assert_eq!(mic.starts.lock().unwrap().len(), 3, "mic restarted");
+        assert_eq!(game.stops.load(Ordering::Relaxed), 2);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn watchdog_reinit_preserves_new_encoders_first_idr_gop() {
+        struct ReinitIdrVideo {
+            starts: usize,
+        }
+        impl VideoSource for ReinitIdrVideo {
+            fn start(
+                &mut self,
+                _: &VideoStart,
+                sink: SharedSink,
+                health: Emit<HealthEvent>,
+            ) -> Result<Codec, SourceError> {
+                self.starts += 1;
+                let mut stream = zc_core::testing::SyntheticStream::new();
+                if self.starts == 1 {
+                    // First start: push 1s of video, then inject an encoder fault.
+                    for p in stream.take_secs(1) {
+                        sink.push(p.view());
+                    }
+                    health(HealthEvent::EncoderFault { hresult: -1 });
+                } else {
+                    // Rebuilt encoder: immediately emit its first IDR GOP (1s) and KeyframeEmitted.
+                    let offset = Hns::from_secs(5);
+                    for mut p in stream.take_secs(1) {
+                        p.meta.pts += offset;
+                        sink.push(p.view());
+                    }
+                    health(HealthEvent::KeyframeEmitted);
+                }
+                Ok(Codec::Hevc)
+            }
+            fn format(&self) -> Option<TrackInfo> {
+                Some(TrackInfo {
+                    track: TrackId::Video,
+                    label: "Video".into(),
+                    kind: TrackKind::Video {
+                        codec: Codec::Hevc,
+                        width: 1920,
+                        height: 1080,
+                        fps: 60,
+                    },
+                    codec_private: Vec::new(),
+                })
+            }
+            fn stop(&mut self) {}
+            fn request_keyframe(&mut self) {}
+            fn screenshot(&mut self, _: &Path) -> Result<(), SourceError> {
+                Err(SourceError::Unsupported("none".into()))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("zeroclip-reinit-idr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut settings = screen_settings();
+        settings.recording.output_dir = Some(dir.clone());
+        let ports =
+            Ports { video: Some(Box::new(ReinitIdrVideo { starts: 0 })), ..Ports::default() };
+        let (engine, _) = spawn_in(settings, ports);
+
+        // Wait until recovery finishes (back in Running after Resuming).
+        let mut saw_resuming = false;
+        loop {
+            match engine.wait_event(TIMEOUT).expect("watchdog recovery event") {
+                EngineEvent::Status(s) if s.watchdog == WatchdogState::Resuming => {
+                    saw_resuming = true;
+                }
+                EngineEvent::Status(s)
+                    if saw_resuming && s.watchdog == WatchdogState::Running && s.capturing =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        // The new encoder's first IDR GOP pushed during `reinit` must still be in the DVR buffer.
+        engine.send(Command::SaveClip).unwrap();
+        let event = wait_for(&engine, |e| matches!(e, EngineEvent::ClipSaved { .. }));
+        let EngineEvent::ClipSaved { path, duration } = event else { unreachable!() };
+        assert!(path.is_file());
+        assert!(duration > Hns::ZERO, "first IDR GOP was preserved: {duration:?}");
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
