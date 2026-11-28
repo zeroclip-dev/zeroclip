@@ -58,6 +58,8 @@ pub enum EngineEvent {
         path: PathBuf,
         /// How long.
         duration: Hns,
+        /// Executable name of the game being clipped, resolved before any game release.
+        game: Option<String>,
     },
     /// A bookmark was added to the running recording, `at` into it.
     BookmarkAdded {
@@ -80,6 +82,8 @@ pub enum EngineEvent {
         path: PathBuf,
         /// Its length.
         duration: Hns,
+        /// Executable name of the game being recorded, resolved before any game release.
+        game: Option<String>,
     },
     /// A game profile was applied after a focus change.
     ProfileApplied {
@@ -160,12 +164,15 @@ pub struct EngineStatus {
     pub buffer_window: Hns,
     /// Watchdog state.
     pub watchdog: WatchdogState,
-    /// Executable of the focused game, if any.
+    /// Executable of the active tracked or captured game, if any (`None` when browsing desktop
+    /// apps).
     pub game: Option<String>,
-    /// Executable file names that had focus recently and have no profile, newest first,
-    /// at most 8.
+    /// Executable file name of the current foreground window, if any (used by UI banners such as
+    /// the focus prompt without polluting `game`).
+    pub foreground_exe: Option<String>,
+    /// Executable file names of recently tracked or profiled games, newest first, at most 8.
     pub recent_games: Vec<String>,
-    /// The game being recorded: unlike `game`, it doesn't change when you alt-tab to the
+    /// The game being recorded: unlike `foreground_exe`, it doesn't change when you alt-tab to the
     /// taskbar or another app. Clips are tagged with this one.
     pub tracked_game: Option<String>,
 }

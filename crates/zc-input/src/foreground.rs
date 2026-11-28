@@ -10,26 +10,81 @@ use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW,
 };
-use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EVENT_SYSTEM_FOREGROUND, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
-    IsZoomed, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, GWL_STYLE, GetForegroundWindow,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsZoomed, OBJID_WINDOW,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_CAPTION, WS_THICKFRAME,
 };
 use windows::core::PWSTR;
 use zc_core::ports::{OsEvent, SourceError};
 use zc_win::error::platform_error;
 
+/// Minimum window dimensions accepted for foreground reporting / WGC window capture, so tiny
+/// splash/launcher popups don't stall capture.
+pub const MIN_CAPTURE_WIDTH: i32 = 320;
+/// Minimum window height accepted for foreground reporting / WGC window capture.
+pub const MIN_CAPTURE_HEIGHT: i32 = 240;
+
 type Emitter = Box<dyn FnMut(OsEvent)>;
+
+/// Deduplicates foreground reports by `(hwnd, pid, fullscreen)` so `EVENT_OBJECT_LOCATIONCHANGE`
+/// only emits when focus or fullscreen state actually changes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ForegroundDedup {
+    last: Option<(isize, u32, bool)>,
+}
+
+impl ForegroundDedup {
+    fn accept(&mut self, hwnd: isize, pid: u32, fullscreen: bool) -> bool {
+        let key = (hwnd, pid, fullscreen);
+        if self.last == Some(key) {
+            return false;
+        }
+        self.last = Some(key);
+        true
+    }
+
+    fn reset(&mut self) {
+        self.last = None;
+    }
+}
 
 thread_local! {
     // The WinEvent callback has no user-data pointer, so it finds the emitter here.
     // It only runs on the thread that installed the hook.
     static EMIT: RefCell<Option<Emitter>> = const { RefCell::new(None) };
+    static DEDUP: RefCell<ForegroundDedup> = const { RefCell::new(ForegroundDedup { last: None }) };
+}
+
+fn is_tiny_window(width: i32, height: i32) -> bool {
+    width < MIN_CAPTURE_WIDTH || height < MIN_CAPTURE_HEIGHT
+}
+
+fn window_dimensions(hwnd: HWND) -> Option<(i32, i32)> {
+    let mut rect = RECT::default();
+    // SAFETY: `rect` is a valid out-parameter for the call; it is only read on success.
+    unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
+    Some((rect.right - rect.left, rect.bottom - rect.top))
 }
 
 fn report(hwnd: HWND) {
+    let Some((width, height)) = window_dimensions(hwnd) else {
+        return;
+    };
+    if is_tiny_window(width, height) {
+        return;
+    }
     if let Some((pid, exe)) = process_for_window(hwnd) {
         let fullscreen = covers_its_monitor(hwnd);
+        let changed = DEDUP.with(|cell| {
+            // try_borrow_mut: a panic must never unwind out of the extern callback.
+            cell.try_borrow_mut()
+                .is_ok_and(|mut dedup| dedup.accept(hwnd.0 as isize, pid, fullscreen))
+        });
+        if !changed {
+            return;
+        }
         EMIT.with(|cell| {
             // try_borrow: a panic must never unwind out of the extern callback.
             if let Ok(mut emit) = cell.try_borrow_mut()
@@ -41,10 +96,17 @@ fn report(hwnd: HWND) {
     }
 }
 
+fn is_decorated_chrome(style: u32) -> bool {
+    (style & WS_CAPTION.0) == WS_CAPTION.0 || (style & WS_THICKFRAME.0) != 0
+}
+
 /// Whether the window covers its whole monitor: fullscreen, or borderless on it. A
-/// maximised window doesn't count, even when it overshoots the monitor by its frame (no taskbar
-/// on that monitor, or an auto-hide taskbar): it is checked with
-/// [IsZoomed](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-iszoomed) first.
+/// maximised window with standard decorated chrome (`WS_CAPTION` or `WS_THICKFRAME`) doesn't
+/// count, even when it overshoots the monitor by its frame (no taskbar on that monitor, or an
+/// auto-hide taskbar): it is checked with
+/// [IsZoomed](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-iszoomed) and
+/// [GetWindowLongPtrW](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-getwindowlongptrw)
+/// first. Borderless maximised windows that cover `rcMonitor` still count as fullscreen.
 /// Otherwise compares [GetWindowRect](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-getwindowrect)
 /// with the monitor's `rcMonitor` from [MONITORINFO](https://learn.microsoft.com/windows/win32/api/winuser/ns-winuser-monitorinfo).
 /// `false` when either can't be read (the window closed already).
@@ -52,7 +114,11 @@ fn report(hwnd: HWND) {
 pub fn covers_its_monitor(hwnd: HWND) -> bool {
     // SAFETY: plain FFI call; a bad handle gives FALSE.
     if unsafe { IsZoomed(hwnd) }.as_bool() {
-        return false;
+        // SAFETY: `GetWindowLongPtrW` reads the style of `hwnd`; a bad handle gives 0.
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+        if is_decorated_chrome(style) {
+            return false;
+        }
     }
     let mut window = RECT::default();
     // SAFETY: `window` is a valid out-parameter for the call; it is only read on success.
@@ -77,7 +143,7 @@ pub fn covers_its_monitor(hwnd: HWND) -> bool {
         && window.bottom >= m.bottom
 }
 
-unsafe extern "system" fn on_foreground(
+unsafe extern "system" fn on_win_event(
     _hook: HWINEVENTHOOK,
     event: u32,
     hwnd: HWND,
@@ -86,38 +152,64 @@ unsafe extern "system" fn on_foreground(
     _thread: u32,
     _time: u32,
 ) {
-    if event == EVENT_SYSTEM_FOREGROUND && id_object == OBJID_WINDOW.0 {
+    if (event == EVENT_SYSTEM_FOREGROUND || event == EVENT_OBJECT_LOCATIONCHANGE)
+        && id_object == OBJID_WINDOW.0
+        && !hwnd.0.is_null()
+        // SAFETY: plain FFI call returning the current foreground HWND.
+        && unsafe { GetForegroundWindow() } == hwnd
+    {
         report(hwnd);
     }
 }
 
-/// Installs the foreground hook on the current (message) thread
+/// Installs the foreground and location-change hooks on the current (message) thread
 /// ([SetWinEventHook](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-setwineventhook)),
 /// and reports the window that has focus right now.
 ///
 /// Out-of-context, so nothing is injected into other processes, and our own
-/// windows are skipped. The hook goes away with the thread that installed it, so
+/// windows are skipped. The hooks go away with the thread that installed them, so
 /// stopping the message thread is enough.
 ///
 /// # Errors
-/// The hook couldn't be installed.
+/// A hook couldn't be installed.
 pub fn install(emit: impl FnMut(OsEvent) + 'static) -> Result<(), SourceError> {
     EMIT.with(|cell| *cell.borrow_mut() = Some(Box::new(emit)));
+    DEDUP.with(|cell| cell.borrow_mut().reset());
     // SAFETY: a valid callback with the WINEVENTPROC signature; out-of-context, so
     // it runs on this thread's message loop.
-    let hook = unsafe {
+    let fg_hook = unsafe {
         SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
             EVENT_SYSTEM_FOREGROUND,
             None,
-            Some(on_foreground),
+            Some(on_win_event),
             0,
             0,
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
         )
     };
-    if hook.is_invalid() {
+    if fg_hook.is_invalid() {
         return Err(platform_error("SetWinEventHook", &windows::core::Error::from_thread()));
+    }
+    // SAFETY: a valid callback with the WINEVENTPROC signature; scoped strictly to
+    // EVENT_OBJECT_LOCATIONCHANGE so non-location events aren't delivered, catching games that
+    // open windowed and resize to fullscreen seconds later.
+    let loc_hook = unsafe {
+        SetWinEventHook(
+            EVENT_OBJECT_LOCATIONCHANGE,
+            EVENT_OBJECT_LOCATIONCHANGE,
+            None,
+            Some(on_win_event),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    };
+    if loc_hook.is_invalid() {
+        let err = windows::core::Error::from_thread();
+        // SAFETY: `fg_hook` was just created on this thread and is valid.
+        let _ = unsafe { UnhookWinEvent(fg_hook) };
+        return Err(platform_error("SetWinEventHook", &err));
     }
     // SAFETY: plain FFI calls.
     let (current, own_pid) = unsafe { (GetForegroundWindow(), GetCurrentProcessId()) };
@@ -179,5 +271,37 @@ mod tests {
         let (pid, exe) = process_for_window(hwnd).expect("our own window");
         assert_eq!(pid, std::process::id());
         assert!(exe.to_ascii_lowercase().ends_with(".exe"), "{exe}");
+    }
+
+    #[test]
+    fn borderless_maximized_is_not_rejected_as_decorated_chrome() {
+        use windows::Win32::UI::WindowsAndMessaging::{WS_BORDER, WS_OVERLAPPEDWINDOW, WS_POPUP};
+        assert!(is_decorated_chrome(WS_OVERLAPPEDWINDOW.0));
+        assert!(is_decorated_chrome(WS_CAPTION.0));
+        assert!(is_decorated_chrome(WS_THICKFRAME.0));
+        assert!(!is_decorated_chrome(WS_POPUP.0));
+        assert!(!is_decorated_chrome(WS_POPUP.0 | WS_BORDER.0));
+    }
+
+    #[test]
+    fn tiny_splash_windows_are_skipped() {
+        assert!(is_tiny_window(0, 0));
+        assert!(is_tiny_window(319, 240));
+        assert!(is_tiny_window(320, 239));
+        assert!(!is_tiny_window(320, 240));
+        assert!(!is_tiny_window(1920, 1080));
+    }
+
+    #[test]
+    fn foreground_dedup_emits_only_when_hwnd_pid_or_fullscreen_changes() {
+        let mut dedup = ForegroundDedup::default();
+        assert!(dedup.accept(100, 42, false));
+        assert!(!dedup.accept(100, 42, false), "identical location change is suppressed");
+        assert!(dedup.accept(100, 42, true), "delayed transition to fullscreen emits");
+        assert!(!dedup.accept(100, 42, true), "repeat fullscreen location change is suppressed");
+        assert!(dedup.accept(200, 99, false), "focus moving to another window emits");
+        assert!(dedup.accept(100, 42, true), "returning to the game emits again");
+        dedup.reset();
+        assert!(dedup.accept(100, 42, true), "reset clears prior state");
     }
 }

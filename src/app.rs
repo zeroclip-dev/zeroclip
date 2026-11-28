@@ -734,10 +734,10 @@ impl ZeroClipApp {
         true
     }
 
-    /// Records which game `clip` came from (the tracked game, not whatever is focused now, so
-    /// an alt-tab to the taskbar doesn't tag it "explorer") so Clips can group by game.
-    fn tag_game(&self, clip: &Path) {
-        if let Some(game) = &self.status.tracked_game {
+    /// Records which game `clip` came from (preferring the explicit game resolved by the engine
+    /// before any game release, falling back to `tracked_game`) so Clips can group by game.
+    fn tag_game(&self, clip: &Path, explicit_game: Option<&str>) {
+        if let Some(game) = explicit_game.or(self.status.tracked_game.as_deref()) {
             let name =
                 game.strip_suffix(".exe").or_else(|| game.strip_suffix(".EXE")).unwrap_or(game);
             zc_core::game_tag::save(clip, name);
@@ -760,9 +760,9 @@ impl ZeroClipApp {
                     self.saving_since = Some(Instant::now());
                     self.show_toast(ToastKind::Saving, cx);
                 }
-                EngineEvent::ClipSaved { path, duration } => {
+                EngineEvent::ClipSaved { path, duration, game } => {
                     self.saving_since = None;
-                    self.tag_game(&path);
+                    self.tag_game(&path, game.as_deref());
                     if !self.finish_clip(path.clone(), cx) {
                         self.clips.invalidate();
                     }
@@ -788,8 +788,8 @@ impl ZeroClipApp {
                     self.show_toast(ToastKind::RecordingStarted, cx);
                     self.notify(NoticeLevel::Info, format!("Recording to {}", path.display()));
                 }
-                EngineEvent::RecordingStopped { path, duration } => {
-                    self.tag_game(&path);
+                EngineEvent::RecordingStopped { path, duration, game } => {
+                    self.tag_game(&path, game.as_deref());
                     if !self.finish_clip(path.clone(), cx) {
                         self.clips.invalidate();
                     }
