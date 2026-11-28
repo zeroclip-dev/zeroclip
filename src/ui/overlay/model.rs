@@ -13,8 +13,8 @@ pub const HOLD: Duration = Duration::from_millis(2_600);
 /// Fade-in and fade-out each. Hold + two fades is about 3 s on screen.
 pub const FADE: Duration = Duration::from_millis(200);
 
-/// The three events the overlay reports. Each variant carries only what its text needs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The events the overlay reports. Each variant carries only what its text needs.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToastKind {
     /// The save hotkey was pressed; the clip is being written.
     Saving,
@@ -28,6 +28,8 @@ pub enum ToastKind {
     ScreenshotTaken,
     /// A moment of the running recording was marked, `at` into it.
     Bookmarked { at: Hns },
+    /// A tracked game session is active with its DVR buffer window.
+    GameReady { game: String, window: Hns },
 }
 
 /// The two lines on a card. `detail` is optional.
@@ -37,12 +39,23 @@ pub struct ToastText {
     pub detail: Option<String>,
 }
 
+/// Strips a trailing `.exe` suffix case-insensitively and trims surrounding whitespace.
+fn clean_game_name(name: &str) -> &str {
+    let trimmed = name.trim();
+    let suffix_start = trimmed.len().saturating_sub(4);
+    if trimmed.get(suffix_start..).is_some_and(|s| s.eq_ignore_ascii_case(".exe")) {
+        &trimmed[..suffix_start]
+    } else {
+        trimmed
+    }
+}
+
 /// What the card says.
-pub fn toast_text(kind: ToastKind) -> ToastText {
+pub fn toast_text(kind: &ToastKind) -> ToastText {
     match kind {
         ToastKind::Saving => ToastText { title: "Saving clip…".into(), detail: None },
         ToastKind::ClipSaved { length } => ToastText {
-            title: format!("Clipped last {}", human_duration(length)),
+            title: format!("Clipped last {}", human_duration(*length)),
             detail: Some("Saved to Clips".into()),
         },
         ToastKind::RecordingStarted => {
@@ -50,20 +63,26 @@ pub fn toast_text(kind: ToastKind) -> ToastText {
         }
         ToastKind::RecordingStopped { length } => ToastText {
             title: "Recording stopped".into(),
-            detail: Some(format!("{} recorded", human_duration(length))),
+            detail: Some(format!("{} recorded", human_duration(*length))),
         },
         ToastKind::ScreenshotTaken => ToastText { title: "Screenshot saved".into(), detail: None },
         ToastKind::Bookmarked { at } => ToastText {
             title: "Bookmarked".into(),
-            detail: Some(format!("{} into the recording", human_duration(at))),
+            detail: Some(format!("{} into the recording", human_duration(*at))),
+        },
+        ToastKind::GameReady { game, window } => ToastText {
+            title: format!("Clipping {}", clean_game_name(game)),
+            detail: Some(format!("Last {} buffered", human_duration(*window))),
         },
     }
 }
 
 /// The colour of the status dot. Red marks recording, as it does in the top bar.
-pub fn accent(kind: ToastKind) -> u32 {
+pub fn accent(kind: &ToastKind) -> u32 {
     match kind {
-        ToastKind::Saving | ToastKind::ClipSaved { .. } => theme::BRAND,
+        ToastKind::Saving | ToastKind::ClipSaved { .. } | ToastKind::GameReady { .. } => {
+            theme::BRAND
+        }
         ToastKind::RecordingStarted => theme::DANGER,
         ToastKind::RecordingStopped { .. } => theme::MUTED_FG,
         ToastKind::ScreenshotTaken => theme::FG,
@@ -72,9 +91,11 @@ pub fn accent(kind: ToastKind) -> u32 {
 }
 
 /// The 1 px hairline border around the floating toast card, subtly tinted for active states.
-pub fn border(kind: ToastKind) -> u32 {
+pub fn border(kind: &ToastKind) -> u32 {
     match kind {
-        ToastKind::Saving | ToastKind::ClipSaved { .. } => theme::BRAND_BORDER,
+        ToastKind::Saving | ToastKind::ClipSaved { .. } | ToastKind::GameReady { .. } => {
+            theme::BRAND_BORDER
+        }
         ToastKind::RecordingStarted => theme::DANGER_BORDER,
         ToastKind::Bookmarked { .. } => theme::WARN_BORDER,
         ToastKind::RecordingStopped { .. } | ToastKind::ScreenshotTaken => theme::BORDER_STRONG,
@@ -87,20 +108,41 @@ mod tests {
 
     #[test]
     fn clip_text_names_the_real_length() {
-        let text = toast_text(ToastKind::ClipSaved { length: Hns::from_secs(20 * 60) });
+        let text = toast_text(&ToastKind::ClipSaved { length: Hns::from_secs(20 * 60) });
         assert_eq!(text.title, "Clipped last 20 min");
-        let short = toast_text(ToastKind::ClipSaved { length: Hns::from_secs(45) });
+        let short = toast_text(&ToastKind::ClipSaved { length: Hns::from_secs(45) });
         assert_eq!(short.title, "Clipped last 45 s");
     }
 
     #[test]
     fn each_event_has_its_own_text() {
-        assert_eq!(toast_text(ToastKind::Saving).title, "Saving clip…");
-        assert_eq!(toast_text(ToastKind::RecordingStarted).title, "Recording started");
-        let stopped = toast_text(ToastKind::RecordingStopped { length: Hns::from_secs(90) });
+        assert_eq!(toast_text(&ToastKind::Saving).title, "Saving clip…");
+        assert_eq!(toast_text(&ToastKind::RecordingStarted).title, "Recording started");
+        let stopped = toast_text(&ToastKind::RecordingStopped { length: Hns::from_secs(90) });
         assert_eq!(stopped.title, "Recording stopped");
         assert_eq!(stopped.detail.as_deref(), Some("1 min 30 s recorded"));
-        assert_eq!(toast_text(ToastKind::ScreenshotTaken).title, "Screenshot saved");
+        assert_eq!(toast_text(&ToastKind::ScreenshotTaken).title, "Screenshot saved");
+    }
+
+    #[test]
+    fn game_ready_strips_exe_and_formats_buffer_window() {
+        let lower = ToastKind::GameReady {
+            game: "Valorant-Win64-Shipping.exe".into(),
+            window: Hns::from_secs(120),
+        };
+        let text = toast_text(&lower);
+        assert_eq!(text.title, "Clipping Valorant-Win64-Shipping");
+        assert_eq!(text.detail.as_deref(), Some("Last 2 min buffered"));
+        assert_eq!(accent(&lower), theme::BRAND);
+        assert_eq!(border(&lower), theme::BRAND_BORDER);
+
+        let upper = ToastKind::GameReady { game: "HADES2.EXE".into(), window: Hns::from_secs(45) };
+        let upper_text = toast_text(&upper);
+        assert_eq!(upper_text.title, "Clipping HADES2");
+        assert_eq!(upper_text.detail.as_deref(), Some("Last 45 s buffered"));
+
+        let no_ext = ToastKind::GameReady { game: "Minecraft".into(), window: Hns::from_secs(30) };
+        assert_eq!(toast_text(&no_ext).title, "Clipping Minecraft");
     }
 
     #[test]
@@ -110,17 +152,17 @@ mod tests {
 
     #[test]
     fn border_matches_semantic_state() {
-        assert_eq!(border(ToastKind::Saving), theme::BRAND_BORDER);
+        assert_eq!(border(&ToastKind::Saving), theme::BRAND_BORDER);
         assert_eq!(
-            border(ToastKind::ClipSaved { length: Hns::from_secs(30) }),
+            border(&ToastKind::ClipSaved { length: Hns::from_secs(30) }),
             theme::BRAND_BORDER
         );
-        assert_eq!(border(ToastKind::RecordingStarted), theme::DANGER_BORDER);
-        assert_eq!(border(ToastKind::Bookmarked { at: Hns::from_secs(10) }), theme::WARN_BORDER);
+        assert_eq!(border(&ToastKind::RecordingStarted), theme::DANGER_BORDER);
+        assert_eq!(border(&ToastKind::Bookmarked { at: Hns::from_secs(10) }), theme::WARN_BORDER);
         assert_eq!(
-            border(ToastKind::RecordingStopped { length: Hns::from_secs(30) }),
+            border(&ToastKind::RecordingStopped { length: Hns::from_secs(30) }),
             theme::BORDER_STRONG
         );
-        assert_eq!(border(ToastKind::ScreenshotTaken), theme::BORDER_STRONG);
+        assert_eq!(border(&ToastKind::ScreenshotTaken), theme::BORDER_STRONG);
     }
 }
