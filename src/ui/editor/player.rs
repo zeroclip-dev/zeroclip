@@ -18,26 +18,27 @@
 //! on a background thread so pausing never stalls the UI and never leaves background decode
 //! running.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel, sync_channel};
 use std::time::{Duration, Instant};
 
 use gpui::RenderImage;
 use image::{Frame, Rgba, RgbaImage};
 use zc_audio::{PCM_CHANNELS, PCM_RATE, PcmPlayer};
 use zc_core::Hns;
-use zc_editor::ffmpeg::{EnvelopePoint, Ffmpeg, SILENT_DB, frames_args};
+use zc_editor::ffmpeg::{
+    EnvelopePoint, Ffmpeg, SILENT_DB, ffmpeg_time, frames_args, preview_frames_args,
+};
 
-/// Size every frame is made at: full HD at 60 fps, so the editor and clip viewer show what was
-/// recorded. Larger sources are scaled down to fit.
-// ponytail: raw BGRA over a pipe is ~500 MB/s at this size; decode on the GPU if it shows in profiles.
-const WIDTH: u32 = 1920;
-const HEIGHT: u32 = 1080;
+/// Default preview frame dimensions (max 720p): cuts pipe bandwidth >2x vs 1080p while keeping
+/// crisp editorial playback. Export always runs at the source clip's native full resolution.
+const WIDTH: u32 = 1280;
+const HEIGHT: u32 = 720;
 const FPS: u32 = 60;
 /// Frames that may wait between the reader thread and the screen.
 const BACKLOG: usize = 6;
@@ -104,6 +105,116 @@ pub fn scale_pcm_chunk(samples: &mut [f32], start: f32, end: f32, channels: usiz
     for (f, frame) in samples.chunks_exact_mut(channels).enumerate() {
         let gain = start + (end - start) * (f + 1) as f32 / frames as f32;
         frame.iter_mut().for_each(|s| *s *= gain);
+    }
+}
+
+/// Maximum number of per-track slots in [`LiveMixState`].
+pub const MAX_LIVE_TRACKS: usize = 32;
+
+/// Lock-free atomic state for one audio track in the live mixer.
+pub struct LiveTrackMix {
+    mute: AtomicBool,
+    gain_db_bits: AtomicU32,
+}
+
+impl Default for LiveTrackMix {
+    fn default() -> Self {
+        Self { mute: AtomicBool::new(false), gain_db_bits: AtomicU32::new(0.0_f32.to_bits()) }
+    }
+}
+
+/// Lock-free shared mixer state read on every audio chunk by the preview PCM mixer thread, so
+/// toggling Mute, Solo, Track Gain, or Preview Volume never restarts `ffmpeg` or WASAPI.
+pub struct LiveMixState {
+    enabled: AtomicBool,
+    preview_gain: AtomicU32,
+    solo: AtomicI32,
+    tracks: [LiveTrackMix; MAX_LIVE_TRACKS],
+}
+
+impl Default for LiveMixState {
+    fn default() -> Self {
+        Self {
+            enabled: AtomicBool::new(false),
+            preview_gain: AtomicU32::new(1.0_f32.to_bits()),
+            solo: AtomicI32::new(-1),
+            tracks: std::array::from_fn(|_| LiveTrackMix::default()),
+        }
+    }
+}
+
+/// Plain-value snapshot of [`LiveMixState`] captured once per audio chunk.
+#[derive(Clone, Debug)]
+pub struct LiveMixSnapshot {
+    pub preview_gain: f32,
+    pub solo: Option<usize>,
+    pub track_mute: [bool; MAX_LIVE_TRACKS],
+    pub track_gain_db: [f64; MAX_LIVE_TRACKS],
+}
+
+impl Default for LiveMixSnapshot {
+    fn default() -> Self {
+        Self {
+            preview_gain: 1.0,
+            solo: None,
+            track_mute: [false; MAX_LIVE_TRACKS],
+            track_gain_db: [0.0; MAX_LIVE_TRACKS],
+        }
+    }
+}
+
+impl LiveMixState {
+    /// Enables live-mix mode (used by the multi-track editor; `VideoPlayerView` leaves it off).
+    pub fn set_enabled(&self, on: bool) {
+        self.enabled.store(on, Ordering::Release);
+    }
+
+    /// Returns whether live-mix mode is active.
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    /// Sets the preview monitor's linear volume multiplier (`0.0..=1.0`).
+    pub fn set_preview_gain(&self, gain: f32) {
+        self.preview_gain.store(gain.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+
+    /// Reads the current preview monitor linear gain.
+    #[must_use]
+    pub fn preview_gain(&self) -> f32 {
+        f32::from_bits(self.preview_gain.load(Ordering::Relaxed))
+    }
+
+    /// Sets the soloed track index (`None` = all unmuted tracks).
+    pub fn set_solo(&self, solo: Option<usize>) {
+        let val = solo.and_then(|s| i32::try_from(s).ok()).unwrap_or(-1);
+        self.solo.store(val, Ordering::Release);
+    }
+
+    /// Updates track `t`'s mute and gain in dB atomically.
+    pub fn set_track(&self, t: usize, mute: bool, gain_db: f64) {
+        if let Some(slot) = self.tracks.get(t) {
+            slot.mute.store(mute, Ordering::Release);
+            let db = if gain_db.is_finite() { gain_db as f32 } else { 0.0 };
+            slot.gain_db_bits.store(db.to_bits(), Ordering::Release);
+        }
+    }
+
+    /// Captures a consistent per-chunk snapshot without locks or allocations.
+    #[must_use]
+    pub fn snapshot(&self) -> LiveMixSnapshot {
+        let preview_gain = self.preview_gain();
+        let solo_raw = self.solo.load(Ordering::Acquire);
+        let solo = usize::try_from(solo_raw).ok();
+        let mut track_mute = [false; MAX_LIVE_TRACKS];
+        let mut track_gain_db = [0.0_f64; MAX_LIVE_TRACKS];
+        for (idx, slot) in self.tracks.iter().enumerate() {
+            track_mute[idx] = slot.mute.load(Ordering::Acquire);
+            let db = f64::from(f32::from_bits(slot.gain_db_bits.load(Ordering::Relaxed)));
+            track_gain_db[idx] = if db.is_finite() { db } else { 0.0 };
+        }
+        LiveMixSnapshot { preview_gain, solo, track_mute, track_gain_db }
     }
 }
 
@@ -208,12 +319,13 @@ pub fn active_sounds(sounds: &[Sound], solo: Option<usize>) -> Vec<Sound> {
     sounds.iter().filter(|s| !s.mute && solo.is_none_or(|id| s.track == id)).cloned().collect()
 }
 
-/// Evaluates the linear gain multiplier for `sound` at `time_secs` seconds into playback.
+/// Evaluates the linear gain multiplier for `sound` at `time_secs` seconds into playback,
+/// adding `db_offset` (from the live track mixer) to non-silent levels.
 ///
 /// Respects `mute`, explicit `silence_ranges`, and envelope dips at or below [`SILENT_DB`]
 /// (all returning exact `0.0`).
 #[must_use]
-pub fn sound_gain_at(sound: &Sound, time_secs: f64) -> f32 {
+pub fn sound_gain_at_with_offset(sound: &Sound, time_secs: f64, db_offset: f64) -> f32 {
     if sound.mute || !time_secs.is_finite() {
         return 0.0;
     }
@@ -221,14 +333,24 @@ pub fn sound_gain_at(sound: &Sound, time_secs: f64) -> f32 {
     if sound.silence_ranges.iter().any(|&(start, end)| t_hns >= start && t_hns < end) {
         return 0.0;
     }
-    let db = match sound.line.as_deref() {
+    let base_db = match sound.line.as_deref() {
         Some(points) if !points.is_empty() => eval_envelope_db(points, time_secs),
         _ => sound.gain_db,
     };
-    if !db.is_finite() || db <= SILENT_DB {
+    if !base_db.is_finite() || base_db <= SILENT_DB {
+        return 0.0;
+    }
+    let db = (base_db + db_offset).clamp(SILENT_DB, 12.0);
+    if db <= SILENT_DB {
         return 0.0;
     }
     10.0_f64.powf(db / 20.0) as f32
+}
+
+/// Evaluates the linear gain multiplier for `sound` at `time_secs` seconds into playback.
+#[must_use]
+pub fn sound_gain_at(sound: &Sound, time_secs: f64) -> f32 {
+    sound_gain_at_with_offset(sound, time_secs, 0.0)
 }
 
 /// Piecewise-linear interpolation of an envelope in dB, flat before the first point and after
@@ -302,6 +424,99 @@ pub fn mix_audio_chunk(
     }
 }
 
+/// Mixes interleaved PCM streams into `out` using lock-free [`LiveMixSnapshot`] settings
+/// (per-track mute/gain + solo), smoothly ramping per-track gain changes over up to 128 frames
+/// (~2.7 ms at 48 kHz) so toggling Mute, Solo, or Track Gain never clicks.
+#[expect(clippy::too_many_arguments, reason = "hot-path chunk mixer avoiding allocations")]
+pub fn mix_audio_chunk_live(
+    tracks: &[Sound],
+    streams: &[&[f32]],
+    item_solo: Option<usize>,
+    live: &LiveMixSnapshot,
+    prev_gains: &mut [f32],
+    start_frame: u64,
+    sample_rate: u32,
+    channels: usize,
+    out: &mut [f32],
+) {
+    out.fill(0.0);
+    if channels == 0 || sample_rate == 0 || out.is_empty() {
+        return;
+    }
+    let frames = out.len() / channels;
+    let inv_rate = 1.0 / f64::from(sample_rate);
+    let solo = if live.solo.is_some() { live.solo } else { item_solo };
+    let ramp_frames = frames.min(128);
+
+    for (idx, (track, pcm)) in tracks.iter().zip(streams.iter()).enumerate() {
+        let track_muted = track.mute
+            || live.track_mute.get(track.track).copied().unwrap_or(false)
+            || solo.is_some_and(|id| track.track != id);
+        let db_offset = live.track_gain_db.get(track.track).copied().unwrap_or(0.0);
+        let avail_frames = (pcm.len() / channels).min(frames);
+        if avail_frames == 0 {
+            continue;
+        }
+        let prev = prev_gains.get(idx).copied().unwrap_or(0.0);
+        let mut last_gain = prev;
+        let is_flat = track.line.is_none() && track.silence_ranges.is_empty();
+        if is_flat {
+            let target = if track_muted {
+                0.0
+            } else {
+                sound_gain_at_with_offset(track, start_frame as f64 * inv_rate, db_offset)
+            };
+            last_gain = target;
+            if prev == 0.0 && target == 0.0 {
+                if let Some(slot) = prev_gains.get_mut(idx) {
+                    *slot = 0.0;
+                }
+                continue;
+            }
+            for f in 0..avail_frames {
+                let gain = if f < ramp_frames && prev != target {
+                    prev + (target - prev) * (f + 1) as f32 / ramp_frames as f32
+                } else {
+                    target
+                };
+                if gain != 0.0 {
+                    let base = f * channels;
+                    for ch in 0..channels {
+                        out[base + ch] += pcm[base + ch] * gain;
+                    }
+                }
+            }
+        } else {
+            for f in 0..avail_frames {
+                let time_secs = (start_frame + f as u64) as f64 * inv_rate;
+                let target = if track_muted {
+                    0.0
+                } else {
+                    sound_gain_at_with_offset(track, time_secs, db_offset)
+                };
+                let gain = if f < ramp_frames {
+                    prev + (target - prev) * (f + 1) as f32 / ramp_frames as f32
+                } else {
+                    target
+                };
+                last_gain = target;
+                if gain != 0.0 {
+                    let base = f * channels;
+                    for ch in 0..channels {
+                        out[base + ch] += pcm[base + ch] * gain;
+                    }
+                }
+            }
+        }
+        if let Some(slot) = prev_gains.get_mut(idx) {
+            *slot = last_gain;
+        }
+    }
+    for sample in out.iter_mut() {
+        *sample = limit_sample(*sample);
+    }
+}
+
 /// One small picture of `path` at `at`, `w` x `h` pixels, for the timeline's thumbnails. `None`
 /// when ffmpeg can't make it.
 pub fn still(ffmpeg: &Ffmpeg, path: &Path, at: Hns, w: u32, h: u32) -> Option<Arc<RenderImage>> {
@@ -333,13 +548,17 @@ impl Decoder {
         ffmpeg: &Ffmpeg,
         path: &Path,
         at: Hns,
+        src_size: Option<(u32, u32)>,
         max_frames: Option<u32>,
     ) -> std::io::Result<Self> {
+        let (args, w, h) = match src_size {
+            Some((sw, sh)) if sw > 0 && sh > 0 => {
+                preview_frames_args(path, at, (sw, sh), FPS, max_frames)
+            }
+            _ => (frames_args(path, at, WIDTH, HEIGHT, FPS, max_frames), WIDTH, HEIGHT),
+        };
         let mut cmd = Command::new(&ffmpeg.exe);
-        cmd.args(frames_args(path, at, WIDTH, HEIGHT, FPS, max_frames))
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+        cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
         no_window(&mut cmd);
         let mut child = cmd.spawn()?;
         let Some(mut stdout) = child.stdout.take() else {
@@ -351,12 +570,12 @@ impl Decoder {
             // Ends when ffmpeg exits or is killed (the read fails), or the player is gone.
             loop {
                 // Each frame gets its own buffer, which the image then owns: no copy.
-                let mut raw = vec![0u8; (WIDTH * HEIGHT * 4) as usize];
+                let mut raw = vec![0u8; (w * h * 4) as usize];
                 if stdout.read_exact(&mut raw).is_err() {
                     break;
                 }
                 // ffmpeg's BGRA is the byte order GPUI wants, so the bytes go in as they are.
-                let Some(buffer) = RgbaImage::from_raw(WIDTH, HEIGHT, raw) else {
+                let Some(buffer) = RgbaImage::from_raw(w, h, raw) else {
                     break;
                 };
                 if tx.send(Arc::new(RenderImage::new(vec![Frame::new(buffer)]))).is_err() {
@@ -381,7 +600,19 @@ impl Drop for Decoder {
     }
 }
 
+/// One piece's audio decoding job pushed to a persistent [`AudioPlayback`] mixer thread.
+struct MixerJob {
+    pipes: Vec<ChildStdout>,
+    sounds: Vec<Sound>,
+    item_solo: Option<usize>,
+    expected_frames: u64,
+    timing_rate: u32,
+    finish_after: bool,
+    abort: Arc<AtomicBool>,
+}
+
 /// Running preview audio: `ffmpeg` PCM decoders -> a mixer thread -> the piece's [`PcmPlayer`].
+/// Reuses the open [`PcmPlayer`] across consecutive pieces when [`MixerJob`] queuing is active.
 pub(crate) struct AudioPlayback {
     pcm: PcmPlayer,
     /// The `ffmpeg` decoder processes feeding the mixer thread.
@@ -389,6 +620,12 @@ pub(crate) struct AudioPlayback {
     /// Signals the mixer thread to stop immediately on pause/seek.
     stop: Arc<AtomicBool>,
     began: Instant,
+    /// Optional channel for queuing the next piece onto the same open WASAPI stream.
+    job_tx: Option<Sender<MixerJob>>,
+    /// Abort handle for the currently queued piece on `job_tx`.
+    current_abort: Option<Arc<AtomicBool>>,
+    /// Exact output duration of the current piece (for `audio_offset` across piece seams).
+    current_output_hns: Hns,
 }
 
 /// Where the audio clock stands.
@@ -421,10 +658,33 @@ fn source_elapsed(played: Hns, rate: f64) -> f64 {
     played.as_secs_f64() * rate
 }
 
+/// Reaps killed decoder child processes on a background thread without stalling the UI.
+fn reap_decoders(mut decoders: Vec<Child>) {
+    if decoders.is_empty() {
+        return;
+    }
+    for dec in &mut decoders {
+        let _ = dec.kill();
+    }
+    std::thread::spawn(move || {
+        for dec in &mut decoders {
+            let _ = dec.wait();
+        }
+    });
+}
+
 impl AudioPlayback {
     /// Takes over a player and the decoders and mixer thread that feed it.
     pub(crate) fn new(pcm: PcmPlayer, decoders: Vec<Child>, stop: Arc<AtomicBool>) -> Self {
-        Self { pcm, decoders, stop, began: Instant::now() }
+        Self {
+            pcm,
+            decoders,
+            stop,
+            began: Instant::now(),
+            job_tx: None,
+            current_abort: None,
+            current_output_hns: Hns::ZERO,
+        }
     }
 
     fn clock(&self) -> AudioClock {
@@ -437,7 +697,11 @@ impl AudioPlayback {
     /// Stops the sound and the decoders; the waiting happens on a background thread.
     fn shutdown(self) {
         self.stop.store(true, Ordering::Relaxed);
-        let Self { pcm, mut decoders, .. } = self;
+        if let Some(abort) = &self.current_abort {
+            abort.store(true, Ordering::Relaxed);
+        }
+        let Self { pcm, mut decoders, job_tx, .. } = self;
+        drop(job_tx);
         for dec in &mut decoders {
             let _ = dec.kill();
         }
@@ -479,6 +743,8 @@ pub struct Player {
     /// Decoded frames and their time since the piece began, waiting for the clock.
     queue: VecDeque<(f64, Arc<RenderImage>)>,
     audio: Option<AudioPlayback>,
+    /// Cumulative `PcmPlayer::played()` output time before the current piece (for seamless reuse).
+    audio_offset: Hns,
     /// The pieces still to play, the one playing first.
     items: VecDeque<Item>,
     /// Timeline time at which the current piece began.
@@ -495,12 +761,34 @@ pub struct Player {
     pub speed: f64,
     /// The master volume of the preview.
     gain: MasterGain,
+    /// Lock-free per-track mixer state shared with the audio thread.
+    live_mix: Arc<LiveMixState>,
+    /// Native source dimensions `(width, height)` per clip path for clean 720p preview scaling.
+    source_sizes: HashMap<PathBuf, (u32, u32)>,
 }
 
 impl Player {
+    /// Enables lock-free live multi-track mixing (all candidate tracks stay decoded so Mute,
+    /// Solo, Track Gain, and Preview Volume apply immediately with zero restarts).
+    pub fn enable_live_mix(&self) {
+        self.live_mix.set_enabled(true);
+    }
+
+    /// Returns the shared lock-free mixer state handle.
+    #[must_use]
+    pub fn live_mix(&self) -> Arc<LiveMixState> {
+        Arc::clone(&self.live_mix)
+    }
+
+    /// Registers a clip's native video dimensions so preview decoding scales to max 720p cleanly.
+    pub fn set_source_size(&mut self, path: &Path, size: (u32, u32)) {
+        self.source_sizes.insert(path.to_path_buf(), size);
+    }
+
     /// Sets the preview's master volume (linear, `0.0..=1.0`). Heard at once, mid-playback.
     pub fn set_gain(&self, gain: f32) {
         self.gain.set(gain);
+        self.live_mix.set_preview_gain(gain);
     }
 
     /// Shows black at timeline time `at` (the picture of a gap).
@@ -523,6 +811,7 @@ impl Player {
     /// Forgets everything for a new project.
     pub fn reset(&mut self) {
         self.halt();
+        self.source_sizes.clear();
         if let Some(old) = self.shown.take() {
             self.spent.push(old);
         }
@@ -537,6 +826,7 @@ impl Player {
         if let Some(audio) = self.audio.take() {
             audio.shutdown();
         }
+        self.audio_offset = Hns::ZERO;
         self.playing = false;
         self.started = None;
         self.anchor = 0.0;
@@ -552,7 +842,8 @@ impl Player {
     pub fn show_at(&mut self, ffmpeg: &Ffmpeg, path: &Path, src: Hns, at: Hns) {
         self.halt();
         self.playhead = at;
-        self.decoder = Decoder::start(ffmpeg, path, src, Some(1)).ok();
+        let src_size = self.source_sizes.get(path).copied();
+        self.decoder = Decoder::start(ffmpeg, path, src, src_size, Some(1)).ok();
     }
 
     /// Plays `items` in order, the first beginning at timeline time `at`.
@@ -569,25 +860,78 @@ impl Player {
     fn start_item(&mut self) -> bool {
         self.decoder = None;
         self.queue.clear();
-        if let Some(audio) = self.audio.take() {
-            audio.shutdown();
-        }
         self.anchor = 0.0;
         self.last_elapsed = 0.0;
         let (Some(item), Some(ffmpeg)) = (self.items.front(), self.ffmpeg.as_ref()) else {
+            if let Some(audio) = self.audio.take() {
+                audio.shutdown();
+            }
+            self.audio_offset = Hns::ZERO;
             return false;
         };
         if item.is_gap() {
+            if let Some(audio) = self.audio.take() {
+                audio.shutdown();
+            }
+            self.audio_offset = Hns::ZERO;
             self.set_shown(black_frame());
             self.started = Some(Instant::now());
             return true;
         }
-        self.decoder = Decoder::start(ffmpeg, &item.path, item.from, None).ok();
+        let src_size = self.source_sizes.get(&item.path).copied();
+        self.decoder = Decoder::start(ffmpeg, &item.path, item.from, src_size, None).ok();
         if self.decoder.is_none() {
+            if let Some(audio) = self.audio.take() {
+                audio.shutdown();
+            }
+            self.audio_offset = Hns::ZERO;
             return false;
         }
         let rate = self.rate();
-        self.audio = spawn_audio_mix(ffmpeg, item, rate, &self.gain);
+        let live_mode = self.live_mix.is_enabled();
+        let has_next_audio = self
+            .items
+            .get(1)
+            .is_some_and(|next| !next.is_gap() && !candidate_sounds(next, live_mode).is_empty());
+        let finish_after = !has_next_audio;
+
+        // Reuse the open WASAPI PcmPlayer across consecutive audio pieces to avoid seam pops/stutter.
+        let can_reuse = self.audio.as_ref().is_some_and(|a| !a.pcm.failed() && a.job_tx.is_some());
+        if can_reuse {
+            if let Some((decoders, job, output_hns)) =
+                prepare_mixer_job(ffmpeg, item, rate, finish_after, live_mode)
+                && let Some(existing) = self.audio.as_mut()
+                && let Some(tx) = existing.job_tx.as_ref()
+            {
+                let next_abort = job.abort.clone();
+                if tx.send(job).is_ok() {
+                    self.audio_offset += existing.current_output_hns;
+                    existing.current_abort = Some(next_abort);
+                    existing.current_output_hns = output_hns;
+                    reap_decoders(std::mem::replace(&mut existing.decoders, decoders));
+                    self.started = Some(Instant::now());
+                    return true;
+                }
+                reap_decoders(decoders);
+            }
+            if let Some(old) = self.audio.take() {
+                old.shutdown();
+            }
+            self.audio_offset = Hns::ZERO;
+        } else if let Some(old) = self.audio.take() {
+            old.shutdown();
+            self.audio_offset = Hns::ZERO;
+        }
+
+        self.audio = spawn_audio_mix(
+            ffmpeg,
+            item,
+            rate,
+            &self.gain,
+            &self.live_mix,
+            finish_after,
+            live_mode,
+        );
         self.started = Some(Instant::now());
         true
     }
@@ -598,6 +942,7 @@ impl Player {
         if let Some(old) = self.audio.replace(audio) {
             old.shutdown();
         }
+        self.audio_offset = Hns::ZERO;
         self.anchor = 0.0;
         self.last_elapsed = 0.0;
     }
@@ -607,7 +952,8 @@ impl Player {
     fn elapsed(&mut self, rate: f64) -> f64 {
         match self.audio.as_ref().map(AudioPlayback::clock) {
             Some(AudioClock::At(played)) => {
-                self.last_elapsed = source_elapsed(played, rate);
+                let piece_played = (played - self.audio_offset).max(Hns::ZERO);
+                self.last_elapsed = source_elapsed(piece_played, rate);
                 return self.last_elapsed;
             }
             Some(AudioClock::Waiting) => return self.last_elapsed,
@@ -616,6 +962,7 @@ impl Player {
                 if let Some(audio) = self.audio.take() {
                     audio.shutdown();
                 }
+                self.audio_offset = Hns::ZERO;
                 self.anchor = self.last_elapsed;
                 self.started = Some(Instant::now());
             }
@@ -707,20 +1054,78 @@ impl Drop for Player {
     }
 }
 
-/// Starts preview audio for `item`: one `ffmpeg` PCM decoder per audible track, mixed in Rust
-/// via [`mix_audio_chunk`], scaled by the master `gain` and written to a [`PcmPlayer`]. `None`
-/// when no track is audible.
+/// Picks candidate tracks to decode: in live-mix mode, all candidate tracks in `item.sounds`
+/// stay decoded so Mute/Solo/Gain changes apply instantaneously without restarts.
+fn candidate_sounds(item: &Item, live_mode: bool) -> Vec<Sound> {
+    if live_mode { item.sounds.clone() } else { active_sounds(&item.sounds, item.solo) }
+}
+
+/// Spawns PCM decoders for `item` and packs a [`MixerJob`] plus its exact output duration.
+fn prepare_mixer_job(
+    ffmpeg: &Ffmpeg,
+    item: &Item,
+    rate: f64,
+    finish_after: bool,
+    live_mode: bool,
+) -> Option<(Vec<Child>, MixerJob, Hns)> {
+    let duration_secs = (item.to - item.from).as_secs_f64();
+    if duration_secs <= 0.0 {
+        return None;
+    }
+    let sounds = candidate_sounds(item, live_mode);
+    if sounds.is_empty() {
+        return None;
+    }
+    let mut decoders: Vec<Child> = Vec::with_capacity(sounds.len());
+    let mut pipes: Vec<ChildStdout> = Vec::with_capacity(sounds.len());
+    for sound in &sounds {
+        let Some((child, stdout)) =
+            spawn_pcm_decoder(ffmpeg, &item.path, item.from, duration_secs, sound.track, rate)
+        else {
+            reap_decoders(decoders);
+            return None;
+        };
+        decoders.push(child);
+        pipes.push(stdout);
+    }
+    let expected_frames =
+        ((duration_secs / rate) * f64::from(MIX_SAMPLE_RATE)).round().max(1.0) as u64;
+    let output_ticks = (i128::from(expected_frames) * i128::from(Hns::PER_SECOND)
+        / i128::from(MIX_SAMPLE_RATE)) as i64;
+    let timing_rate = ((f64::from(MIX_SAMPLE_RATE) / rate).round() as u32).max(1);
+    let job = MixerJob {
+        pipes,
+        sounds,
+        item_solo: item.solo,
+        expected_frames,
+        timing_rate,
+        finish_after,
+        abort: Arc::new(AtomicBool::new(false)),
+    };
+    Some((decoders, job, Hns::from_ticks(output_ticks)))
+}
+
+/// Starts preview audio for `item`: one `ffmpeg` PCM decoder per candidate track, mixed in Rust,
+/// scaled by the master `gain`/`live_mix` and written to a reusable [`PcmPlayer`]. `None` when
+/// no track is available.
 fn spawn_audio_mix(
     ffmpeg: &Ffmpeg,
     item: &Item,
     rate: f64,
     gain: &MasterGain,
+    live_mix: &Arc<LiveMixState>,
+    finish_after: bool,
+    live_mode: bool,
 ) -> Option<AudioPlayback> {
-    let active = active_sounds(&item.sounds, item.solo);
-    if active.is_empty() {
-        return None;
-    }
-    spawn_multi_track_mixer(ffmpeg, item, active, rate, gain.clone())
+    let (decoders, first_job, output_hns) =
+        prepare_mixer_job(ffmpeg, item, rate, finish_after, live_mode)?;
+    Some(spawn_multi_track_mixer(
+        decoders,
+        first_job,
+        output_hns,
+        gain.clone(),
+        Arc::clone(live_mix),
+    ))
 }
 
 /// Appends chained `atempo` filters for playback speed `rate` (`atempo` accepts `0.5..=2.0`).
@@ -741,7 +1146,8 @@ fn push_atempo_filters(filters: &mut Vec<String>, rate: f64) {
 
 /// Starts an `ffmpeg` decode of audio stream `track` of `path`, `duration_secs` of source from
 /// `from`, stretched for playback `rate`, to raw `48 kHz` stereo `f32le` on the returned pipe.
-/// Shared by the editor's mixer and the clip player's live-volume pipe.
+/// Uses `-accurate_seek` + `ffmpeg_time` matching [`frames_args`] so A/V stays aligned after
+/// scrubbing or stepping. Shared by the editor's mixer and the clip player's live-volume pipe.
 pub(crate) fn spawn_pcm_decoder(
     ffmpeg: &Ffmpeg,
     path: &Path,
@@ -753,13 +1159,13 @@ pub(crate) fn spawn_pcm_decoder(
     let mut tempo = Vec::new();
     push_atempo_filters(&mut tempo, if rate > 0.0 { rate } else { 1.0 });
     let mut cmd = Command::new(&ffmpeg.exe);
-    cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error"])
+    cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-accurate_seek"])
         .arg("-ss")
-        .arg(format!("{:.6}", from.as_secs_f64()))
+        .arg(ffmpeg_time(from))
         // `-t` before `-i` counts source time; after it, output time, which `atempo` stretches
         // (a slow speed would cut the sound short).
         .arg("-t")
-        .arg(format!("{duration_secs:.6}"))
+        .arg(ffmpeg_time(Hns::from_secs_f64(duration_secs.max(0.0))))
         .arg("-i")
         .arg(zc_editor::ffmpeg::input_arg(path))
         .args(["-vn", "-sn", "-map"])
@@ -782,104 +1188,145 @@ pub(crate) fn spawn_pcm_decoder(
     Some((child, stdout))
 }
 
-/// Spawns one `ffmpeg` PCM decoder per active track, mixes chunks on a dedicated thread with
-/// [`mix_audio_chunk`], scales each chunk by `gain` (ramped from the last chunk's value, so a
-/// volume change never clicks), and writes the stereo `f32` result to a [`PcmPlayer`].
+/// Spawns the persistent [`PcmPlayer`] and mixer thread for one or more consecutive pieces.
 fn spawn_multi_track_mixer(
-    ffmpeg: &Ffmpeg,
-    item: &Item,
-    active: Vec<Sound>,
-    rate: f64,
+    decoders: Vec<Child>,
+    first_job: MixerJob,
+    output_hns: Hns,
     gain: MasterGain,
-) -> Option<AudioPlayback> {
-    let duration_secs = (item.to - item.from).as_secs_f64();
-    if duration_secs <= 0.0 {
-        return None;
-    }
-    // The device opens on its own thread while the decoders start.
+    live_mix: Arc<LiveMixState>,
+) -> AudioPlayback {
     let pcm = PcmPlayer::new();
     let writer = pcm.writer();
-
-    let mut decoders: Vec<Child> = Vec::with_capacity(active.len());
-    let mut pipes: Vec<ChildStdout> = Vec::with_capacity(active.len());
-    for sound in &active {
-        let Some((child, stdout)) =
-            spawn_pcm_decoder(ffmpeg, &item.path, item.from, duration_secs, sound.track, rate)
-        else {
-            for mut d in decoders {
-                let _ = d.kill();
-                let _ = d.wait();
-            }
-            return None;
-        };
-        decoders.push(child);
-        pipes.push(stdout);
-    }
-
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = stop.clone();
-    // Effective sample rate for envelope timing accounts for playback speed.
-    let timing_rate = ((f64::from(MIX_SAMPLE_RATE) / rate).round() as u32).max(1);
+    let (job_tx, job_rx) = channel::<MixerJob>();
+    let first_abort = first_job.abort.clone();
 
     let _ = std::thread::Builder::new().name("zc-audio-mix".into()).spawn(move || {
         let chunk_samples = MIX_CHUNK_FRAMES * MIX_CHANNELS;
         let chunk_bytes = chunk_samples * size_of::<f32>();
-        let mut raw_bufs: Vec<Vec<u8>> = (0..pipes.len()).map(|_| vec![0u8; chunk_bytes]).collect();
-        let mut pcm_bufs: Vec<Vec<f32>> =
-            (0..pipes.len()).map(|_| vec![0.0_f32; chunk_samples]).collect();
-        let mut lens: Vec<usize> = vec![0; pipes.len()];
-        let mut eof: Vec<bool> = vec![false; pipes.len()];
         let mut mix_out = vec![0.0_f32; chunk_samples];
-        let mut frame_cursor: u64 = 0;
-        let mut last_gain = gain.get();
+        let mut last_gain =
+            if live_mix.is_enabled() { live_mix.preview_gain() } else { gain.get() };
+        let mut prev_track_gains = vec![0.0_f32; MAX_LIVE_TRACKS];
+        let mut job = first_job;
 
-        while !stop_flag.load(Ordering::Relaxed) {
-            let mut max_samples = 0usize;
-            for idx in 0..pipes.len() {
-                if eof[idx] {
-                    lens[idx] = 0;
+        'session: loop {
+            let n_tracks = job.pipes.len();
+            let mut raw_bufs: Vec<Vec<u8>> =
+                (0..n_tracks).map(|_| vec![0u8; chunk_bytes]).collect();
+            let mut pcm_bufs: Vec<Vec<f32>> =
+                (0..n_tracks).map(|_| vec![0.0_f32; chunk_samples]).collect();
+            let mut lens: Vec<usize> = vec![0; n_tracks];
+            let mut eof: Vec<bool> = vec![false; n_tracks];
+            let mut frame_cursor: u64 = 0;
+
+            while !stop_flag.load(Ordering::Relaxed) && !job.abort.load(Ordering::Relaxed) {
+                if frame_cursor >= job.expected_frames {
+                    break;
+                }
+                let remaining_frames = (job.expected_frames - frame_cursor) as usize;
+                let max_chunk_frames = remaining_frames.min(MIX_CHUNK_FRAMES);
+                let max_chunk_bytes = max_chunk_frames * MIX_CHANNELS * size_of::<f32>();
+                let mut max_samples = 0usize;
+                for idx in 0..n_tracks {
+                    if eof[idx] {
+                        lens[idx] = 0;
+                        continue;
+                    }
+                    let got =
+                        read_chunk(&mut job.pipes[idx], &mut raw_bufs[idx][..max_chunk_bytes]);
+                    if got == 0 {
+                        eof[idx] = true;
+                        lens[idx] = 0;
+                        continue;
+                    }
+                    let frame_bytes = MIX_CHANNELS * size_of::<f32>();
+                    let aligned_bytes = (got / frame_bytes) * frame_bytes;
+                    let samples = decode_f32le(&raw_bufs[idx][..aligned_bytes], &mut pcm_bufs[idx]);
+                    lens[idx] = samples;
+                    max_samples = max_samples.max(samples);
+                }
+                if max_samples == 0 {
+                    // Audio track ended slightly before video: pad silence up to `expected_frames`
+                    // so `PcmPlayer`'s clock keeps advancing seamlessly across piece seams.
+                    let pad_frames = remaining_frames.min(MIX_CHUNK_FRAMES);
+                    if pad_frames == 0 {
+                        break;
+                    }
+                    let pad_samples = pad_frames * MIX_CHANNELS;
+                    mix_out[..pad_samples].fill(0.0);
+                    if !writer.write(&mix_out[..pad_samples]) {
+                        break 'session;
+                    }
+                    frame_cursor += pad_frames as u64;
                     continue;
                 }
-                let got = read_chunk(&mut pipes[idx], &mut raw_bufs[idx]);
-                if got == 0 {
-                    eof[idx] = true;
-                    lens[idx] = 0;
-                    continue;
+                let streams: Vec<&[f32]> =
+                    pcm_bufs.iter().zip(&lens).map(|(buf, &len)| &buf[..len]).collect();
+                let target = if live_mix.is_enabled() {
+                    let snap = live_mix.snapshot();
+                    mix_audio_chunk_live(
+                        &job.sounds,
+                        &streams,
+                        job.item_solo,
+                        &snap,
+                        &mut prev_track_gains,
+                        frame_cursor,
+                        job.timing_rate,
+                        MIX_CHANNELS,
+                        &mut mix_out[..max_samples],
+                    );
+                    snap.preview_gain
+                } else {
+                    mix_audio_chunk(
+                        &job.sounds,
+                        &streams,
+                        None,
+                        frame_cursor,
+                        job.timing_rate,
+                        MIX_CHANNELS,
+                        &mut mix_out[..max_samples],
+                    );
+                    gain.get()
+                };
+                scale_pcm_chunk(&mut mix_out[..max_samples], last_gain, target, MIX_CHANNELS);
+                last_gain = target;
+                if !writer.write(&mix_out[..max_samples]) {
+                    break 'session;
                 }
-                // Decode complete stereo frames only so channel alignment never drifts.
-                let frame_bytes = MIX_CHANNELS * size_of::<f32>();
-                let aligned_bytes = (got / frame_bytes) * frame_bytes;
-                let samples = decode_f32le(&raw_bufs[idx][..aligned_bytes], &mut pcm_bufs[idx]);
-                lens[idx] = samples;
-                max_samples = max_samples.max(samples);
+                frame_cursor += (max_samples / MIX_CHANNELS) as u64;
             }
-            if max_samples == 0 {
+
+            if stop_flag.load(Ordering::Relaxed) {
                 break;
             }
-            let streams: Vec<&[f32]> =
-                pcm_bufs.iter().zip(&lens).map(|(buf, &len)| &buf[..len]).collect();
-            mix_audio_chunk(
-                &active,
-                &streams,
-                None,
-                frame_cursor,
-                timing_rate,
-                MIX_CHANNELS,
-                &mut mix_out[..max_samples],
-            );
-            let target = gain.get();
-            scale_pcm_chunk(&mut mix_out[..max_samples], last_gain, target, MIX_CHANNELS);
-            last_gain = target;
-            // Blocks while the device's queue is full; `false` means the player is gone.
-            if !writer.write(&mix_out[..max_samples]) {
+            if job.finish_after {
+                writer.finish();
                 break;
             }
-            frame_cursor += (max_samples / MIX_CHANNELS) as u64;
+            match job_rx.recv() {
+                Ok(next_job) => {
+                    job = next_job;
+                }
+                Err(_) => {
+                    writer.finish();
+                    break;
+                }
+            }
         }
-        writer.finish();
     });
 
-    Some(AudioPlayback::new(pcm, decoders, stop))
+    AudioPlayback {
+        pcm,
+        decoders,
+        stop,
+        began: Instant::now(),
+        job_tx: Some(job_tx),
+        current_abort: Some(first_abort),
+        current_output_hns: output_hns,
+    }
 }
 
 /// Converts little-endian `f32` bytes into `dst`; returns the samples written.
@@ -1088,5 +1535,37 @@ mod tests {
         let mut out = [0.0_f32; 4];
         assert_eq!(decode_f32le(&bytes, &mut out), 3);
         assert_eq!(&out[..3], &[0.5, -0.25, 1.0]);
+    }
+
+    #[test]
+    fn live_mix_state_applies_mute_solo_gain_and_ramps_without_clicks() {
+        let live = LiveMixState::default();
+        live.set_enabled(true);
+        live.set_preview_gain(0.5);
+        live.set_track(1, false, 0.0);
+        live.set_track(2, true, 0.0);
+        let snap = live.snapshot();
+        assert_eq!(snap.preview_gain, 0.5);
+        assert!(!snap.track_mute[1]);
+        assert!(snap.track_mute[2]);
+
+        let tracks = [track(1, 0.0, false), track(2, 0.0, false)];
+        let s1 = [0.4_f32; 4]; // 2 stereo frames
+        let s2 = [0.6_f32; 4];
+        let mut prev = [1.0_f32, 0.0];
+        let mut out = [0.0_f32; 4];
+        mix_audio_chunk_live(&tracks, &[&s1, &s2], None, &snap, &mut prev, 0, 48_000, 2, &mut out);
+        // Track 1 stays at 1.0, track 2 stays muted at 0.0.
+        assert_eq!(out, [0.4, 0.4, 0.4, 0.4]);
+
+        // Unmute track 2 and solo track 2: track 1 ramps down to 0, track 2 ramps up to 1.0.
+        live.set_track(2, false, 0.0);
+        live.set_solo(Some(2));
+        let snap2 = live.snapshot();
+        mix_audio_chunk_live(&tracks, &[&s1, &s2], None, &snap2, &mut prev, 2, 48_000, 2, &mut out);
+        assert_eq!(prev, [0.0, 1.0]);
+        // Frame 0 ramps halfway (2 frames total), frame 1 reaches soloed track 2 at full 0.6.
+        assert!((out[0] - (0.4 * 0.5 + 0.6 * 0.5)).abs() < 1e-5, "{out:?}");
+        assert!((out[2] - 0.6).abs() < 1e-5, "{out:?}");
     }
 }

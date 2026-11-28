@@ -3,7 +3,6 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -11,9 +10,51 @@ use anyhow::Result;
 use zc_core::Hns;
 use zc_core::media::Codec;
 use zc_editor::concat::{StreamInfo, check_compatible};
-use zc_editor::ffmpeg::{Ffmpeg, FfmpegError, GapSpec, trim_args, trim_exact_args};
+use zc_editor::ffmpeg::{CancelToken, Ffmpeg, FfmpegError, GapSpec, trim_args, trim_exact_args};
 
 use super::model::{PiecePlan, scratch_name};
+
+/// Shared progress and cancellation handle for an active export run.
+pub struct ExportProgress {
+    fraction: AtomicU32,
+    cancel: CancelToken,
+}
+
+impl Default for ExportProgress {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ExportProgress {
+    /// Creates a new progress tracker starting at `0.0`.
+    #[must_use]
+    pub fn new() -> Self {
+        Self { fraction: AtomicU32::new(0.0_f32.to_bits()), cancel: CancelToken::new() }
+    }
+
+    /// Current overall export fraction (`0.0..=1.0`).
+    #[must_use]
+    pub fn fraction(&self) -> f32 {
+        f32::from_bits(self.fraction.load(Ordering::Relaxed)).clamp(0.0, 1.0)
+    }
+
+    /// Stores the current overall export fraction (`0.0..=1.0`).
+    pub fn set_fraction(&self, value: f32) {
+        self.fraction.store(value.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+
+    /// Requests cancellation and kills the active ffmpeg process tree.
+    pub fn cancel(&self) {
+        self.cancel.cancel();
+    }
+
+    /// Returns whether cancellation has been requested.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+}
 
 /// One piece made into a file. A `scratch` file is ours to delete; the source clip never is.
 struct Made {
@@ -33,30 +74,12 @@ fn preserve_all_audio_tracks(mut args: Vec<OsString>) -> Vec<OsString> {
     args
 }
 
-/// Runs `ffmpeg` directly for a multi-track trim scratch step when rebuilding Master.
-fn run_ffmpeg_args(ffmpeg: &Ffmpeg, args: &[OsString]) -> Result<(), FfmpegError> {
-    let mut cmd = Command::new(&ffmpeg.exe);
-    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // CREATE_NO_WINDOW (winbase.h) so release GUI builds never flash a console window.
-        // https://learn.microsoft.com/windows/win32/procthread/process-creation-flags
-        cmd.creation_flags(0x0800_0000);
-    }
-    let out = cmd.output()?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let lines: Vec<&str> = stderr.lines().collect();
-        let tail = lines[lines.len().saturating_sub(20)..].join("\n");
-        Err(FfmpegError::Failed { stderr: tail })
-    }
-}
-
 /// Trims `source` to `[start, end)` preserving every audio track (`0:a?`) so a subsequent
 /// [`Ffmpeg::edit_audio_rebuilding_master`] pass still has tracks `1..` available.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper forwarding cancel + progress callback"
+)]
 fn trim_preserving_all_audio(
     ffmpeg: &Ffmpeg,
     source: &Path,
@@ -64,12 +87,14 @@ fn trim_preserving_all_audio(
     end: Hns,
     output: &Path,
     exact: Option<Codec>,
+    cancel: &CancelToken,
+    on_progress: &dyn Fn(f32),
 ) -> Result<(), FfmpegError> {
     let args = match exact {
         Some(codec) => trim_exact_args(source, start, end, output, codec)?,
         None => trim_args(source, start, end, output)?,
     };
-    run_ffmpeg_args(ffmpeg, &preserve_all_audio_tracks(args))
+    ffmpeg.run_args_with_progress(preserve_all_audio_tracks(args), end - start, cancel, on_progress)
 }
 
 /// What the ffmpeg-made gap of `plan` must look like to join the clip pieces beside it: the
@@ -87,13 +112,58 @@ fn gap_spec(plan: &PiecePlan, info: &StreamInfo) -> GapSpec {
     }
 }
 
+/// Relative work weights `(video_step, audio_step)` per piece plus finalization weight, for
+/// smooth progress across trims, re-encodes, audio mixes, and concat/remux.
+fn step_weights(plans: &[PiecePlan], exact: bool) -> (Vec<(f32, f32)>, f32) {
+    let mut piece_weights = Vec::with_capacity(plans.len());
+    let mut total_dur = 0.0_f32;
+    for plan in plans {
+        let dur = (plan.range.1 - plan.range.0).as_secs_f64().max(0.25) as f32;
+        total_dur += dur;
+        let video_w = if plan.gap || exact {
+            dur
+        } else if plan.trim.is_some() {
+            dur * 0.25
+        } else {
+            0.0
+        };
+        let audio_w = if !plan.gap && plan.has_audio_edits() { dur * 0.6 } else { 0.0 };
+        piece_weights.push((video_w, audio_w));
+    }
+    let finish_w = if plans.len() > 1 {
+        (total_dur * 0.15).max(0.2)
+    } else if plans.first().is_some_and(|p| !p.gap && p.trim.is_none() && !p.has_audio_edits()) {
+        (total_dur * 0.25).max(0.2)
+    } else {
+        0.0
+    };
+    (piece_weights, finish_w)
+}
+
+/// Maps a local step fraction `[0, 1]` inside `(step_start, step_len)` of `total_weight` into
+/// `[base_frac, base_frac + span_frac]`.
+fn map_progress(
+    base_frac: f32,
+    span_frac: f32,
+    step_start: f32,
+    step_len: f32,
+    total_weight: f32,
+    local: f32,
+) -> f32 {
+    if total_weight <= 0.0 {
+        return base_frac + span_frac;
+    }
+    let job_frac = ((step_start + step_len * local.clamp(0.0, 1.0)) / total_weight).clamp(0.0, 1.0);
+    (base_frac + span_frac * job_frac).clamp(0.0, 1.0)
+}
+
 /// Makes one piece into a file next to `output`. A piece that is the whole clip with no edits is
 /// the source file itself.
 ///
 /// `exact` is the video codec when the video is re-encoded to start on the exact frame. Every
 /// scratch path is pushed to `created` before ffmpeg writes it, so a failure leaves nothing behind
 /// that the caller can't delete.
-#[expect(clippy::too_many_arguments, reason = "one call site; a struct would only rename them")]
+#[expect(clippy::too_many_arguments, reason = "internal helper with explicit progress slices")]
 fn make(
     ffmpeg: &Ffmpeg,
     plan: &PiecePlan,
@@ -103,12 +173,15 @@ fn make(
     tag: &str,
     exact: Option<Codec>,
     created: &mut Vec<PathBuf>,
+    cancel: &CancelToken,
+    on_video_progress: &dyn Fn(f32),
+    on_audio_progress: &dyn Fn(f32),
 ) -> Result<Made> {
     if plan.gap {
         // Black and silent from ffmpeg's own generators; no source file is read.
         let path = scratch_name(output, &format!("{tag}g"));
         created.push(path.clone());
-        ffmpeg.make_gap(&gap_spec(plan, info), &path)?;
+        ffmpeg.make_gap_with_progress(&gap_spec(plan, info), &path, cancel, on_video_progress)?;
         return Ok(Made { path, scratch: true });
     }
     let keep_all_audio = plan.rebuild_master && plan.tracks.len() > 1;
@@ -124,9 +197,19 @@ fn make(
                     plan.range.1,
                     &path,
                     Some(codec),
+                    cancel,
+                    on_video_progress,
                 )?;
             } else {
-                ffmpeg.trim_exact(source, plan.range.0, plan.range.1, &path, codec)?;
+                ffmpeg.trim_exact_with_progress(
+                    source,
+                    plan.range.0,
+                    plan.range.1,
+                    &path,
+                    codec,
+                    cancel,
+                    on_video_progress,
+                )?;
             }
             Made { path, scratch: true }
         }
@@ -134,9 +217,18 @@ fn make(
             let path = scratch_name(output, &format!("{tag}t"));
             created.push(path.clone());
             if keep_all_audio {
-                trim_preserving_all_audio(ffmpeg, source, start, end, &path, None)?;
+                trim_preserving_all_audio(
+                    ffmpeg,
+                    source,
+                    start,
+                    end,
+                    &path,
+                    None,
+                    cancel,
+                    on_video_progress,
+                )?;
             } else {
-                ffmpeg.trim(source, start, end, &path)?;
+                ffmpeg.trim_with_progress(source, start, end, &path, cancel, on_video_progress)?;
             }
             Made { path, scratch: true }
         }
@@ -147,11 +239,27 @@ fn make(
     }
     let path = scratch_name(output, &format!("{tag}a"));
     created.push(path.clone());
+    let expected = plan.range.1 - plan.range.0;
     let edited = if keep_all_audio {
         let master_bitrate_bps = plan.tracks[0].bitrate_bps;
-        ffmpeg.edit_audio_rebuilding_master(&trimmed.path, &path, &plan.tracks, master_bitrate_bps)
+        ffmpeg.edit_audio_rebuilding_master_with_progress(
+            &trimmed.path,
+            &path,
+            &plan.tracks,
+            master_bitrate_bps,
+            expected,
+            cancel,
+            on_audio_progress,
+        )
     } else {
-        ffmpeg.edit_audio(&trimmed.path, &path, &plan.tracks)
+        ffmpeg.edit_audio_with_progress(
+            &trimmed.path,
+            &path,
+            &plan.tracks,
+            expected,
+            cancel,
+            on_audio_progress,
+        )
     };
     if trimmed.scratch {
         let _ = std::fs::remove_file(&trimmed.path);
@@ -161,21 +269,28 @@ fn make(
 }
 
 /// Writes `plans` (in order) as one file at `output`. `sources` and `infos` are indexed by
-/// `PiecePlan::source`. A failed run leaves no half-written output behind.
+/// `PiecePlan::source`. A failed or cancelled run leaves no half-written output behind.
 ///
 /// # Errors
 /// An ffmpeg or file error; pieces from clips whose streams differ can't be joined without re-encoding.
+#[expect(clippy::too_many_arguments, reason = "adds progress slice parameters to export run")]
 pub fn run(
     ffmpeg: &Ffmpeg,
     plans: &[PiecePlan],
     sources: &[PathBuf],
     infos: &[StreamInfo],
     output: &Path,
+    base_frac: f32,
+    span_frac: f32,
+    progress: &ExportProgress,
 ) -> Result<Duration> {
     // Never touch a file that is already there: the cleanup below deletes `output` on failure and
     // the final rename would overwrite it. Callers pick a free name, so this is only a race.
     if output.exists() {
         anyhow::bail!("{} already exists", output.display());
+    }
+    if progress.is_cancelled() {
+        return Err(FfmpegError::Cancelled.into());
     }
     let started = Instant::now();
     // Scratch names are unique per run, so a leftover from an earlier attempt never blocks `-n`.
@@ -186,7 +301,19 @@ pub fn run(
     // The same goes for a piece off a keyframe. A plain stream copy of the rest is safe.
     let exact = plans.iter().any(|p| p.reencode || p.gap);
     let mut created = Vec::new();
-    let result = build(ffmpeg, plans, sources, infos, output, exact, run, &mut created);
+    let result = build(
+        ffmpeg,
+        plans,
+        sources,
+        infos,
+        output,
+        exact,
+        run,
+        &mut created,
+        base_frac,
+        span_frac,
+        progress,
+    );
     let failed = result.is_err();
     discard(&mut created, failed.then_some(output));
     result.map(|()| started.elapsed())
@@ -215,18 +342,54 @@ fn build(
     exact: bool,
     run: u32,
     created: &mut Vec<PathBuf>,
+    base_frac: f32,
+    span_frac: f32,
+    progress: &ExportProgress,
 ) -> Result<()> {
+    let (weights, finish_w) = step_weights(plans, exact);
+    let total_w: f32 = weights.iter().map(|(v, a)| v + a).sum::<f32>() + finish_w;
+    let total_dur = plans.iter().fold(Hns::ZERO, |acc, p| acc + (p.range.1 - p.range.0));
+    let cancel = &progress.cancel;
+    let mut cursor_w = 0.0_f32;
     let mut made: Vec<Made> = Vec::new();
     for (n, plan) in plans.iter().enumerate() {
+        let (vw, aw) = weights[n];
+        let v_start = cursor_w;
+        let a_start = v_start + vw;
+        cursor_w = a_start + aw;
         let info = &infos[plan.source];
         let codec = exact.then_some(info.codec);
         let tag = format!("{run}-{n}");
-        made.push(make(ffmpeg, plan, &sources[plan.source], output, info, &tag, codec, created)?);
+        let on_v = |local: f32| {
+            progress.set_fraction(map_progress(base_frac, span_frac, v_start, vw, total_w, local));
+        };
+        let on_a = |local: f32| {
+            progress.set_fraction(map_progress(base_frac, span_frac, a_start, aw, total_w, local));
+        };
+        made.push(make(
+            ffmpeg,
+            plan,
+            &sources[plan.source],
+            output,
+            info,
+            &tag,
+            codec,
+            created,
+            cancel,
+            &on_v,
+            &on_a,
+        )?);
+        progress.set_fraction(map_progress(base_frac, span_frac, a_start, aw, total_w, 1.0));
     }
+    let on_finish = |local: f32| {
+        progress
+            .set_fraction(map_progress(base_frac, span_frac, cursor_w, finish_w, total_w, local));
+    };
     match made.as_slice() {
         [] => anyhow::bail!("nothing to save"),
         [only] if only.scratch => std::fs::rename(&only.path, output)?,
-        [only] => ffmpeg.remux_for_export(&only.path, output)?,
+        [only] => ffmpeg
+            .remux_for_export_with_progress(&only.path, output, total_dur, cancel, &on_finish)?,
         many => {
             // Each piece carries only the audio tracks its plan lists, so those are the ones compared.
             let used: Vec<StreamInfo> = plans
@@ -235,9 +398,10 @@ fn build(
                 .collect();
             check_compatible(&used)?;
             let paths: Vec<PathBuf> = many.iter().map(|m| m.path.clone()).collect();
-            ffmpeg.concat(&paths, output)?;
+            ffmpeg.concat_with_progress(&paths, output, total_dur, cancel, &on_finish)?;
         }
     }
+    progress.set_fraction((base_frac + span_frac).clamp(0.0, 1.0));
     // Opening the output proves it is a real file before we report success.
     ffmpeg.probe(output).map(drop)?;
     Ok(())
@@ -289,5 +453,55 @@ mod tests {
         assert_eq!((spec.audio_rate, spec.audio_channels), (44_100, 1));
         assert_eq!((spec.audio_tracks, spec.audio_bitrate_bps), (1, 96_000));
         assert_eq!(spec.duration, Hns::from_secs(2));
+    }
+
+    #[test]
+    fn export_progress_maps_steps_monotonically_across_jobs() {
+        let p = ExportProgress::new();
+        assert_eq!(p.fraction(), 0.0);
+        p.set_fraction(1.5);
+        assert_eq!(p.fraction(), 1.0);
+        p.set_fraction(-0.2);
+        assert_eq!(p.fraction(), 0.0);
+
+        let f0 = map_progress(0.2, 0.4, 2.0, 2.0, 10.0, 0.0);
+        let f1 = map_progress(0.2, 0.4, 2.0, 2.0, 10.0, 0.5);
+        let f2 = map_progress(0.2, 0.4, 2.0, 2.0, 10.0, 1.0);
+        assert!((f0 - 0.28).abs() < 1e-5, "{f0}");
+        assert!((f1 - 0.32).abs() < 1e-5, "{f1}");
+        assert!((f2 - 0.36).abs() < 1e-5, "{f2}");
+    }
+
+    #[test]
+    fn step_weights_account_for_reencode_audio_and_concat() {
+        let plan_a = PiecePlan {
+            source: 0,
+            trim: Some((Hns::ZERO, Hns::from_secs(4))),
+            range: (Hns::ZERO, Hns::from_secs(4)),
+            reencode: true,
+            rebuild_master: false,
+            tracks: vec![zc_editor::ffmpeg::AudioTrack {
+                edit: zc_editor::ffmpeg::AudioEdit::Gain { db: -3.0 },
+                bitrate_bps: 160_000,
+            }],
+            gap: false,
+        };
+        let plan_b = PiecePlan {
+            source: 0,
+            trim: None,
+            range: (Hns::ZERO, Hns::from_secs(2)),
+            reencode: false,
+            rebuild_master: false,
+            tracks: vec![zc_editor::ffmpeg::AudioTrack {
+                edit: zc_editor::ffmpeg::AudioEdit::Keep,
+                bitrate_bps: 160_000,
+            }],
+            gap: true,
+        };
+        let (weights, finish_w) = step_weights(&[plan_a, plan_b], true);
+        assert_eq!(weights.len(), 2);
+        assert!(weights[0].0 > 0.0 && weights[0].1 > 0.0);
+        assert!(weights[1].0 > 0.0 && weights[1].1 == 0.0);
+        assert!(finish_w > 0.0);
     }
 }
