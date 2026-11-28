@@ -147,7 +147,7 @@ fn window_title(hwnd: HWND) -> Option<String> {
 }
 
 /// The executable file name (no directory) of process `pid`, or `None` if it can't be opened.
-fn exe_name_for_pid(pid: u32) -> Option<String> {
+pub(crate) fn exe_name_for_pid(pid: u32) -> Option<String> {
     Some(file_name(&exe_path_for_pid(pid)?).to_owned())
 }
 

@@ -69,11 +69,19 @@ fn main() -> anyhow::Result<()> {
             instance = zc_win::single_instance::acquire(zc_win::single_instance::INSTANCE_MUTEX);
         }
     }
+    // Windows starts ZeroClip with `--tray` at sign-in: the window stays hidden.
+    let start_hidden = std::env::args().any(|arg| arg == "--tray");
     let _instance = match instance {
         Ok(Some(guard)) => Some(guard),
         Ok(None) => {
-            tracing::warn!("ZeroClip is already running; exiting this copy");
-            zc_win::single_instance::show_already_running();
+            if start_hidden {
+                tracing::info!("ZeroClip is already running; exiting duplicate --tray launch");
+                return Ok(());
+            }
+            tracing::info!("ZeroClip is already running; focusing existing window");
+            if !zc_win::main_window::focus_existing() {
+                zc_win::single_instance::show_already_running();
+            }
             return Ok(());
         }
         Err(error) => {
@@ -86,8 +94,6 @@ fn main() -> anyhow::Result<()> {
     update::cleanup_leftovers();
 
     let settings = settings_store::load(&paths.settings_file);
-    // Windows starts ZeroClip with `--tray` at sign-in: the window stays hidden.
-    let start_hidden = std::env::args().any(|arg| arg == "--tray");
 
     gpui_platform::application().with_assets(ui::icons::Icons).run(move |cx| {
         cx.bind_keys([gpui::KeyBinding::new("f11", ui::ToggleFullscreen, None)]);
