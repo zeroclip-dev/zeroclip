@@ -117,6 +117,8 @@ pub struct ZeroClipApp {
     tray_hint_shown: bool,
     /// Which failures the overlay popup has shown lately, so a flapping device can't storm it.
     alerts: ui::overlay::Coalescer,
+    /// Exe name of the game whose session-ready toast has already been shown.
+    last_ready_toast: Option<String>,
     /// Self-update progress; drawn by `ui::update_banner`.
     pub update: UpdateState,
     /// When a clip last started saving, until it is saved. Blocks installing an update.
@@ -270,6 +272,7 @@ impl ZeroClipApp {
             quitting: false,
             tray_hint_shown: false,
             alerts: ui::overlay::Coalescer::default(),
+            last_ready_toast: None,
             update: UpdateState::None,
             saving_since: None,
             clips: ui::clips::ClipList::default(),
@@ -698,6 +701,7 @@ impl ZeroClipApp {
             ui::overlay::ToastKind::RecordingStopped { .. } => Some(Chime::RecordingStopped),
             ui::overlay::ToastKind::ScreenshotTaken => Some(Chime::Screenshot),
             ui::overlay::ToastKind::Bookmarked { .. } => None,
+            ui::overlay::ToastKind::GameReady { .. } => None,
         };
         if let Some(chime) = chime {
             zc_win::chime::play(chime);
@@ -796,6 +800,14 @@ impl ZeroClipApp {
                     );
                 }
                 EngineEvent::ProfileApplied { exe, window, clamped } => {
+                    let same_game = self
+                        .last_ready_toast
+                        .as_deref()
+                        .is_some_and(|prev| prev.eq_ignore_ascii_case(&exe));
+                    if !same_game {
+                        self.last_ready_toast = Some(exe.clone());
+                        self.show_toast(ToastKind::GameReady { game: exe.clone(), window }, cx);
+                    }
                     let note = if clamped { " (reduced to fit the memory limit)" } else { "" };
                     self.notify(
                         NoticeLevel::Info,
