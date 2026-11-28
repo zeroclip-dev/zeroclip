@@ -19,7 +19,7 @@ pub fn labeled_toggle(
     let label: SharedString = label.into();
     let row = div()
         .id(id)
-        .tab_stop(true)
+        .tab_stop(enabled)
         .border_1()
         .border_color(transparent_black())
         .focus_visible(|s| s.border_color(rgb(theme::RING)))

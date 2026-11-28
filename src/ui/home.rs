@@ -14,7 +14,7 @@ use gpui::{
 use zc_core::Hns;
 use zc_core::control::Command;
 use zc_core::hotkey::Chord;
-use zc_core::settings::MicMode;
+use zc_core::settings::{DvrStorage, MicMode};
 
 use super::art::{ArtCache, ArtRequest, clean_game_stem};
 use super::clip_menu::{more_button, on_right_click};
@@ -319,6 +319,8 @@ impl Render for HomeView {
 
         let app = entity.read(cx);
         let hotkeys = &app.settings.hotkeys;
+        let dvr_enabled = app.settings.dvr.enabled;
+        let dvr_storage = app.settings.dvr.storage;
         let buffer_window = app.settings.profiles.default.buffer();
         // The push-to-talk row only appears when push-to-talk is the mic mode.
         let push_to_talk =
@@ -471,16 +473,19 @@ impl Render for HomeView {
                                         .text_size(px(36.))
                                         .line_height(px(40.))
                                         .font_weight(FontWeight::SEMIBOLD)
+                                        .font_features(super::tabular_features())
                                         .text_color(rgb(theme::FG))
                                         .child(human_duration(app.status.buffered)),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(theme::TEXT_BODY))
+                                        .font_features(super::tabular_features())
                                         .text_color(rgb(theme::MUTED_FG))
-                                        .child(format!(
-                                            "of {} kept in memory",
-                                            human_duration(app.status.buffer_window)
+                                        .child(buffer_subtitle(
+                                            dvr_enabled,
+                                            dvr_storage,
+                                            app.status.buffer_window,
                                         )),
                                 ),
                         )
@@ -522,10 +527,14 @@ impl Render for HomeView {
                             cx.listener(|this, _, _, cx| send(&this.app, cx, Command::Screenshot)),
                         ))
                         .child(div().flex_1())
-                        .child(theme::caption(format!(
-                            "Saves the last {}",
-                            human_duration(buffer_window)
-                        ))),
+                        .child(
+                            theme::caption(save_window_hint(
+                                dvr_enabled,
+                                app.status.buffer_window,
+                                buffer_window,
+                            ))
+                            .font_features(super::tabular_features()),
+                        ),
                 );
 
         // Latest clips: rows of equal tiles, or an empty state that invites the next action.
@@ -727,6 +736,27 @@ fn plural_clips(count: usize) -> String {
     }
 }
 
+/// Subtitle beside the large Replay buffer readout.
+fn buffer_subtitle(dvr_enabled: bool, storage: DvrStorage, buffer_window: Hns) -> String {
+    if !dvr_enabled {
+        return "DVR buffer is disabled in Settings".to_owned();
+    }
+    let span = human_duration(buffer_window);
+    match storage {
+        DvrStorage::Disk => format!("of {span} kept on disk"),
+        DvrStorage::Ram => format!("of {span} kept in memory"),
+    }
+}
+
+/// Hint beside the "Save clip" hero button showing the active replay span.
+fn save_window_hint(dvr_enabled: bool, status_window: Hns, default_window: Hns) -> String {
+    if !dvr_enabled {
+        return "Replay buffer is disabled".to_owned();
+    }
+    let active = if status_window > Hns::ZERO { status_window } else { default_window };
+    format!("Saves the last {}", human_duration(active))
+}
+
 /// Share of the buffer window that holds footage, `0.0..=1.0`. An unknown (zero) window reads empty.
 fn fill_ratio(buffered_ms: i64, window_ms: i64) -> f32 {
     if window_ms <= 0 {
@@ -798,5 +828,26 @@ mod tests {
         assert_eq!(count_clips_since(&files, now, TODAY_WINDOW), 3);
         assert_eq!(plural_clips(1), "1 clip");
         assert_eq!(plural_clips(4), "4 clips");
+    }
+
+    #[test]
+    fn buffer_copy_reflects_storage_mode_and_enabled_state() {
+        let w = Hns::from_secs(120);
+        assert_eq!(buffer_subtitle(true, DvrStorage::Ram, w), "of 2 min kept in memory");
+        assert_eq!(buffer_subtitle(true, DvrStorage::Disk, w), "of 2 min kept on disk");
+        assert_eq!(
+            buffer_subtitle(false, DvrStorage::Disk, w),
+            "DVR buffer is disabled in Settings"
+        );
+
+        assert_eq!(
+            save_window_hint(true, Hns::from_secs(300), Hns::from_secs(60)),
+            "Saves the last 5 min"
+        );
+        assert_eq!(save_window_hint(true, Hns::ZERO, Hns::from_secs(60)), "Saves the last 1 min");
+        assert_eq!(
+            save_window_hint(false, Hns::from_secs(300), Hns::from_secs(60)),
+            "Replay buffer is disabled"
+        );
     }
 }

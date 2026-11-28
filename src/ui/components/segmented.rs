@@ -4,7 +4,7 @@
 //! in the list.
 
 use gpui::{
-    App, ElementId, FontWeight, InteractiveElement, ParentElement, SharedString,
+    App, ElementId, FontWeight, InteractiveElement, KeyDownEvent, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px, rgb, transparent_black,
 };
 
@@ -18,15 +18,17 @@ pub fn segmented(
     on_select: impl Fn(&usize, &mut Window, &mut App) + 'static,
 ) -> gpui::Div {
     let id: SharedString = id.into();
+    let len = options.len();
     let on_select = std::rc::Rc::new(on_select);
     let chips = options.into_iter().enumerate().map(|(i, label)| {
         let on_select = on_select.clone();
         let active = selected == Some(i);
         let chip = div()
             .id(ElementId::Name(format!("{id}-{i}").into()))
-            .tab_stop(true)
+            .tab_stop(enabled)
             .focus_visible(|s| s.border_color(rgb(theme::RING)))
             .role(gpui::Role::RadioButton)
+            .aria_label(label.clone())
             .h(px(24.))
             .px(px(10.))
             .flex()
@@ -55,7 +57,44 @@ pub fn segmented(
             chip.hover(|h| h.bg(rgb(theme::CARD)).text_color(rgb(theme::FG)))
                 .active(|a| a.bg(rgb(theme::ACCENT)))
         };
-        chip.on_click(move |_, window, cx| on_select(&i, window, cx))
+        let on_key = on_select.clone();
+        chip.on_click(move |_, window, cx| on_select(&i, window, cx)).on_key_down(
+            move |ev: &KeyDownEvent, window, cx| {
+                if len == 0 {
+                    return;
+                }
+                let target = match ev.keystroke.key.as_str() {
+                    "left" => {
+                        if i == 0 {
+                            len - 1
+                        } else {
+                            i - 1
+                        }
+                    }
+                    "right" => {
+                        if i + 1 >= len {
+                            0
+                        } else {
+                            i + 1
+                        }
+                    }
+                    "home" => 0,
+                    "end" => len - 1,
+                    _ => return,
+                };
+                cx.stop_propagation();
+                if target > i {
+                    for _ in 0..(target - i) {
+                        window.focus_next(cx);
+                    }
+                } else if target < i {
+                    for _ in 0..(i - target) {
+                        window.focus_prev(cx);
+                    }
+                }
+                on_key(&target, window, cx);
+            },
+        )
     });
     div()
         .flex()

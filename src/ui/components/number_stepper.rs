@@ -2,8 +2,8 @@
 //! is clamped to `min..=max`. `on_change` gets the new value; wire it with `cx.listener`.
 
 use gpui::{
-    App, ElementId, FontWeight, InteractiveElement, ParentElement, Role, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px, rgb,
+    App, ElementId, FontWeight, InteractiveElement, KeyDownEvent, ParentElement, Role,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, px, rgb,
 };
 
 use crate::ui::theme;
@@ -31,7 +31,7 @@ pub fn number_stepper(
         let at_limit = (sign < 0.0 && value <= min) || (sign > 0.0 && value >= max);
         let b = div()
             .id(ElementId::Name(format!("{id}-{sub}").into()))
-            .tab_stop(true)
+            .tab_stop(s.enabled)
             .focus_visible(|s| s.border_color(rgb(theme::RING)))
             .role(Role::Button)
             .aria_label(aria)
@@ -48,6 +48,7 @@ pub fn number_stepper(
             .text_color(rgb(if at_limit { theme::TEXT_DIM } else { theme::FG_SOFT }))
             .child(label);
         if s.enabled {
+            let on_key = on_change.clone();
             b.cursor_pointer()
                 .hover(|h| {
                     h.bg(rgb(theme::ACCENT))
@@ -62,6 +63,16 @@ pub fn number_stepper(
                 .on_click(move |ev, window, cx| {
                     let k = if ev.modifiers().shift { 10.0 } else { 1.0 };
                     on_change(&(value + sign * step * k).clamp(min, max), window, cx);
+                })
+                .on_key_down(move |ev: &KeyDownEvent, window, cx| {
+                    let dir = match ev.keystroke.key.as_str() {
+                        "up" => 1.0,
+                        "down" => -1.0,
+                        _ => return,
+                    };
+                    cx.stop_propagation();
+                    let k = if ev.keystroke.modifiers.shift { 10.0 } else { 1.0 };
+                    on_key(&(value + dir * step * k).clamp(min, max), window, cx);
                 })
         } else {
             b.cursor_default()
@@ -90,6 +101,7 @@ pub fn number_stepper(
                 .justify_center()
                 .text_size(px(theme::TEXT_BODY))
                 .font_weight(FontWeight::MEDIUM)
+                .font_features(crate::ui::tabular_features())
                 .text_color(rgb(if s.enabled { theme::FG } else { theme::TEXT_DIM }))
                 .child(format!("{text}{}", s.suffix)),
         )

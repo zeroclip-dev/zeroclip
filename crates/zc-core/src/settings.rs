@@ -144,6 +144,16 @@ impl Settings {
                 gain.clamp(*MIX_GAIN_DB.start(), *MIX_GAIN_DB.end())
             };
         }
+        self.app.window_width = self
+            .app
+            .window_width
+            .filter(|w| w.is_finite())
+            .map(|w| w.max(AppSettings::MIN_WINDOW_WIDTH));
+        self.app.window_height = self
+            .app
+            .window_height
+            .filter(|h| h.is_finite())
+            .map(|h| h.max(AppSettings::MIN_WINDOW_HEIGHT));
     }
 
     /// Problems that should block saving, as sentences for the UI. Empty when the
@@ -212,19 +222,66 @@ impl Settings {
     }
 }
 
-/// Tray and startup behaviour.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Tray, startup and window geometry behaviour.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
     /// Closing the window hides it to the tray instead of quitting. The tray's Quit still quits.
     pub close_to_tray: bool,
     /// Start ZeroClip with Windows, hidden in the tray (the HKCU Run key).
     pub start_with_windows: bool,
+    /// Last windowed width in logical pixels. `None` uses the default.
+    #[serde(default)]
+    pub window_width: Option<f32>,
+    /// Last windowed height in logical pixels. `None` uses the default.
+    #[serde(default)]
+    pub window_height: Option<f32>,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
-        Self { close_to_tray: true, start_with_windows: false }
+        Self {
+            close_to_tray: true,
+            start_with_windows: false,
+            window_width: None,
+            window_height: None,
+        }
+    }
+}
+
+impl AppSettings {
+    /// Minimum allowed window width, in logical pixels.
+    pub const MIN_WINDOW_WIDTH: f32 = 760.0;
+    /// Minimum allowed window height, in logical pixels.
+    pub const MIN_WINDOW_HEIGHT: f32 = 500.0;
+    /// Default window width on a fresh install, in logical pixels.
+    pub const DEFAULT_WINDOW_WIDTH: f32 = 980.0;
+    /// Default window height on a fresh install, in logical pixels.
+    pub const DEFAULT_WINDOW_HEIGHT: f32 = 660.0;
+
+    /// Resolves initial window dimensions from persisted settings, clamped to at least
+    /// `760x500` and (when known) within `max_bounds`.
+    #[must_use]
+    pub fn resolved_window_size(&self, max_bounds: Option<(f32, f32)>) -> (f32, f32) {
+        let clamp_dim = |saved: Option<f32>, default: f32, min: f32, max: Option<f32>| -> f32 {
+            let raw = saved.filter(|v| v.is_finite()).unwrap_or(default);
+            let upper =
+                max.filter(|v| v.is_finite() && *v > 0.0).map_or(f32::INFINITY, |m| m.max(min));
+            raw.clamp(min, upper)
+        };
+        let (max_w, max_h) = match max_bounds {
+            Some((w, h)) => (Some(w), Some(h)),
+            None => (None, None),
+        };
+        (
+            clamp_dim(self.window_width, Self::DEFAULT_WINDOW_WIDTH, Self::MIN_WINDOW_WIDTH, max_w),
+            clamp_dim(
+                self.window_height,
+                Self::DEFAULT_WINDOW_HEIGHT,
+                Self::MIN_WINDOW_HEIGHT,
+                max_h,
+            ),
+        )
     }
 }
 
@@ -863,5 +920,48 @@ storage = \"disk\"
         assert_eq!(OutputResolution::Native.output_size((1365, 767)), (1364, 766));
         let older: Settings = toml::from_str("[video]\nfps = 30\n").unwrap();
         assert_eq!(older.video.resolution, OutputResolution::Native);
+    }
+
+    #[test]
+    fn window_size_defaults_to_none_and_loads_older_files_cleanly() {
+        let defaults = Settings::default();
+        assert_eq!(defaults.app.window_width, None);
+        assert_eq!(defaults.app.window_height, None);
+        assert_eq!(
+            defaults.app.resolved_window_size(None),
+            (AppSettings::DEFAULT_WINDOW_WIDTH, AppSettings::DEFAULT_WINDOW_HEIGHT)
+        );
+
+        let older: Settings = toml::from_str("[app]\nclose_to_tray = false\n").unwrap();
+        assert!(!older.app.close_to_tray);
+        assert_eq!(older.app.window_width, None);
+        assert_eq!(older.app.window_height, None);
+    }
+
+    #[test]
+    fn window_size_round_trips_and_clamps_to_minimum_and_display_bounds() {
+        let mut s = Settings::default();
+        s.app.window_width = Some(1280.0);
+        s.app.window_height = Some(720.0);
+        let text = toml::to_string_pretty(&s).unwrap();
+        let back: Settings = toml::from_str(&text).unwrap();
+        assert_eq!(back.app.window_width, Some(1280.0));
+        assert_eq!(back.app.window_height, Some(720.0));
+        assert_eq!(back.app.resolved_window_size(Some((1920.0, 1080.0))), (1280.0, 720.0));
+        assert_eq!(back.app.resolved_window_size(Some((1024.0, 600.0))), (1024.0, 600.0));
+
+        let mut tiny: Settings =
+            toml::from_str("[app]\nwindow_width = 320.0\nwindow_height = 200.0\n").unwrap();
+        assert_eq!(tiny.app.resolved_window_size(None), (760.0, 500.0));
+        tiny.sanitize_loaded();
+        assert_eq!(tiny.app.window_width, Some(760.0));
+        assert_eq!(tiny.app.window_height, Some(500.0));
+
+        let mut invalid = Settings::default();
+        invalid.app.window_width = Some(f32::NAN);
+        invalid.app.window_height = Some(-50.0);
+        invalid.sanitize_loaded();
+        assert_eq!(invalid.app.window_width, None);
+        assert_eq!(invalid.app.window_height, Some(500.0));
     }
 }

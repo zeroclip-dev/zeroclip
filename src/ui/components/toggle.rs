@@ -31,7 +31,7 @@ pub(super) fn switch_track(on: bool) -> gpui::Div {
 pub fn toggle(id: impl Into<ElementId>, on: bool, enabled: bool) -> gpui::Stateful<gpui::Div> {
     let track = switch_track(on)
         .id(id)
-        .tab_stop(true)
+        .tab_stop(enabled)
         .focus_visible(|s| s.border_color(rgb(theme::RING)))
         .role(Role::Switch)
         .aria_toggled(if on { Toggled::True } else { Toggled::False });

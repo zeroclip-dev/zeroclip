@@ -17,7 +17,39 @@ mod ui;
 mod update;
 mod wiring;
 
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::Duration;
+
 use gpui::{AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use zc_core::settings::AppSettings;
+
+const WINDOW_SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
+
+fn sync_window_size(app: &mut app::ZeroClipApp, window: &gpui::Window) -> bool {
+    let WindowBounds::Windowed(b) = window.window_bounds() else {
+        return false;
+    };
+    if window.is_fullscreen() {
+        return false;
+    }
+    let w = f32::from(b.size.width).round().max(AppSettings::MIN_WINDOW_WIDTH);
+    let h = f32::from(b.size.height).round().max(AppSettings::MIN_WINDOW_HEIGHT);
+    if app.settings.app.window_width == Some(w) && app.settings.app.window_height == Some(h) {
+        return false;
+    }
+    app.settings.app.window_width = Some(w);
+    app.settings.app.window_height = Some(h);
+    app.draft.settings.app.window_width = Some(w);
+    app.draft.settings.app.window_height = Some(h);
+    true
+}
+
+fn save_window_size(app: &app::ZeroClipApp) {
+    if let Err(error) = settings_store::save(&app.paths.settings_file, &app.settings) {
+        tracing::warn!(%error, "couldn't save window dimensions");
+    }
+}
 
 fn main() -> anyhow::Result<()> {
     let paths = paths::AppPaths::resolve()?;
@@ -59,11 +91,18 @@ fn main() -> anyhow::Result<()> {
 
     gpui_platform::application().with_assets(ui::icons::Icons).run(move |cx| {
         cx.bind_keys([gpui::KeyBinding::new("f11", ui::ToggleFullscreen, None)]);
-        let bounds = Bounds::centered(None, size(px(980.0), px(660.0)), cx);
+        let display_bounds = cx
+            .primary_display()
+            .map(|d| (f32::from(d.bounds().size.width), f32::from(d.bounds().size.height)));
+        let (win_w, win_h) = settings.app.resolved_window_size(display_bounds);
+        let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
         let opened = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(760.0), px(500.0))),
+                window_min_size: Some(size(
+                    px(AppSettings::MIN_WINDOW_WIDTH),
+                    px(AppSettings::MIN_WINDOW_HEIGHT),
+                )),
                 titlebar: Some(TitlebarOptions {
                     title: Some("ZeroClip".into()),
                     // No Windows title bar: the top bar draws its own (ui::top_bar).
@@ -82,10 +121,43 @@ fn main() -> anyhow::Result<()> {
                         std::process::exit(1);
                     }
                 });
+                let resize_gen = Rc::new(Cell::new(0_u64));
+                let pending_disk = Rc::new(Cell::new(false));
+                {
+                    let resize_gen = Rc::clone(&resize_gen);
+                    let pending_disk = Rc::clone(&pending_disk);
+                    app.update(cx, |_, cx| {
+                        cx.observe_window_bounds(window, move |app, window, cx| {
+                            if !sync_window_size(app, window) {
+                                return;
+                            }
+                            pending_disk.set(true);
+                            let next_gen = resize_gen.get().wrapping_add(1);
+                            resize_gen.set(next_gen);
+                            let resize_gen = Rc::clone(&resize_gen);
+                            let pending_disk = Rc::clone(&pending_disk);
+                            cx.spawn(async move |this, cx| {
+                                cx.background_executor().timer(WINDOW_SAVE_DEBOUNCE).await;
+                                if resize_gen.get() == next_gen && pending_disk.take() {
+                                    let _ = this.update(cx, |app, _| save_window_size(app));
+                                }
+                            })
+                            .detach();
+                        })
+                        .detach();
+                    });
+                }
                 // Close-to-tray: the app decides whether this close hides or quits.
                 let weak = app.downgrade();
-                window.on_window_should_close(cx, move |_, cx| {
-                    weak.update(cx, |app, cx| app.close_requested(cx)).unwrap_or(true)
+                window.on_window_should_close(cx, move |window, cx| {
+                    weak.update(cx, |app, cx| {
+                        if sync_window_size(app, window) || pending_disk.take() {
+                            pending_disk.set(false);
+                            save_window_size(app);
+                        }
+                        app.close_requested(cx)
+                    })
+                    .unwrap_or(true)
                 });
                 app
             },
