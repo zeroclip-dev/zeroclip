@@ -83,7 +83,7 @@ pub fn create(wake: Arc<dyn Fn() + Send + Sync>) -> anyhow::Result<Tray> {
 
     let icon = TrayIconBuilder::new()
         .with_tooltip("ZeroClip")
-        .with_icon(circle_icon()?)
+        .with_icon(app_icon()?)
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
         .build()
@@ -91,21 +91,7 @@ pub fn create(wake: Arc<dyn Fn() + Send + Sync>) -> anyhow::Result<Tray> {
     Ok(Tray { _icon: icon, commands: rx })
 }
 
-/// A filled red disc, drawn in code so the app needs no image asset or decoder.
-fn circle_icon() -> anyhow::Result<Icon> {
-    const SIZE: u32 = 32;
-    const RADIUS: f32 = 13.0;
-    const RED: [u8; 4] = [0xE5, 0x48, 0x4D, 0xFF];
-    const CLEAR: [u8; 4] = [0, 0, 0, 0];
-    let centre = (SIZE as f32 - 1.0) / 2.0;
-    let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let dx = x as f32 - centre;
-            let dy = y as f32 - centre;
-            let inside = dx * dx + dy * dy <= RADIUS * RADIUS;
-            rgba.extend_from_slice(if inside { &RED } else { &CLEAR });
-        }
-    }
-    Icon::from_rgba(rgba, SIZE, SIZE).context("making the tray icon image")
+/// The app icon embedded by `build.rs` (resource 1), so the tray matches the window and the exe.
+fn app_icon() -> anyhow::Result<Icon> {
+    Icon::from_resource(1, None).context("loading the app icon for the tray")
 }
