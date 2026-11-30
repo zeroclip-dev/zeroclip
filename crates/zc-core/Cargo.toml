@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+ruzstd.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 

@@ -16,6 +16,7 @@
 //! | [`profile`] | per-game profiles and RAM clamping |
 //! | [`focus_prompt`] | what a focus change means while a game is tracked |
 //! | [`game_exit`] | what the tracked game's exit means for the DVR buffer |
+//! | [`r6_replay`] | parser for Rainbow Six Siege match replays (`.rec`): local kills and plant, as clip offsets |
 //! | [`hotkey`] | keys, chords and the chord matcher |
 //! | [`backoff`] | retry schedule for HDCP-protected content |
 //! | [`dsp`] | the mic dynamics compressor |
@@ -42,6 +43,7 @@ pub mod media;
 pub mod mix;
 pub mod ports;
 pub mod profile;
+pub mod r6_replay;
 pub mod ring;
 pub mod settings;
 pub mod sink;
