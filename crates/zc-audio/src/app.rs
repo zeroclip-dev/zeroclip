@@ -226,7 +226,7 @@ impl AudioSource for AppAudioSource {
         if let Some(at) = self.stopped_at.take() {
             // Slide the last sound forward over the pause (alt-tab, Game mode).
             let gap = zc_win::clock::now().ticks() - at;
-            let _ = self.last_audible.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |h| {
+            let _ = self.last_audible.try_update(Ordering::Relaxed, Ordering::Relaxed, |h| {
                 (h != i64::MIN).then(|| h.saturating_add(gap))
             });
         }
