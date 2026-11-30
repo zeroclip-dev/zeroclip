@@ -3464,6 +3464,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("zeroclip-session-{}", std::process::id()));
         let mut settings = screen_settings();
         settings.recording.output_dir = Some(dir.clone());
+        settings
+            .profiles
+            .games
+            .iter_mut()
+            .filter(|g| g.exe == "cs2.exe")
+            .for_each(|g| g.session_recording = true);
         let input = SyntheticInput::default();
         let ports = Ports {
             video: Some(Box::new(SyntheticVideoSource::new().realtime(true))),
@@ -3473,7 +3479,6 @@ mod tests {
         let (engine, _) = spawn_in(settings, ports);
         wait_for(&engine, |e| matches!(e, EngineEvent::Status(s) if s.capturing));
 
-        // cs2's default profile has session recording on.
         input.inject(OsEvent::Foreground {
             pid: 42,
             hwnd: 100,
@@ -4707,6 +4712,12 @@ mod tests {
         let mut settings = Settings::default();
         settings.recording.output_dir = Some(dir.clone());
         settings.recording.layout = StorageLayout::PerGame;
+        settings
+            .profiles
+            .games
+            .iter_mut()
+            .filter(|g| g.exe == "cs2.exe")
+            .for_each(|g| g.session_recording = true);
         let input = SyntheticInput::default();
         let ports = Ports {
             video: Some(Box::new(ScreenshotableSynthetic(
@@ -4718,7 +4729,7 @@ mod tests {
         let (engine, _) = spawn_in(settings, ports);
         wait_for(&engine, |e| matches!(e, EngineEvent::Status(_)));
 
-        // Focus cs2 (session_recording = true), then alt-tab to WindowsTerminal during grace.
+        // Focus cs2, then alt-tab to WindowsTerminal during grace.
         input.inject(OsEvent::Foreground {
             pid: 42,
             hwnd: 100,
