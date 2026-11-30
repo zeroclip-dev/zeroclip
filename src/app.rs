@@ -103,6 +103,8 @@ pub struct ZeroClipApp {
     pub open_apps: ui::components::open_apps::OpenAppsList,
     /// The focus prompt on screen, if a second game asked to take over.
     pub focus_prompt: Option<ui::focus_prompt::FocusPrompt>,
+    /// The game-closed prompt on screen: save the old game's buffer or discard it.
+    pub game_closed: Option<ui::focus_prompt::GameClosedPrompt>,
     /// Footage waiting for Keep / Discard / Later; the first one is on screen.
     pub rescues: Vec<ui::rescue::Rescue>,
     /// Recent log lines, dumped next to a rescue.
@@ -117,6 +119,8 @@ pub struct ZeroClipApp {
     tray_hint_shown: bool,
     /// Which failures the overlay popup has shown lately, so a flapping device can't storm it.
     alerts: ui::overlay::Coalescer,
+    /// Exe name of the game whose session-ready toast has already been shown.
+    last_ready_toast: Option<String>,
     /// Self-update progress; drawn by `ui::update_banner`.
     pub update: UpdateState,
     /// When a clip last started saving, until it is saved. Blocks installing an update.
@@ -135,6 +139,12 @@ impl ZeroClipApp {
         flight: Arc<crate::logging::FlightRecorder>,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<Self> {
+        // An edit made in the last moment before quitting is still waiting on the autosave timer.
+        cx.on_app_quit(|app, _| {
+            app.save_profiles();
+            std::future::ready(())
+        })
+        .detach();
         // The engine (and the repair thread) wake the UI by sending on `wake_tx`; the task below
         // drains events and repaints. Otherwise the UI sleeps.
         let (wake_tx, wake_rx) = async_channel::unbounded::<()>();
@@ -270,6 +280,7 @@ impl ZeroClipApp {
             quitting: false,
             tray_hint_shown: false,
             alerts: ui::overlay::Coalescer::default(),
+            last_ready_toast: None,
             update: UpdateState::None,
             saving_since: None,
             clips: ui::clips::ClipList::default(),
@@ -278,6 +289,7 @@ impl ZeroClipApp {
             store,
             open_apps: Default::default(),
             focus_prompt: None,
+            game_closed: None,
             rescues: Vec::new(),
             flight,
             repairs,
@@ -502,9 +514,16 @@ impl ZeroClipApp {
 
     /// Writes `settings` to disk, then applies them to the engine and the draft.
     fn apply_settings(&mut self, settings: Settings) {
+        if self.commit_settings(settings) {
+            self.notify(NoticeLevel::Info, "Settings saved.");
+        }
+    }
+
+    /// [`Self::apply_settings`] without the "saved" notice. False when the write failed.
+    fn commit_settings(&mut self, settings: Settings) -> bool {
         if let Err(e) = crate::settings_store::save(&self.paths.settings_file, &settings) {
             self.notify(NoticeLevel::Error, format!("Couldn't save settings: {e:#}"));
-            return;
+            return false;
         }
         if settings.app.start_with_windows != self.settings.app.start_with_windows
             && let Err(error) = set_start_with_windows(settings.app.start_with_windows)
@@ -518,7 +537,26 @@ impl ZeroClipApp {
         self.settings = settings.clone();
         self.clips.invalidate(); // the output folder may have changed
         self.send(Command::ApplySettings(Box::new(settings)));
-        self.notify(NoticeLevel::Info, "Settings saved.");
+        true
+    }
+
+    /// Persists the Profiles screen's edits (profiles and per-app audio tracks) at once and
+    /// silently, like a Windows settings page. Other unsaved Settings edits stay in the draft
+    /// and are not written. Does nothing when the profiles have problems; the screen shows them.
+    pub fn save_profiles(&mut self) {
+        let mut settings = self.settings.clone();
+        settings.profiles = self.draft.settings.profiles.clone();
+        settings.audio.app_tracks = self.draft.settings.audio.app_tracks.clone();
+        for game in &mut settings.profiles.games {
+            game.exe = game.exe.trim().to_owned();
+        }
+        if settings == self.settings || !settings.problems().is_empty() {
+            return;
+        }
+        let draft = self.draft.clone();
+        if self.commit_settings(settings) {
+            self.draft = draft;
+        }
     }
 
     /// Switches between Simple and Advanced and saves the choice like any other setting. The
@@ -561,13 +599,18 @@ impl ZeroClipApp {
         if self.quitting || !self.settings.app.close_to_tray || self.tray.is_none() {
             return true;
         }
-        if let Err(error) = zc_win::main_window::set_shown(false) {
-            self.notify(
-                NoticeLevel::Error,
-                format!("Couldn't hide the window to the tray: {error}"),
-            );
-            return false;
-        }
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = zc_win::main_window::set_shown(false) {
+                let _ = this.update(cx, |app, cx| {
+                    app.notify(
+                        NoticeLevel::Error,
+                        format!("Couldn't hide the window to the tray: {error}"),
+                    );
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
         if !self.tray_hint_shown {
             self.tray_hint_shown = true;
             self.notify(NoticeLevel::Info, "ZeroClip keeps running in the tray.");
@@ -585,13 +628,19 @@ impl ZeroClipApp {
         for command in commands {
             match command {
                 TrayCommand::Show => {
-                    if let Err(error) = zc_win::main_window::set_shown(true) {
-                        self.notify(
-                            NoticeLevel::Error,
-                            format!("Couldn't show the window: {error}"),
-                        );
-                    }
-                    cx.activate(true);
+                    cx.spawn(async move |this, cx| {
+                        let result = zc_win::main_window::set_shown(true);
+                        if let Err(error) = result {
+                            let _ = this.update(cx, |app, cx| {
+                                app.notify(
+                                    NoticeLevel::Error,
+                                    format!("Couldn't show the window: {error}"),
+                                );
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .detach();
                 }
                 TrayCommand::SaveClip => self.send(Command::SaveClip),
                 TrayCommand::Quit => {
@@ -655,6 +704,13 @@ impl ZeroClipApp {
         self.send(Command::FocusChoice(choice));
     }
 
+    /// Answers the game-closed prompt: Save clips the buffer, Discard drops it. Either way the
+    /// engine then starts a fresh buffer.
+    pub fn answer_game_closed(&mut self, choice: zc_core::game_exit::ExitChoice) {
+        self.game_closed = None;
+        self.send(Command::GameClosedChoice(choice));
+    }
+
     /// Tells a player in a game that something failed: the overlay popup, and for an error a
     /// Windows notification when ZeroClip is not the window in front. Repeats are coalesced.
     fn popup(&mut self, level: ui::overlay::AlertLevel, text: &str, cx: &mut gpui::App) {
@@ -687,6 +743,7 @@ impl ZeroClipApp {
             ui::overlay::ToastKind::RecordingStopped { .. } => Some(Chime::RecordingStopped),
             ui::overlay::ToastKind::ScreenshotTaken => Some(Chime::Screenshot),
             ui::overlay::ToastKind::Bookmarked { .. } => None,
+            ui::overlay::ToastKind::GameReady { .. } => None,
         };
         if let Some(chime) = chime {
             zc_win::chime::play(chime);
@@ -695,9 +752,11 @@ impl ZeroClipApp {
     }
 
     /// Rewrites a just-saved clip as a plain MP4 in the background, so any player can seek in it.
-    fn finish_clip(&self, path: PathBuf, cx: &mut Context<Self>) {
+    /// Returns `true` when background remux was scheduled (and will invalidate `self.clips` on
+    /// completion), or `false` for non-MP4 files so the caller can invalidate immediately.
+    fn finish_clip(&self, path: PathBuf, cx: &mut Context<Self>) -> bool {
         if path.extension().is_none_or(|e| !e.eq_ignore_ascii_case("mp4")) {
-            return;
+            return false;
         }
         let ffmpeg = self.settings.editor.ffmpeg_path.clone();
         cx.spawn(async move |this, cx| {
@@ -706,22 +765,21 @@ impl ZeroClipApp {
                 .spawn(async move { ui::clips::make_plain_in_place(ffmpeg.as_deref(), &path) })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                match result {
-                    Ok(()) => app.clips.invalidate(),
-                    Err(e) => {
-                        tracing::warn!("couldn't make the clip seekable in other players: {e}")
-                    }
+                if let Err(e) = result {
+                    tracing::warn!("couldn't make the clip seekable in other players: {e}");
                 }
+                app.clips.invalidate();
                 cx.notify();
             });
         })
         .detach();
+        true
     }
 
-    /// Records which game `clip` came from (the tracked game, not whatever is focused now, so
-    /// an alt-tab to the taskbar doesn't tag it "explorer") so Clips can group by game.
-    fn tag_game(&self, clip: &Path) {
-        if let Some(game) = &self.status.tracked_game {
+    /// Records which game `clip` came from (preferring the explicit game resolved by the engine
+    /// before any game release, falling back to `tracked_game`) so Clips can group by game.
+    fn tag_game(&self, clip: &Path, explicit_game: Option<&str>) {
+        if let Some(game) = explicit_game.or(self.status.tracked_game.as_deref()) {
             let name =
                 game.strip_suffix(".exe").or_else(|| game.strip_suffix(".EXE")).unwrap_or(game);
             zc_core::game_tag::save(clip, name);
@@ -740,16 +798,28 @@ impl ZeroClipApp {
                     // ponytail: egui flashed the taskbar here; GPUI has no equivalent yet.
                     // Never raise or activate the window.
                 }
+                EngineEvent::GameClosed { game, duration } => {
+                    // The window may be in the tray, and the player is on the desktop: the
+                    // overlay popup says where the question is. Never raises the window.
+                    let text = format!(
+                        "{} closed: open ZeroClip to save its last {}",
+                        ui::focus_prompt::display_name(&game),
+                        ui::human_duration(duration)
+                    );
+                    self.popup(ui::overlay::AlertLevel::Warning, &text, cx);
+                    self.game_closed = Some(ui::focus_prompt::GameClosedPrompt { game, duration });
+                }
                 EngineEvent::ClipSaving => {
                     self.saving_since = Some(Instant::now());
                     self.show_toast(ToastKind::Saving, cx);
                 }
-                EngineEvent::ClipSaved { path, duration } => {
+                EngineEvent::ClipSaved { path, duration, game } => {
                     self.saving_since = None;
-                    self.tag_game(&path);
-                    self.finish_clip(path.clone(), cx);
+                    self.tag_game(&path, game.as_deref());
+                    if !self.finish_clip(path.clone(), cx) {
+                        self.clips.invalidate();
+                    }
                     self.show_toast(ToastKind::ClipSaved { length: duration }, cx);
-                    self.clips.invalidate();
                     self.notify(
                         NoticeLevel::Info,
                         format!("Saved a {duration} clip: {}", path.display()),
@@ -771,17 +841,26 @@ impl ZeroClipApp {
                     self.show_toast(ToastKind::RecordingStarted, cx);
                     self.notify(NoticeLevel::Info, format!("Recording to {}", path.display()));
                 }
-                EngineEvent::RecordingStopped { path, duration } => {
-                    self.tag_game(&path);
-                    self.finish_clip(path.clone(), cx);
+                EngineEvent::RecordingStopped { path, duration, game } => {
+                    self.tag_game(&path, game.as_deref());
+                    if !self.finish_clip(path.clone(), cx) {
+                        self.clips.invalidate();
+                    }
                     self.show_toast(ToastKind::RecordingStopped { length: duration }, cx);
-                    self.clips.invalidate();
                     self.notify(
                         NoticeLevel::Info,
                         format!("Recorded {duration}: {}", path.display()),
                     );
                 }
                 EngineEvent::ProfileApplied { exe, window, clamped } => {
+                    let same_game = self
+                        .last_ready_toast
+                        .as_deref()
+                        .is_some_and(|prev| prev.eq_ignore_ascii_case(&exe));
+                    if !same_game {
+                        self.last_ready_toast = Some(exe.clone());
+                        self.show_toast(ToastKind::GameReady { game: exe.clone(), window }, cx);
+                    }
                     let note = if clamped { " (reduced to fit the memory limit)" } else { "" };
                     self.notify(
                         NoticeLevel::Info,
@@ -844,6 +923,7 @@ impl ZeroClipApp {
 impl Render for ZeroClipApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         ui::focus_prompt::clear_if_left(self);
+        ui::focus_prompt::clear_game_closed(self);
         // A hotkey field that was listening when the user left Settings (by any route) must not
         // leave the global hotkeys suspended. Deferred: the view updates this entity.
         if self.tab != Tab::Settings {

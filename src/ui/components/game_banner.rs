@@ -258,26 +258,32 @@ pub fn game_banner(props: GameBannerProps) -> Div {
     banner.child(bottom_scrim).child(left_scrim).child(top_highlight).child(foreground)
 }
 
+fn status_chip_label(status: BannerStatus) -> String {
+    match status {
+        BannerStatus::Recording { elapsed } => {
+            format!("Recording \u{b7} {}", format_elapsed(elapsed))
+        }
+        BannerStatus::Armed { elapsed } => match elapsed {
+            Some(t) if t.as_millis() >= 1_000 => {
+                format!("Armed \u{b7} Session {}", format_elapsed(t))
+            }
+            _ => "Armed".to_owned(),
+        },
+        BannerStatus::Idle => "Idle".to_owned(),
+    }
+}
+
 fn status_chip(status: BannerStatus) -> Div {
-    let (dot, fg, bg, border, label) = match status {
-        BannerStatus::Recording { elapsed } => (
-            theme::DANGER,
-            theme::DANGER,
-            theme::DANGER_SOFT,
-            theme::DANGER_BORDER,
-            format!("Recording \u{b7} {}", format_elapsed(elapsed)),
-        ),
-        BannerStatus::Armed { elapsed } => {
-            let text = match elapsed {
-                Some(t) if t.as_millis() >= 1_000 => {
-                    format!("Armed \u{b7} {}", crate::ui::human_duration(t))
-                }
-                _ => "Armed".to_owned(),
-            };
-            (theme::BRAND, theme::BRAND, theme::BRAND_SOFT, theme::BRAND_BORDER, text)
+    let label = status_chip_label(status);
+    let (dot, fg, bg, border) = match status {
+        BannerStatus::Recording { .. } => {
+            (theme::DANGER, theme::DANGER, theme::DANGER_SOFT, theme::DANGER_BORDER)
+        }
+        BannerStatus::Armed { .. } => {
+            (theme::BRAND, theme::BRAND, theme::BRAND_SOFT, theme::BRAND_BORDER)
         }
         BannerStatus::Idle => {
-            (theme::TEXT_DIM, theme::MUTED_FG, theme::SURFACE_RAISED, theme::BORDER, "Idle".into())
+            (theme::TEXT_DIM, theme::MUTED_FG, theme::SURFACE_RAISED, theme::BORDER)
         }
     };
     div()
@@ -293,6 +299,7 @@ fn status_chip(status: BannerStatus) -> Div {
         .border_color(rgb(border))
         .text_size(px(theme::TEXT_CAPTION))
         .font_weight(FontWeight::MEDIUM)
+        .font_features(crate::ui::tabular_features())
         .text_color(rgb(fg))
         .child(status_dot(rgb(dot)))
         .child(label)
@@ -318,5 +325,23 @@ mod tests {
         assert_eq!(format_elapsed(Hns::from_secs(5)), "00:05");
         assert_eq!(format_elapsed(Hns::from_secs(95)), "01:35");
         assert_eq!(format_elapsed(Hns::from_secs(3_661)), "1:01:01");
+    }
+
+    #[test]
+    fn status_chip_labels_session_clock_distinctly_from_buffer_duration() {
+        assert_eq!(status_chip_label(BannerStatus::Idle), "Idle");
+        assert_eq!(status_chip_label(BannerStatus::Armed { elapsed: None }), "Armed");
+        assert_eq!(
+            status_chip_label(BannerStatus::Armed { elapsed: Some(Hns::from_millis(500)) }),
+            "Armed"
+        );
+        assert_eq!(
+            status_chip_label(BannerStatus::Armed { elapsed: Some(Hns::from_secs(8)) }),
+            "Armed \u{b7} Session 00:08"
+        );
+        assert_eq!(
+            status_chip_label(BannerStatus::Recording { elapsed: Hns::from_secs(65) }),
+            "Recording \u{b7} 01:05"
+        );
     }
 }

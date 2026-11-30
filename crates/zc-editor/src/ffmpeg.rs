@@ -6,9 +6,11 @@
 //! verified to play.
 
 use std::ffi::OsString;
-use std::io::Read as _;
+use std::io::{BufRead as _, BufReader, Read as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use zc_core::Hns;
@@ -43,6 +45,39 @@ pub enum FfmpegError {
         /// The tail of ffmpeg's stderr.
         stderr: String,
     },
+    /// Export was cancelled by the user.
+    #[error("export cancelled")]
+    Cancelled,
+}
+
+/// Shared cancellation handle for long-running ffmpeg export jobs.
+#[derive(Clone, Default)]
+pub struct CancelToken {
+    cancelled: Arc<AtomicBool>,
+    active_pid: Arc<AtomicU32>,
+}
+
+impl CancelToken {
+    /// Creates a fresh cancellation token.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Marks the job as cancelled and terminates any active ffmpeg child process tree.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        let pid = self.active_pid.swap(0, Ordering::AcqRel);
+        if pid != 0 {
+            kill_pid_tree(pid);
+        }
+    }
+
+    /// Returns whether cancellation has been requested.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
 }
 
 impl Ffmpeg {
@@ -77,6 +112,23 @@ impl Ffmpeg {
         run(&self.exe, &trim_args(input, start, end, output)?).map(drop)
     }
 
+    /// Stream-copies `[start, end)` of `input` into `output` with progress and cancellation.
+    ///
+    /// # Errors
+    /// See [`FfmpegError`].
+    pub fn trim_with_progress(
+        &self,
+        input: &Path,
+        start: Hns,
+        end: Hns,
+        output: &Path,
+        cancel: &CancelToken,
+        on_progress: &dyn Fn(f32),
+    ) -> Result<(), FfmpegError> {
+        let args = with_progress_args(trim_args(input, start, end, output)?);
+        run_with_progress(&self.exe, &args, end - start, cancel, on_progress)
+    }
+
     /// Like [`trim`](Self::trim) but frame-exact: `start` may be anywhere, so the video is
     /// re-encoded (visually lossless) as `codec`; audio and other streams are copied.
     ///
@@ -93,6 +145,25 @@ impl Ffmpeg {
         run(&self.exe, &trim_exact_args(input, start, end, output, codec)?).map(drop)
     }
 
+    /// Like [`trim_exact`](Self::trim_exact) with progress reporting and cancellation.
+    ///
+    /// # Errors
+    /// See [`FfmpegError`].
+    #[expect(clippy::too_many_arguments, reason = "adds cancel + progress callback to trim_exact")]
+    pub fn trim_exact_with_progress(
+        &self,
+        input: &Path,
+        start: Hns,
+        end: Hns,
+        output: &Path,
+        codec: Codec,
+        cancel: &CancelToken,
+        on_progress: &dyn Fn(f32),
+    ) -> Result<(), FfmpegError> {
+        let args = with_progress_args(trim_exact_args(input, start, end, output, codec)?);
+        run_with_progress(&self.exe, &args, end - start, cancel, on_progress)
+    }
+
     /// Makes a black, silent gap at `output` (see [`gap_args`]).
     ///
     /// # Errors
@@ -101,11 +172,41 @@ impl Ffmpeg {
         run(&self.exe, &gap_args(spec, output)?).map(drop)
     }
 
+    /// Makes a black, silent gap at `output` with progress reporting and cancellation.
+    ///
+    /// # Errors
+    /// See [`FfmpegError`].
+    pub fn make_gap_with_progress(
+        &self,
+        spec: &GapSpec,
+        output: &Path,
+        cancel: &CancelToken,
+        on_progress: &dyn Fn(f32),
+    ) -> Result<(), FfmpegError> {
+        let args = with_progress_args(gap_args(spec, output)?);
+        run_with_progress(&self.exe, &args, spec.duration, cancel, on_progress)
+    }
+
     /// Joins clips with the concat demuxer (check `crate::concat::check_compatible` first).
     ///
     /// # Errors
     /// See [`FfmpegError`].
     pub fn concat(&self, inputs: &[PathBuf], output: &Path) -> Result<(), FfmpegError> {
+        self.concat_with_progress(inputs, output, Hns::ZERO, &CancelToken::new(), &|_| {})
+    }
+
+    /// Joins clips with the concat demuxer with progress reporting and cancellation.
+    ///
+    /// # Errors
+    /// See [`FfmpegError`].
+    pub fn concat_with_progress(
+        &self,
+        inputs: &[PathBuf],
+        output: &Path,
+        expected_duration: Hns,
+        cancel: &CancelToken,
+        on_progress: &dyn Fn(f32),
+    ) -> Result<(), FfmpegError> {
         // The list lives in the temp dir under a pid+time name, so runs never collide.
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         let list = std::env::temp_dir()
@@ -116,7 +217,8 @@ impl Ffmpeg {
             .map(|p| concat_line(&std::path::absolute(p).unwrap_or_else(|_| p.clone())) + "\n")
             .collect();
         std::fs::write(&list, body)?;
-        let result = run(&self.exe, &concat_args(&list, output)).map(drop);
+        let args = with_progress_args(concat_args(&list, output));
+        let result = run_with_progress(&self.exe, &args, expected_duration, cancel, on_progress);
         // The list is scratch; failing to delete it must not fail the export.
         let _ = std::fs::remove_file(&list);
         result
@@ -128,6 +230,22 @@ impl Ffmpeg {
     /// See [`FfmpegError`].
     pub fn remux_for_export(&self, input: &Path, output: &Path) -> Result<(), FfmpegError> {
         run(&self.exe, &remux_args(input, output)).map(drop)
+    }
+
+    /// Remuxes into a plain MP4 with progress reporting and cancellation.
+    ///
+    /// # Errors
+    /// See [`FfmpegError`].
+    pub fn remux_for_export_with_progress(
+        &self,
+        input: &Path,
+        output: &Path,
+        expected_duration: Hns,
+        cancel: &CancelToken,
+        on_progress: &dyn Fn(f32),
+    ) -> Result<(), FfmpegError> {
+        let args = with_progress_args(remux_args(input, output));
+        run_with_progress(&self.exe, &args, expected_duration, cancel, on_progress)
     }
 
     /// Rewrites `input` as a plain MP4 at `output`, keeping every track ([`faststart_args`]).
@@ -190,6 +308,23 @@ impl Ffmpeg {
         run(&self.exe, &audio_edit_args(input, output, tracks)?).map(drop)
     }
 
+    /// Edits audio tracks with progress reporting and cancellation.
+    ///
+    /// # Errors
+    /// See [`FfmpegError`].
+    pub fn edit_audio_with_progress(
+        &self,
+        input: &Path,
+        output: &Path,
+        tracks: &[AudioTrack],
+        expected_duration: Hns,
+        cancel: &CancelToken,
+        on_progress: &dyn Fn(f32),
+    ) -> Result<(), FfmpegError> {
+        let args = with_progress_args(audio_edit_args(input, output, tracks)?);
+        run_with_progress(&self.exe, &args, expected_duration, cancel, on_progress)
+    }
+
     /// Like [`edit_audio`](Self::edit_audio), but rebuilds track 0 (Master) by mixing the
     /// edited per-source tracks `1..`; see [`audio_edit_args_rebuilding_master`].
     ///
@@ -207,6 +342,49 @@ impl Ffmpeg {
             &audio_edit_args_rebuilding_master(input, output, tracks, master_bitrate_bps)?,
         )
         .map(drop)
+    }
+
+    /// Like [`edit_audio_rebuilding_master`](Self::edit_audio_rebuilding_master) with progress
+    /// reporting and cancellation.
+    ///
+    /// # Errors
+    /// See [`FfmpegError`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "adds cancel + progress callback to edit_audio_rebuilding_master"
+    )]
+    pub fn edit_audio_rebuilding_master_with_progress(
+        &self,
+        input: &Path,
+        output: &Path,
+        tracks: &[AudioTrack],
+        master_bitrate_bps: u32,
+        expected_duration: Hns,
+        cancel: &CancelToken,
+        on_progress: &dyn Fn(f32),
+    ) -> Result<(), FfmpegError> {
+        let args = with_progress_args(audio_edit_args_rebuilding_master(
+            input,
+            output,
+            tracks,
+            master_bitrate_bps,
+        )?);
+        run_with_progress(&self.exe, &args, expected_duration, cancel, on_progress)
+    }
+
+    /// Runs raw ffmpeg arguments with progress reporting and cancellation.
+    ///
+    /// # Errors
+    /// See [`FfmpegError`].
+    pub fn run_args_with_progress(
+        &self,
+        args: Vec<OsString>,
+        expected_duration: Hns,
+        cancel: &CancelToken,
+        on_progress: &dyn Fn(f32),
+    ) -> Result<(), FfmpegError> {
+        let args = with_progress_args(args);
+        run_with_progress(&self.exe, &args, expected_duration, cancel, on_progress)
     }
 
     /// Decodes the first audio track to mono f32 samples at `sample_rate`, for the waveform.
@@ -337,9 +515,120 @@ fn run_for(exe: &Path, args: &[OsString], limit: Option<Duration>) -> Result<Vec
     }
 }
 
-/// Kills `child` and everything it started. A shim (Chocolatey) runs the real tool as a child, and
-/// that one keeps the pipes open after the shim dies.
-fn kill_tree(child: &mut std::process::Child) {
+/// Prepends `-progress pipe:1 -nostats` so ffmpeg streams `out_time_us=...` progress lines to
+/// stdout while keeping errors on stderr.
+fn with_progress_args(mut args: Vec<OsString>) -> Vec<OsString> {
+    let mut out = Vec::with_capacity(args.len() + 3);
+    out.push("-nostats".into());
+    out.push("-progress".into());
+    out.push("pipe:1".into());
+    out.append(&mut args);
+    out
+}
+
+/// Parses a single line of ffmpeg `-progress pipe:1` output (`out_time_us=...`) into [`Hns`].
+/// Returns `None` for other progress keys, `N/A`, or negative values.
+#[must_use]
+pub fn parse_progress_out_time_us(line: &str) -> Option<Hns> {
+    let value = line.trim().strip_prefix("out_time_us=")?;
+    let us: i64 = value.trim().parse().ok()?;
+    if us < 0 {
+        return None;
+    }
+    Some(Hns::from_ticks(us.saturating_mul(10)))
+}
+
+/// Runs `exe` with `-progress pipe:1`, reporting `0.0..=1.0` against `expected_duration` and
+/// aborting promptly if `cancel` is triggered.
+fn run_with_progress(
+    exe: &Path,
+    args: &[OsString],
+    expected_duration: Hns,
+    cancel: &CancelToken,
+    on_progress: &dyn Fn(f32),
+) -> Result<(), FfmpegError> {
+    if cancel.is_cancelled() {
+        return Err(FfmpegError::Cancelled);
+    }
+    let mut cmd = Command::new(exe);
+    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW (winbase.h): release builds are GUI-subsystem, so without this every
+        // job would flash a console window.
+        // https://learn.microsoft.com/windows/win32/procthread/process-creation-flags
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd.spawn()?;
+    cancel.active_pid.store(child.id(), Ordering::Release);
+
+    let (prog_tx, prog_rx) = std::sync::mpsc::channel::<Hns>();
+    let stdout = child.stdout.take();
+    let stdout_thread = std::thread::spawn(move || {
+        if let Some(out) = stdout {
+            let reader = BufReader::new(out);
+            for line in reader.lines().map_while(Result::ok) {
+                if let Some(t) = parse_progress_out_time_us(&line) {
+                    let _ = prog_tx.send(t);
+                }
+            }
+        }
+    });
+
+    let stderr_rx = {
+        let stderr = child.stderr.take();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = stderr {
+                let _ = pipe.read_to_end(&mut bytes);
+            }
+            let _ = tx.send(bytes);
+        });
+        rx
+    };
+
+    let denom = expected_duration.ticks().max(1) as f32;
+    let mut last_sent = -1.0_f32;
+    let status = loop {
+        while let Ok(t) = prog_rx.try_recv() {
+            let frac = (t.ticks() as f32 / denom).clamp(0.0, 1.0);
+            if frac - last_sent >= 0.005 || frac >= 1.0 {
+                last_sent = frac;
+                on_progress(frac);
+            }
+        }
+        if cancel.is_cancelled() {
+            kill_tree(&mut child);
+            let _ = child.wait();
+            cancel.active_pid.store(0, Ordering::Release);
+            let _ = stdout_thread.join();
+            return Err(FfmpegError::Cancelled);
+        }
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    cancel.active_pid.store(0, Ordering::Release);
+    let _ = stdout_thread.join();
+    while let Ok(t) = prog_rx.try_recv() {
+        let frac = (t.ticks() as f32 / denom).clamp(0.0, 1.0);
+        if frac > last_sent {
+            last_sent = frac;
+            on_progress(frac);
+        }
+    }
+    let stderr = stderr_rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
+    if cancel.is_cancelled() {
+        return Err(FfmpegError::Cancelled);
+    }
+    finish(status.success(), Vec::new(), &stderr).map(drop)
+}
+
+/// Kills `pid` and its child processes on Windows.
+fn kill_pid_tree(pid: u32) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -347,13 +636,21 @@ fn kill_tree(child: &mut std::process::Child) {
         let taskkill = Path::new(&root).join("System32").join("taskkill.exe");
         let _ = Command::new(taskkill)
             .args(["/F", "/T", "/PID"])
-            .arg(child.id().to_string())
+            .arg(pid.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .creation_flags(0x0800_0000)
             .status();
     }
+    #[cfg(not(windows))]
+    let _ = pid;
+}
+
+/// Kills `child` and everything it started. A shim (Chocolatey) runs the real tool as a child, and
+/// that one keeps the pipes open after the shim dies.
+fn kill_tree(child: &mut Child) {
+    kill_pid_tree(child.id());
     // Also covers a failed taskkill, and non-Windows builds.
     let _ = child.kill();
 }
@@ -833,9 +1130,24 @@ pub fn thumbnail_args(input: &Path, at: Hns, width: u32, output: &Path) -> Vec<O
     args
 }
 
+/// Computes the preview decode dimensions for a source of `(src_w, src_h)` capped at
+/// `max_w` x `max_h` (e.g. `1280x720`), preserving aspect ratio with even pixel dimensions and
+/// never upscaling smaller sources.
+#[must_use]
+pub fn preview_scale_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    if src_w == 0 || src_h == 0 || max_w == 0 || max_h == 0 {
+        return (max_w.max(2), max_h.max(2));
+    }
+    let scale =
+        (f64::from(max_w) / f64::from(src_w)).min(f64::from(max_h) / f64::from(src_h)).min(1.0);
+    let even = |v: f64| ((v.round() as u32) & !1).max(2);
+    (even(f64::from(src_w) * scale), even(f64::from(src_h) * scale))
+}
+
 /// Arguments that decode video from `at` onward and write raw BGRA frames to stdout, `fps` a
-/// second, each letterboxed to exactly `width` x `height`. `max_frames` stops after that many
-/// frames (one makes a still). The editor's player reads these frames.
+/// second, scaled cleanly to `width` x `height` with `fast_bilinear` (preserving aspect ratio and
+/// letterboxing only when `pad` is true). `max_frames` stops after that many frames (one makes a
+/// still). The editor's player reads these frames.
 #[must_use]
 pub fn frames_args(
     input: &Path,
@@ -846,6 +1158,7 @@ pub fn frames_args(
     max_frames: Option<u32>,
 ) -> Vec<OsString> {
     let mut args = common_args();
+    args.push("-accurate_seek".into());
     args.push("-ss".into());
     args.push(ffmpeg_time(at).into());
     args.push("-i".into());
@@ -853,7 +1166,7 @@ pub fn frames_args(
     args.extend(["-an", "-sn", "-map", "0:v:0", "-vf"].map(OsString::from));
     args.push(
         format!(
-            "fps={fps},scale={width}:{height}:force_original_aspect_ratio=decrease,\
+            "fps={fps},scale={width}:{height}:force_original_aspect_ratio=decrease:flags=fast_bilinear,\
              pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black"
         )
         .into(),
@@ -864,6 +1177,46 @@ pub fn frames_args(
     }
     args.extend(["-pix_fmt", "bgra", "-f", "rawvideo", "pipe:1"].map(OsString::from));
     args
+}
+
+/// Like [`frames_args`], but scales directly to an aspect-matched preview size capped at 720p
+/// (`scale='min(1280,iw)':-2:flags=fast_bilinear` when width-constrained, or exact `(out_w, out_h)`
+/// when height-constrained) with zero letterbox padding overhead.
+#[must_use]
+pub fn preview_frames_args(
+    input: &Path,
+    at: Hns,
+    src_size: (u32, u32),
+    fps: u32,
+    max_frames: Option<u32>,
+) -> (Vec<OsString>, u32, u32) {
+    let (out_w, out_h) = preview_scale_dimensions(src_size.0, src_size.1, 1280, 720);
+    let mut args = common_args();
+    args.push("-accurate_seek".into());
+    args.push("-ss".into());
+    args.push(ffmpeg_time(at).into());
+    args.push("-i".into());
+    args.push(os(input));
+    args.extend(["-an", "-sn", "-map", "0:v:0", "-vf"].map(OsString::from));
+    // Use `scale='min(1280,iw)':-2:flags=fast_bilinear` when width-constrained and `-2`
+    // rounds to the exact same `out_h`, otherwise explicit `out_w:out_h` so byte reads match.
+    let uses_auto_h = src_size.0 > 0
+        && src_size.1 > 0
+        && out_w == src_size.0.min(1280)
+        && (u64::from(src_size.1) * u64::from(out_w)) % (2 * u64::from(src_size.0)) == 0
+        && (u64::from(src_size.1) * u64::from(out_w)) / u64::from(src_size.0) == u64::from(out_h);
+    let scale = if uses_auto_h {
+        "scale='min(1280,iw)':-2:flags=fast_bilinear".to_owned()
+    } else {
+        format!("scale={out_w}:{out_h}:flags=fast_bilinear")
+    };
+    args.push(format!("fps={fps},{scale}").into());
+    if let Some(n) = max_frames {
+        args.push("-frames:v".into());
+        args.push(n.to_string().into());
+    }
+    args.extend(["-pix_fmt", "bgra", "-f", "rawvideo", "pipe:1"].map(OsString::from));
+    (args, out_w, out_h)
 }
 
 /// What the editor does to one audio track. Anything but `Keep` re-encodes that track to
@@ -1834,5 +2187,54 @@ start_time=0.250000
         let found = Ffmpeg::locate(Some(&path));
         let _ = std::fs::remove_file(&path);
         assert_eq!(found.unwrap().exe, path);
+    }
+
+    #[test]
+    fn progress_parser_reads_out_time_us_and_ignores_other_lines() {
+        assert_eq!(parse_progress_out_time_us("out_time_us=1500000"), Some(Hns::from_millis(1500)));
+        assert_eq!(parse_progress_out_time_us("out_time_us=0\n"), Some(Hns::ZERO));
+        assert_eq!(parse_progress_out_time_us("out_time_us=N/A"), None);
+        assert_eq!(parse_progress_out_time_us("out_time_us=-500"), None);
+        assert_eq!(parse_progress_out_time_us("frame=120"), None);
+        assert_eq!(parse_progress_out_time_us("progress=continue"), None);
+    }
+
+    #[test]
+    fn with_progress_args_prepends_nostats_and_pipe_progress() {
+        let raw = remux_args(Path::new("in.mp4"), Path::new("out.mp4"));
+        let args = strs(&with_progress_args(raw));
+        assert_eq!(&args[..3], ["-nostats", "-progress", "pipe:1"]);
+        assert_eq!(args.last().map(String::as_str), Some("out.mp4"));
+    }
+
+    #[test]
+    fn cancel_token_tracks_cancellation_state() {
+        let token = CancelToken::new();
+        assert!(!token.is_cancelled());
+        token.cancel();
+        assert!(token.is_cancelled());
+    }
+
+    #[test]
+    fn preview_scale_caps_at_720p_without_upscaling_and_stays_even() {
+        assert_eq!(preview_scale_dimensions(1920, 1080, 1280, 720), (1280, 720));
+        assert_eq!(preview_scale_dimensions(2560, 1440, 1280, 720), (1280, 720));
+        assert_eq!(preview_scale_dimensions(3840, 2160, 1280, 720), (1280, 720));
+        assert_eq!(preview_scale_dimensions(2560, 1080, 1280, 720), (1280, 540));
+        assert_eq!(preview_scale_dimensions(800, 600, 1280, 720), (800, 600));
+        assert_eq!(preview_scale_dimensions(720, 1280, 1280, 720), (404, 720));
+        assert_eq!(preview_scale_dimensions(0, 0, 1280, 720), (1280, 720));
+    }
+
+    #[test]
+    fn preview_frames_args_uses_fast_bilinear_and_accurate_seek() {
+        let (args_1080, w, h) =
+            preview_frames_args(Path::new("in.mp4"), Hns::from_secs(2), (1920, 1080), 60, None);
+        let s = strs(&args_1080);
+        assert_eq!((w, h), (1280, 720));
+        assert!(s.contains(&"-accurate_seek".to_owned()));
+        assert!(s.windows(2).any(|w| w == ["-ss", "2.0000000"]));
+        assert!(s.iter().any(|a| a.contains("fast_bilinear")));
+        assert!(s.iter().any(|a| a.contains("scale='min(1280,iw)':-2:flags=fast_bilinear")));
     }
 }

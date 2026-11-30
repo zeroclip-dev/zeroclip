@@ -70,14 +70,30 @@ pub fn more_button(
         // Enter or Space on the focused button (a mouse click already opened it on press).
         .on_click(move |ev, window, cx| {
             if ev.is_keyboard() {
-                let _ =
-                    app.update(cx, |app, cx| app.open_clip_menu(path.clone(), ev.position(), window, cx));
+                let pos = ev.position();
+                let at = if f32::from(pos.x) <= MENU_MARGIN && f32::from(pos.y) <= MENU_MARGIN {
+                    let view = window.viewport_size();
+                    point(view.width * 0.5, view.height * 0.5)
+                } else {
+                    pos
+                };
+                let _ = app.update(cx, |app, cx| app.open_clip_menu(path.clone(), at, window, cx));
             }
         })
 }
 
-fn menu_row(id: &'static str, label: &'static str, danger: bool) -> gpui::Stateful<gpui::Div> {
+fn menu_row(
+    id: &'static str,
+    icon_name: Option<&'static str>,
+    label: &'static str,
+    danger: bool,
+) -> gpui::Stateful<gpui::Div> {
     let text: SharedString = label.into();
+    let icon_color = if danger { theme::DANGER } else { theme::FG_SOFT };
+    let leading = match icon_name {
+        Some(name) => icons::icon(name, icon_color).into_any_element(),
+        None => div().size(px(16.)).flex_none().into_any_element(),
+    };
     let row = div()
         .id(id)
         .tab_stop(true)
@@ -95,6 +111,7 @@ fn menu_row(id: &'static str, label: &'static str, danger: bool) -> gpui::Statef
         .text_size(px(theme::TEXT_BODY))
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
+        .child(leading)
         .child(text);
     if danger {
         row.text_color(rgb(theme::DANGER))
@@ -132,11 +149,12 @@ pub fn layer(
     // Each item closes the menu, then does its thing.
     let item =
         |id: &'static str,
+         icon_name: Option<&'static str>,
          label: &'static str,
          danger: bool,
          act: fn(&mut ZeroClipApp, PathBuf, &mut Window, &mut Context<ZeroClipApp>)| {
             let path = path.clone();
-            menu_row(id, label, danger)
+            menu_row(id, icon_name, label, danger)
                 .on_click(cx.listener(move |app, _, window, cx| {
                     app.clip_menu = None;
                     act(app, path.clone(), window, cx);
@@ -148,47 +166,90 @@ pub fn layer(
     let mut row_count: usize = 0;
     let mut sep_count: usize = 0;
     if is_video {
-        items.push(item("menu-watch", "Watch clip", false, |app, path, _, cx| {
+        items.push(item("menu-watch", Some("play"), "Watch clip", false, |app, path, _, cx| {
             app.play_clip(path, cx)
         }));
-        items.push(item("menu-edit", "Edit in editor", false, |app, path, _, cx| {
-            app.open_in_editor(path, false, cx)
-        }));
+        items.push(item(
+            "menu-edit",
+            Some("scissors"),
+            "Edit in editor",
+            false,
+            |app, path, _, cx| app.open_in_editor(path, false, cx),
+        ));
         items.push(menu_rule().into_any_element());
         row_count += 2;
         sep_count += 1;
     }
-    items.push(item("menu-reveal", "Show in folder", false, |app, path, _, _| {
-        if let Err(error) = zc_win::shell::reveal(&path) {
-            app.notify(NoticeLevel::Error, format!("Couldn't open Explorer: {error}"));
-        }
-    }));
-    items.push(item("menu-rename", "Rename", false, |app, path, window, cx| {
+    items.push(item(
+        "menu-reveal",
+        Some("folder-open"),
+        "Show in folder",
+        false,
+        |app, path, _, _| {
+            if let Err(error) = zc_win::shell::reveal(&path) {
+                app.notify(NoticeLevel::Error, format!("Couldn't open Explorer: {error}"));
+            }
+        },
+    ));
+    items.push(item("menu-rename", None, "Rename", false, |app, path, window, cx| {
         // The rename bar lives on the Clips screen.
         app.tab = crate::app::Tab::Clips;
         app.screens.clips().clone().update(cx, |clips, cx| clips.begin_rename(path, window, cx));
     }));
     items.push(menu_rule().into_any_element());
-    items.push(item("menu-delete", "Move to Recycle Bin", true, |app, path, _, cx| {
-        match zc_win::shell::recycle(&path) {
-            Ok(()) => {
-                // The bookmarks and game tag go to the bin too, so restoring the clip from there
-                // brings them back with it.
-                for side in [zc_core::bookmarks::sidecar(&path), path.with_extension("game")] {
-                    if side.is_file() {
-                        let _ = zc_win::shell::recycle(&side);
+    items.push(item(
+        "menu-delete",
+        Some("trash-2"),
+        "Move to Recycle Bin",
+        true,
+        |_app, path, _, cx| {
+            cx.spawn(async move |this, cx| {
+                let target = path.clone();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        zc_win::shell::recycle(&target)?;
+                        // The bookmarks and game tag go to the bin too, so restoring the clip from
+                        // there brings them back with it.
+                        for side in
+                            [zc_core::bookmarks::sidecar(&target), target.with_extension("game")]
+                        {
+                            if side.is_file() {
+                                let _ = zc_win::shell::recycle(&side);
+                            }
+                        }
+                        Ok::<(), std::io::Error>(())
+                    })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    match result {
+                        Ok(()) => {
+                            // A screen still pointing at the deleted file would show or play a ghost.
+                            app.screens
+                                .clips()
+                                .clone()
+                                .update(cx, |clips, cx| clips.forget(&path, cx));
+                            app.screens
+                                .player()
+                                .clone()
+                                .update(cx, |player, cx| player.forget(&path, cx));
+                            app.screens
+                                .editor()
+                                .clone()
+                                .update(cx, |editor, cx| editor.forget(&path, cx));
+                            app.clips.invalidate();
+                            app.notify(NoticeLevel::Info, "Moved to the Recycle Bin");
+                        }
+                        Err(error) => {
+                            app.notify(NoticeLevel::Error, format!("Couldn't delete: {error}"));
+                        }
                     }
-                }
-                // A screen still pointing at the deleted file would show or play a ghost.
-                app.screens.clips().clone().update(cx, |clips, cx| clips.forget(&path, cx));
-                app.screens.player().clone().update(cx, |player, cx| player.forget(&path, cx));
-                app.screens.editor().clone().update(cx, |editor, cx| editor.forget(&path, cx));
-                app.clips.invalidate();
-                app.notify(NoticeLevel::Info, "Moved to the Recycle Bin");
-            }
-            Err(error) => app.notify(NoticeLevel::Error, format!("Couldn't delete: {error}")),
-        }
-    }));
+                    cx.notify();
+                });
+            })
+            .detach();
+        },
+    ));
     row_count += 3;
     sep_count += 1;
 

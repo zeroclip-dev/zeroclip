@@ -42,7 +42,7 @@ impl Default for ProfileSet {
         Self {
             default: GameProfile { exe: "*".into(), buffer_secs: 60, session_recording: false },
             games: vec![
-                GameProfile { exe: "cs2.exe".into(), buffer_secs: 120, session_recording: true },
+                GameProfile { exe: "cs2.exe".into(), buffer_secs: 120, session_recording: false },
                 GameProfile {
                     exe: "RainbowSix.exe".into(),
                     buffer_secs: 300,

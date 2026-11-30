@@ -13,11 +13,11 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Bounds, Context, FocusHandle, FontFeatures, FontWeight, InteractiveElement as _, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    ParentElement, Render, Role, SharedString, StatefulInteractiveElement as _, Styled,
-    StyledImage as _, WeakEntity, Window, canvas, div, img, px, relative, rgb, rgba,
-    transparent_black,
+    Bounds, Context, DispatchPhase, FocusHandle, FontFeatures, FontWeight, InteractiveElement as _,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ObjectFit, ParentElement, Render, Role, ScrollDelta, ScrollWheelEvent, SharedString,
+    StatefulInteractiveElement as _, Styled, StyledImage as _, WeakEntity, Window, canvas, div,
+    img, px, relative, rgb, rgba, transparent_black,
 };
 use zc_core::Hns;
 use zc_core::settings::PlayerSettings;
@@ -43,6 +43,12 @@ const TICK: Duration = Duration::from_millis(16);
 const HOLD: Duration = Duration::from_millis(350);
 /// What an arrow key skips.
 const SKIP: Hns = Hns::from_secs(10);
+/// Fine skip (`Shift+Left` / `Shift+Right`).
+const FINE_SKIP: Hns = Hns::from_secs(1);
+/// Single-frame step (`,` / `.`).
+const FRAME_STEP: Hns = Hns::from_millis(33);
+/// How long fullscreen controls stay visible after user activity while playing.
+const FULLSCREEN_IDLE_HIDE: Duration = Duration::from_millis(2_500);
 const BOOST: f64 = 2.0;
 const SPEEDS: [f64; 5] = [0.5, 1.0, 1.25, 1.5, 2.0];
 /// Volume keyboard step in percentage points (`Up` / `Down`).
@@ -76,6 +82,8 @@ pub struct VideoPlayerView {
     selected_track: usize,
     /// Whether the floating audio-track picker popover is open.
     track_menu_open: bool,
+    /// Last painted bounds of the track picker trigger, so outside-click keeps toggle clicks clean.
+    track_trigger_bounds: Rc<Cell<Bounds<gpui::Pixels>>>,
     problem: Option<String>,
     loading: bool,
     /// Bumped on every open, so a slow probe of an earlier clip is ignored.
@@ -126,6 +134,10 @@ pub struct VideoPlayerView {
     window_active: bool,
     /// Remembers whether playback was running when the window lost focus (never auto-resumes).
     paused_on_blur: bool,
+    /// Shared mirror of `scrubbing` for window-wide drag listeners registered in `seek_track`.
+    scrub_drag: Rc<Cell<bool>>,
+    /// Timestamp of the last user interaction, used to auto-hide fullscreen controls.
+    last_activity: Instant,
 }
 
 impl VideoPlayerView {
@@ -144,6 +156,7 @@ impl VideoPlayerView {
             audio_tracks: Vec::new(),
             selected_track: 0,
             track_menu_open: false,
+            track_trigger_bounds: Rc::new(Cell::new(Bounds::default())),
             problem: None,
             loading: false,
             generation: 0,
@@ -172,6 +185,8 @@ impl VideoPlayerView {
             window_activation_sub: None,
             window_active: true,
             paused_on_blur: false,
+            scrub_drag: Rc::new(Cell::new(false)),
+            last_activity: Instant::now(),
         }
     }
 
@@ -470,6 +485,7 @@ impl VideoPlayerView {
         self.hold = None;
         self.boosted = false;
         self.scrubbing = false;
+        self.scrub_drag.set(false);
         self.scrub_resume = false;
         self.scrub_pending = None;
         self.track_menu_open = false;
@@ -511,6 +527,7 @@ impl VideoPlayerView {
     /// Starts a seek-bar drag. Playback pauses so the drag shows stills, not a restart per move.
     fn begin_scrub(&mut self) {
         self.scrubbing = true;
+        self.scrub_drag.set(true);
         self.scrub_resume = self.player.playing;
         if self.scrub_resume {
             self.hold = None;
@@ -525,6 +542,8 @@ impl VideoPlayerView {
             return;
         }
         self.scrubbing = false;
+        self.scrub_drag.set(false);
+        self.scrub_drag.set(false);
         let pending = self.scrub_pending.take();
         if std::mem::take(&mut self.scrub_resume) {
             self.play_from(self.player.playhead, cx);
@@ -559,10 +578,26 @@ impl VideoPlayerView {
 
     fn set_fullscreen(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.fullscreen = on;
+        self.last_activity = Instant::now();
         if window.is_fullscreen() != on {
             window.toggle_fullscreen();
         }
         cx.notify();
+    }
+
+    /// Records user interaction and triggers an immediate repaint if fullscreen controls were hidden.
+    fn note_activity(&mut self, cx: &mut Context<Self>) {
+        let was_hidden = should_hide_fullscreen_controls(
+            self.fullscreen,
+            self.player.playing,
+            self.scrubbing,
+            self.track_menu_open,
+            self.last_activity.elapsed(),
+        );
+        self.last_activity = Instant::now();
+        if was_hidden {
+            cx.notify();
+        }
     }
 
     fn ensure_ticking(&mut self, cx: &mut Context<Self>) {
@@ -613,12 +648,22 @@ impl VideoPlayerView {
         if k.modifiers.control || k.modifiers.alt || k.modifiers.platform {
             return;
         }
+        self.note_activity(cx);
         let now = self.player.playhead;
         let sound_ready = self.ffmpeg.is_some() && self.problem.is_none() && self.has_sound;
+        if let Some((target, pause_first)) =
+            seek_target_for_key(k.key.as_str(), k.modifiers.shift, now, self.duration)
+        {
+            if pause_first && self.player.playing {
+                self.hold = None;
+                self.boosted = false;
+                self.player.pause();
+            }
+            self.seek(target, cx);
+            return;
+        }
         match k.key.as_str() {
             "space" | "k" => self.toggle(cx),
-            "right" | "l" => self.seek(now + SKIP, cx),
-            "left" | "j" => self.seek(now - SKIP, cx),
             "m" if sound_ready => self.toggle_mute(cx),
             "up" if sound_ready => self.adjust_volume(VOLUME_STEP, cx),
             "down" if sound_ready => self.adjust_volume(-VOLUME_STEP, cx),
@@ -832,8 +877,61 @@ fn can_stop(ready: bool, playing: bool, playhead: Hns) -> bool {
     ready && (playing || playhead > Hns::ZERO)
 }
 
+/// Maps a player key press to `(target_time, pause_before_seek)`, clamped to `0..=duration`.
+/// Frame-step keys (`,` / `.`) set `pause_before_seek = true` so stepping stays crisp.
+#[must_use]
+fn seek_target_for_key(key: &str, shift: bool, now: Hns, duration: Hns) -> Option<(Hns, bool)> {
+    let max = duration.max(Hns::ZERO);
+    let (target, pause_first) = match key {
+        "right" if shift => (now + FINE_SKIP, false),
+        "left" if shift => (now - FINE_SKIP, false),
+        "right" | "l" => (now + SKIP, false),
+        "left" | "j" => (now - SKIP, false),
+        "home" => (Hns::ZERO, false),
+        "end" => (max, false),
+        "," => (now - FRAME_STEP, true),
+        "." => (now + FRAME_STEP, true),
+        k if !shift && k.len() == 1 && k.as_bytes()[0].is_ascii_digit() => {
+            let pct = i128::from(k.as_bytes()[0] - b'0') * 10;
+            let ticks = i128::from(max.ticks()) * pct / 100;
+            (Hns(i64::try_from(ticks).unwrap_or(i64::MAX)), false)
+        }
+        _ => return None,
+    };
+    Some((target.clamp(Hns::ZERO, max), pause_first))
+}
+
+/// Maps vertical scroll wheel delta to a volume step (`+VOLUME_STEP` up, `-VOLUME_STEP` down).
+#[must_use]
+fn scroll_volume_delta(delta: ScrollDelta) -> i32 {
+    let y = match delta {
+        ScrollDelta::Lines(p) => p.y,
+        ScrollDelta::Pixels(p) => f32::from(p.y),
+    };
+    if y > 0.0 {
+        VOLUME_STEP
+    } else if y < 0.0 {
+        -VOLUME_STEP
+    } else {
+        0
+    }
+}
+
+/// Whether the fullscreen control bar should auto-hide after [`FULLSCREEN_IDLE_HIDE`] of
+/// inactivity while playing without an active scrub or open track menu.
+#[must_use]
+fn should_hide_fullscreen_controls(
+    fullscreen: bool,
+    playing: bool,
+    scrubbing: bool,
+    track_menu_open: bool,
+    idle: Duration,
+) -> bool {
+    fullscreen && playing && !scrubbing && !track_menu_open && idle >= FULLSCREEN_IDLE_HIDE
+}
+
 fn tabular_features() -> FontFeatures {
-    FontFeatures(std::sync::Arc::new(vec![("tnum".to_owned(), 1)]))
+    super::tabular_features()
 }
 
 fn clock(t: Hns) -> String {
@@ -913,13 +1011,11 @@ impl Render for VideoPlayerView {
         // F11 toggles the OS window directly, so follow it for the Esc handling and header.
         self.fullscreen = window.is_fullscreen();
         if self.window_activation_sub.is_none() {
+            self.window_active = window.is_window_active();
             self.window_activation_sub =
                 Some(cx.observe_window_activation(window, |this, window, cx| {
                     this.handle_window_activation(window.is_window_active(), cx);
                 }));
-        }
-        if !window.is_window_active() {
-            self.handle_window_activation(false, cx);
         }
         // Frames that left the screen are removed from the GPU cache, or playback fills it.
         for old in self.player.spent.drain(..) {
@@ -1069,7 +1165,18 @@ impl Render for VideoPlayerView {
                         this.restart(cx);
                     }
                 }),
-            );
+            )
+            .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
+                this.note_activity(cx);
+                let sound_ready = this.ffmpeg.is_some() && this.problem.is_none() && this.has_sound;
+                if !sound_ready {
+                    return;
+                }
+                let step = scroll_volume_delta(ev.delta);
+                if step != 0 {
+                    this.adjust_volume(step, cx);
+                }
+            }));
         let picture = match (&self.player.shown, &self.problem) {
             (_, Some(problem)) => picture.child(
                 div()
@@ -1189,6 +1296,8 @@ impl Render for VideoPlayerView {
         }));
 
         let bar_bounds = self.bar.clone();
+        let scrub_drag = self.scrub_drag.clone();
+        let scrub_view = cx.entity().downgrade();
         let track_width = f32::from(self.bar.get().size.width);
         let scrubbing = self.scrubbing;
         let hover_frac = if ready { self.hover_frac } else { None };
@@ -1208,7 +1317,43 @@ impl Render for VideoPlayerView {
             .top_0()
             .bottom_0()
             .child(
-                canvas(move |b, _, _| bar_bounds.set(b), |_, (), _, _| {}).absolute().size_full(),
+                canvas(
+                    move |b, _, _| bar_bounds.set(b),
+                    // While scrubbing, follow the mouse anywhere in the window so dragging above
+                    // or below the 32 px seek bar never drops the scrub.
+                    move |_, (), window, _| {
+                        if !scrub_drag.get() {
+                            return;
+                        }
+                        let mv_drag = scrub_drag.clone();
+                        let mv_view = scrub_view.clone();
+                        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Bubble && mv_drag.get() && ev.dragging() {
+                                let pos = ev.position;
+                                let _ = mv_view.update(cx, |this, cx| {
+                                    this.note_activity(cx);
+                                    if this.scrubbing {
+                                        this.seek_to_x(pos.x, cx);
+                                    }
+                                });
+                            }
+                        });
+                        let up_drag = scrub_drag.clone();
+                        let up_view = scrub_view.clone();
+                        window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
+                            if phase == DispatchPhase::Bubble
+                                && up_drag.get()
+                                && ev.button == MouseButton::Left
+                            {
+                                up_drag.set(false);
+                                let _ = up_view.update(cx, |this, cx| this.end_scrub(cx));
+                                window.refresh();
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .size_full(),
             )
             // Base track: recessed empty rail when unloaded, distinct buffered rail when ready.
             .child(
@@ -1356,21 +1501,26 @@ impl Render for VideoPlayerView {
             }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     if !ready {
                         return;
                     }
+                    this.note_activity(cx);
                     this.begin_scrub();
                     this.hover_frac = this.hover_frac_at(ev.position);
                     this.seek_to_x(ev.position.x, cx);
+                    // Repaint so the window-wide drag listeners registered in `seek_track` take over.
+                    window.refresh();
                 }),
             )
             .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
                 if !ready {
                     return;
                 }
+                this.note_activity(cx);
                 if this.scrubbing && ev.dragging() {
                     this.seek_to_x(ev.position.x, cx);
+                    cx.stop_propagation();
                 } else {
                     let next_hover = this.hover_frac_at(ev.position);
                     let was_scrubbing = this.scrubbing;
@@ -1397,7 +1547,24 @@ impl Render for VideoPlayerView {
                 cx.listener(|this, _: &MouseUpEvent, _, cx| {
                     this.end_scrub(cx);
                 }),
-            );
+            )
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                let k = &ev.keystroke;
+                if !ready || k.modifiers.control || k.modifiers.alt || k.modifiers.platform {
+                    return;
+                }
+                let now = this.player.playhead;
+                let step = if k.modifiers.shift { Hns::from_secs(1) } else { SKIP };
+                let target = match k.key.as_str() {
+                    "left" => now - step,
+                    "right" => now + step,
+                    "home" => Hns::ZERO,
+                    "end" => this.duration,
+                    _ => return,
+                };
+                cx.stop_propagation();
+                this.seek(target, cx);
+            }));
 
         let time_min_w = if self.duration >= Hns::from_secs(3_600) { 56.0 } else { 44.0 };
         let timeline_row = div()
@@ -1673,8 +1840,11 @@ impl Render for VideoPlayerView {
                 let current_label: SharedString = self.audio_tracks[current_track].clone().into();
                 let trigger_aria: SharedString = format!("Audio track, {current_label}").into();
                 let menu_open = self.track_menu_open;
+                let trigger_bounds = Rc::clone(&self.track_trigger_bounds);
+                let trigger_bounds_out = Rc::clone(&self.track_trigger_bounds);
                 let trigger = div()
                     .id("player-track-picker")
+                    .relative()
                     .tab_stop(true)
                     .role(Role::Button)
                     .aria_label(trigger_aria)
@@ -1697,11 +1867,23 @@ impl Render for VideoPlayerView {
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(theme::ACCENT)).border_color(rgb(theme::BORDER_STRONG)))
                     .active(|s| s.bg(rgb(theme::SURFACE_ACTIVE)))
+                    .child(
+                        canvas(move |b, _, _| trigger_bounds.set(b), |_, (), _, _| {})
+                            .absolute()
+                            .size_full(),
+                    )
                     .child(icon("headphones", theme::FG_SOFT).size(px(14.)))
                     .child(current_label)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.track_menu_open = !this.track_menu_open;
                         cx.notify();
+                    }))
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                        if ev.keystroke.key == "escape" && this.track_menu_open {
+                            cx.stop_propagation();
+                            this.track_menu_open = false;
+                            cx.notify();
+                        }
                     }));
 
                 let menu = menu_open.then(|| {
@@ -1744,6 +1926,20 @@ impl Render for VideoPlayerView {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.select_track(idx, cx);
                             }))
+                            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                                match ev.keystroke.key.as_str() {
+                                    "enter" | "space" => {
+                                        cx.stop_propagation();
+                                        this.select_track(idx, cx);
+                                    }
+                                    "escape" => {
+                                        cx.stop_propagation();
+                                        this.track_menu_open = false;
+                                        cx.notify();
+                                    }
+                                    _ => {}
+                                }
+                            }))
                     });
                     div()
                         .id("player-track-menu")
@@ -1760,6 +1956,34 @@ impl Render for VideoPlayerView {
                         .border_1()
                         .border_color(rgb(theme::BORDER_STRONG))
                         .shadow(theme::floating_shadow())
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down_out(cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            if this.track_menu_open
+                                && !trigger_bounds_out.get().contains(&ev.position)
+                            {
+                                this.track_menu_open = false;
+                                cx.notify();
+                            }
+                        }))
+                        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                            match ev.keystroke.key.as_str() {
+                                "escape" if this.track_menu_open => {
+                                    cx.stop_propagation();
+                                    this.track_menu_open = false;
+                                    cx.notify();
+                                }
+                                "down" => {
+                                    cx.stop_propagation();
+                                    window.focus_next(cx);
+                                }
+                                "up" => {
+                                    cx.stop_propagation();
+                                    window.focus_prev(cx);
+                                }
+                                _ => {}
+                            }
+                        }))
                         .child(
                             div()
                                 .px_2()
@@ -1783,6 +2007,19 @@ impl Render for VideoPlayerView {
                 .flex_row()
                 .items_center()
                 .gap_2()
+                .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
+                    this.note_activity(cx);
+                    let sound_ready =
+                        this.ffmpeg.is_some() && this.problem.is_none() && this.has_sound;
+                    if !sound_ready {
+                        return;
+                    }
+                    let step = scroll_volume_delta(ev.delta);
+                    if step != 0 {
+                        this.adjust_volume(step, cx);
+                    }
+                    cx.stop_propagation();
+                }))
                 .child(mute_btn)
                 .child(vol_slider)
                 .child(pct_label)
@@ -1908,6 +2145,14 @@ impl Render for VideoPlayerView {
                 )
             });
 
+        let hide_controls = should_hide_fullscreen_controls(
+            self.fullscreen,
+            playing,
+            self.scrubbing,
+            self.track_menu_open,
+            self.last_activity.elapsed(),
+        );
+
         div()
             .id("video-player")
             .track_focus(&focus)
@@ -1916,12 +2161,17 @@ impl Render for VideoPlayerView {
             .flex_col()
             .overflow_hidden()
             .bg(rgb(theme::BG))
+            .on_mouse_move(cx.listener(|this, _: &MouseMoveEvent, _, cx| this.note_activity(cx)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, _, cx| this.note_activity(cx)),
+            )
             .on_key_down(
                 cx.listener(|this, ev: &KeyDownEvent, window, cx| this.key(ev, window, cx)),
             )
             .children(header)
             .child(picture)
-            .child(control_bar)
+            .children((!hide_controls).then_some(control_bar))
     }
 }
 
@@ -2062,5 +2312,77 @@ mod tests {
         assert!(can_stop(true, true, Hns::ZERO));
         assert!(can_stop(true, true, Hns::from_secs(5)));
         assert!(can_stop(true, false, Hns::from_millis(1)));
+    }
+
+    #[test]
+    fn seek_target_for_key_covers_all_shortcuts_and_boundaries() {
+        let s = Hns::from_secs;
+        let ms = Hns::from_millis;
+        let dur = s(100);
+
+        // Home and End.
+        assert_eq!(seek_target_for_key("home", false, s(42), dur), Some((Hns::ZERO, false)));
+        assert_eq!(seek_target_for_key("end", false, s(42), dur), Some((dur, false)));
+
+        // Standard 10 s skip and Shift+Arrow 1 s fine skip.
+        assert_eq!(seek_target_for_key("right", false, s(20), dur), Some((s(30), false)));
+        assert_eq!(seek_target_for_key("l", false, s(20), dur), Some((s(30), false)));
+        assert_eq!(seek_target_for_key("left", false, s(20), dur), Some((s(10), false)));
+        assert_eq!(seek_target_for_key("j", false, s(20), dur), Some((s(10), false)));
+        assert_eq!(seek_target_for_key("right", true, s(20), dur), Some((s(21), false)));
+        assert_eq!(seek_target_for_key("left", true, s(20), dur), Some((s(19), false)));
+
+        // Frame step pauses first and clamps at boundaries.
+        assert_eq!(seek_target_for_key(",", false, s(10), dur), Some((s(10) - ms(33), true)));
+        assert_eq!(seek_target_for_key(".", false, s(10), dur), Some((s(10) + ms(33), true)));
+        assert_eq!(seek_target_for_key(",", false, ms(10), dur), Some((Hns::ZERO, true)));
+        assert_eq!(seek_target_for_key(".", false, dur, dur), Some((dur, true)));
+
+        // Number keys 0..=9 jump to 0%..=90%.
+        for d in 0..=9 {
+            let key = d.to_string();
+            assert_eq!(
+                seek_target_for_key(&key, false, s(15), dur),
+                Some((s(i64::from(d) * 10), false))
+            );
+        }
+        // Shifted digits are ignored.
+        assert_eq!(seek_target_for_key("1", true, s(15), dur), None);
+
+        // Clamping past bounds and zero/negative duration.
+        assert_eq!(seek_target_for_key("left", false, s(3), dur), Some((Hns::ZERO, false)));
+        assert_eq!(seek_target_for_key("right", false, s(95), dur), Some((dur, false)));
+        assert_eq!(seek_target_for_key("end", false, Hns::ZERO, s(-5)), Some((Hns::ZERO, false)));
+        assert_eq!(seek_target_for_key("space", false, s(10), dur), None);
+    }
+
+    #[test]
+    fn scroll_volume_delta_maps_vertical_direction() {
+        assert_eq!(scroll_volume_delta(ScrollDelta::Lines(gpui::point(0.0, 1.0))), VOLUME_STEP);
+        assert_eq!(scroll_volume_delta(ScrollDelta::Lines(gpui::point(0.0, -1.0))), -VOLUME_STEP);
+        assert_eq!(
+            scroll_volume_delta(ScrollDelta::Pixels(gpui::point(px(0.0), px(12.0)))),
+            VOLUME_STEP
+        );
+        assert_eq!(
+            scroll_volume_delta(ScrollDelta::Pixels(gpui::point(px(0.0), px(-12.0)))),
+            -VOLUME_STEP
+        );
+        assert_eq!(scroll_volume_delta(ScrollDelta::Lines(gpui::point(2.0, 0.0))), 0);
+    }
+
+    #[test]
+    fn should_hide_fullscreen_controls_requires_idle_fullscreen_playback() {
+        let before = FULLSCREEN_IDLE_HIDE - Duration::from_millis(1);
+        let at = FULLSCREEN_IDLE_HIDE;
+        let after = FULLSCREEN_IDLE_HIDE + Duration::from_millis(500);
+
+        assert!(should_hide_fullscreen_controls(true, true, false, false, at));
+        assert!(should_hide_fullscreen_controls(true, true, false, false, after));
+        assert!(!should_hide_fullscreen_controls(true, true, false, false, before));
+        assert!(!should_hide_fullscreen_controls(false, true, false, false, after));
+        assert!(!should_hide_fullscreen_controls(true, false, false, false, after));
+        assert!(!should_hide_fullscreen_controls(true, true, true, false, after));
+        assert!(!should_hide_fullscreen_controls(true, true, false, true, after));
     }
 }

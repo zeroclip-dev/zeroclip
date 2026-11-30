@@ -20,15 +20,17 @@ use crate::ui::theme;
 /// Shows a toast for `kind`, replacing the one that is up. Nothing is shown if the window can't
 /// be made or can't be excluded from capture.
 pub fn show(cx: &App, kind: ToastKind) {
-    let text = model::toast_text(kind);
+    let accent = model::accent(&kind);
+    let border = model::border(&kind);
+    let text = model::toast_text(&kind);
     // No fade when the user has turned animations off.
     let animate = !cx.reduce_motion() && zc_win::overlay::system_animations_enabled();
     let toast = zc_win::toast::Toast {
         title: text.title,
         detail: text.detail,
-        accent: model::accent(kind),
+        accent,
         background: theme::SURFACE_RAISED,
-        border: model::border(kind),
+        border,
         text: theme::FG,
         muted: theme::MUTED_FG,
         hold: HOLD,

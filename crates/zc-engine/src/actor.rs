@@ -14,7 +14,10 @@ use time::macros::format_description;
 
 use zc_core::control::{Command, EngineEvent, EngineStatus, FocusChoice, MicState};
 use zc_core::dvr::{DvrClip, DvrConfig, DvrError};
-use zc_core::focus_prompt::{self, DEBOUNCE, FocusAction, Focused, is_shell, pair_key};
+use zc_core::focus_prompt::{
+    self, AUTO_TRACK_DEBOUNCE, DEBOUNCE, FocusAction, Focused, is_shell_or_overlay, pair_key,
+};
+use zc_core::game_exit::{self, ExitChoice, ExitPrompt, ExitStep, OnExit};
 use zc_core::hotkey::{Binding, ChordMatcher, HotkeyEvent, Trigger};
 use zc_core::media::{PacketRef, TrackId, TrackInfo, TrackKind};
 use zc_core::ports::{
@@ -35,6 +38,30 @@ use crate::output::{self, OutputConfig};
 use crate::recorder::{Copied, Recorder, RecorderStats};
 use crate::spool;
 
+/// Rebuilt audio adapters returned by [`Ports::rebuild_audio`].
+#[derive(Default)]
+pub struct AudioPorts {
+    /// Game audio loopback (`zc-audio`).
+    pub game_audio: Option<Box<dyn AudioSource>>,
+    /// Microphone (`zc-audio`).
+    pub mic: Option<Box<dyn AudioSource>>,
+    /// Per-app audio tracks (`zc-audio`), one per enabled `AppTrack` in settings order.
+    pub app_audio: Vec<(String, Box<dyn AudioSource>)>,
+    /// The Master mix, track 1 (`zc-audio`).
+    pub master_audio: Option<Box<dyn AudioSource>>,
+}
+
+impl fmt::Debug for AudioPorts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AudioPorts")
+            .field("game_audio", &self.game_audio.is_some())
+            .field("mic", &self.mic.is_some())
+            .field("app_audio", &self.app_audio.len())
+            .field("master_audio", &self.master_audio.is_some())
+            .finish()
+    }
+}
+
 /// The platform adapters the engine drives. Every one is optional: the app runs,
 /// and the UI works, before the phase that delivers a given adapter lands.
 #[derive(Default)]
@@ -51,6 +78,9 @@ pub struct Ports {
     /// The Master mix, track 1 (`zc-audio`). Starts after the sources above, and only if
     /// one of them started.
     pub master_audio: Option<Box<dyn AudioSource>>,
+    /// Rebuilds the audio sources and Master mix when audio settings change. `None` keeps the
+    /// initial adapters (used by synthetic tests).
+    pub rebuild_audio: Option<fn(&Settings) -> AudioPorts>,
     /// Raw Input hotkeys + foreground tracking (`zc-input`, Phase 2).
     pub input: Option<Box<dyn InputSource>>,
     /// Drive-type probe for the output folder (`zc-win`). Without it the drive is
@@ -71,6 +101,7 @@ impl fmt::Debug for Ports {
             .field("mic", &self.mic.is_some())
             .field("app_audio", &self.app_audio.len())
             .field("master_audio", &self.master_audio.is_some())
+            .field("rebuild_audio", &self.rebuild_audio.is_some())
             .field("input", &self.input.is_some())
             .field("seek_penalty", &self.seek_penalty.is_some())
             .field("lock_memory", &self.lock_memory.is_some())
@@ -161,6 +192,9 @@ impl Engine {
             focus_pending: None,
             focus_prompt: None,
             prompted: HashSet::new(),
+            pause_grace: PauseGrace::default(),
+            exit_prompt: None,
+            exit_saving: false,
         };
         let thread =
             thread::Builder::new().name("zc-engine".into()).spawn(move || actor.run(&rx))?;
@@ -326,14 +360,88 @@ struct Actor {
     /// A crash rescue that found the dump slot busy. It runs when that dump ends, before a
     /// flush waiting there too, because the flush ends in RESUMING, which clears the buffer.
     rescue_waiting: Option<WaitingRescue>,
-    /// An app that is a candidate for a prompt and has focus, waiting out the debounce. Its
-    /// due time says when the prompt is emitted.
-    focus_pending: Option<(Candidate, Instant)>,
+    /// A candidate waiting out a debounce: either a focus-prompt switch or auto-tracking an
+    /// unprofiled fullscreen game.
+    focus_pending: Option<PendingFocus>,
     /// The candidate the user was asked about. Switch applies to it; it is dropped once focus
     /// moves to another app.
     focus_prompt: Option<Candidate>,
     /// (tracked, candidate) pairs already prompted this session, by lowercase file name.
     prompted: HashSet<(String, String)>,
+    /// 2-second grace debounce before pausing capture when focus leaves the tracked game.
+    pause_grace: PauseGrace,
+    /// The tracked game quit normally and the user is being asked whether to save its buffer.
+    /// The game stays tracked (its profile keeps the buffer's window) until this ends.
+    exit_prompt: Option<ExitPrompt>,
+    /// The answer was Save and the clip is being written; its end clears the buffer.
+    exit_saving: bool,
+}
+
+/// How long capture stays alive after focus leaves the tracked game before tearing down the
+/// pipeline, so quick alt-tabs or transient focus flickers don't rebuild D3D11 + WGC + NVENC.
+const PAUSE_GRACE: Duration = Duration::from_secs(2);
+
+/// What a pending focus debounce will do when it expires.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingKind {
+    /// Emit `FocusPrompt` so the user can switch from the tracked game.
+    Prompt,
+    /// Auto-track an unprofiled fullscreen game with the default profile.
+    AutoTrack,
+}
+
+/// An app waiting out its focus debounce.
+#[derive(Clone, Debug)]
+struct PendingFocus {
+    kind: PendingKind,
+    candidate: Candidate,
+    due: Instant,
+}
+
+/// Pure 2-second grace debounce for focus-loss capture pauses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PauseGrace {
+    due: Option<Instant>,
+}
+
+impl PauseGrace {
+    /// Updates the grace timer from a [`CaptureDecision`]. Returns `true` if a new pause timer
+    /// was armed, or `false` otherwise.
+    fn on_decision(
+        &mut self,
+        decision: CaptureDecision,
+        active: bool,
+        returned_to_kept: bool,
+        now: Instant,
+    ) {
+        match decision {
+            CaptureDecision::Start { .. } => self.due = None,
+            CaptureDecision::Keep if returned_to_kept => self.due = None,
+            CaptureDecision::Keep => {}
+            CaptureDecision::Pause if active => {
+                self.due.get_or_insert(now + PAUSE_GRACE);
+            }
+            CaptureDecision::Pause => self.due = None,
+        }
+    }
+
+    /// Returns `true` once when the grace deadline has elapsed and clears the timer.
+    fn poll(&mut self, now: Instant) -> bool {
+        if self.due.is_some_and(|due| now >= due) {
+            self.due = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn clear(&mut self) {
+        self.due = None;
+    }
+
+    fn due(&self) -> Option<Instant> {
+        self.due
+    }
 }
 
 /// An app that could take over the tracked game: what a switch needs.
@@ -357,7 +465,7 @@ struct WaitingRescue {
 #[derive(Debug)]
 enum Dump {
     /// A clip: the user's save, or the watchdog's flush (`Actor::flushing` tells them apart).
-    Clip,
+    Clip { game: Option<String> },
     /// The tracked game died: its window, rescued to a `recovery-*.tmp` file.
     Rescue { game: String, exit_code: u32 },
 }
@@ -402,15 +510,15 @@ enum CaptureDecision {
     Keep,
 }
 
-/// Decides what a focus change does to capture. `tracked` is the game with a profile in
-/// effect, if any, and `kept` is the game whose buffer is held (window, exe file name), and
-/// `capturing` says whether its window is being captured now.
+/// Decides what a focus change does to capture. `tracked` is the tracked game, if any, and
+/// `kept` is the game whose buffer is held (window, exe file name), and `capturing` says whether
+/// its window is being captured now.
 ///
-/// In Screen mode nothing changes. In Game mode, a profiled game starts capture (or moves it to
-/// its new window), and any other app pauses it. While a game is tracked, another profiled game
-/// doesn't move capture: it is a candidate for a prompt, so it pauses like any other app.
-/// ZeroClip's own windows and the shell are ignored, so opening ZeroClip or the Start menu
-/// mid-game doesn't pause capture.
+/// In Screen mode nothing changes. In Game mode, any actively tracked game (profiled, switched to,
+/// or auto-tracked) or profiled game starts capture (or moves it to its new window), and any other
+/// app pauses it. While a game is tracked, another game doesn't move capture: it is a candidate for
+/// a prompt, so it pauses like any other app. ZeroClip's own windows and shell/transient overlays
+/// are ignored, so opening ZeroClip, the Start menu, or Game Bar mid-game doesn't pause capture.
 fn capture_decision(
     mode: CaptureMode,
     profiles: &ProfileSet,
@@ -420,13 +528,15 @@ fn capture_decision(
     own_pid: u32,
     focus: Focus<'_>,
 ) -> CaptureDecision {
-    if mode == CaptureMode::Screen || focus.pid == own_pid || is_shell(focus.exe) {
+    if mode == CaptureMode::Screen || focus.pid == own_pid || is_shell_or_overlay(focus.exe) {
         return CaptureDecision::Keep;
     }
-    if profiles.find(focus.exe).is_none() {
+    let is_tracked = tracked.is_some_and(|game| focus_prompt::same_game(game, focus.exe));
+    let is_profiled = profiles.find(focus.exe).is_some();
+    if tracked.is_some() && !is_tracked {
         return CaptureDecision::Pause;
     }
-    if tracked.is_some_and(|game| !focus_prompt::same_game(game, focus.exe)) {
+    if !is_tracked && !is_profiled {
         return CaptureDecision::Pause;
     }
     let same_game =
@@ -463,6 +573,9 @@ struct ActiveRecording {
     /// PTS (ticks) of the file's first video keyframe, which is what a bookmark counts from.
     /// `i64::MIN` until the spool has taken one.
     origin: Arc<std::sync::atomic::AtomicI64>,
+    /// The game active when the recording started, preserved if `release_game` runs before the
+    /// IO thread finishes.
+    game: Option<String>,
 }
 
 /// Why a DVR save produced no clip, as its IO thread reports it.
@@ -729,12 +842,28 @@ impl Actor {
                 self.on_tick();
                 next_tick = now + STATUS_INTERVAL;
             }
-            if self.focus_pending.as_ref().is_some_and(|(_, due)| now >= *due) {
+            if self.focus_pending.as_ref().is_some_and(|pending| now >= pending.due) {
                 self.on_focus_settled();
             }
-            // Wake for the next tick, or for a candidate's debounce if that comes first.
-            let wake =
-                self.focus_pending.as_ref().map_or(next_tick, |(_, due)| next_tick.min(*due));
+            if self.pause_grace.poll(now) {
+                self.on_pause_grace_elapsed();
+            }
+            // An unanswered game-closed question gives up. Not while its save is being written.
+            if !self.exit_saving && self.exit_prompt.as_ref().is_some_and(|p| now >= p.due()) {
+                self.step_exit(None);
+            }
+            // Wake for the next tick, or for a debounce / pause grace / unanswered question if
+            // one comes first.
+            let mut wake = next_tick;
+            if let Some(pending) = &self.focus_pending {
+                wake = wake.min(pending.due);
+            }
+            if let Some(due) = self.pause_grace.due() {
+                wake = wake.min(due);
+            }
+            if let (false, Some(prompt)) = (self.exit_saving, self.exit_prompt.as_ref()) {
+                wake = wake.min(prompt.due());
+            }
             let msg = match rx.recv_timeout(wake.saturating_duration_since(now)) {
                 Ok(msg) => msg,
                 Err(RecvTimeoutError::Timeout) => continue,
@@ -863,17 +992,17 @@ impl Actor {
 
     /// Handles a focus change for profiles. A profiled game becomes the tracked game when
     /// nothing is tracked: its profile applies, and its process gets the input watch and the game
-    /// audio. Any other app keeps the current profile (sticky), so alt-tabbing to Discord or
-    /// opening Task Manager can't shrink the buffer before a crash rescue. Such an app is listed
-    /// as a recent game instead. A second game, or a fullscreen app without a profile, is a
+    /// audio. An unprofiled fullscreen game (not on the non-game denylist) is auto-tracked in Game
+    /// mode after [`AUTO_TRACK_DEBOUNCE`] using the default profile. Any other app keeps the
+    /// current profile (sticky), so alt-tabbing to Discord or opening Task Manager can't shrink the
+    /// buffer before a crash rescue. A second game, or a fullscreen game without a profile, is a
     /// candidate: after the debounce the user is asked, and nothing moves until they answer.
     ///
-    /// Returns whether this focus started tracking a game, so the caller can start its session
-    /// recording once capture is running.
+    /// Returns whether this focus started tracking a game immediately, so the caller can start its
+    /// session recording once capture is running.
     fn on_profile_focus(&mut self, pid: u32, hwnd: isize, exe: &str, fullscreen: bool) -> bool {
         let name = exe_name(exe);
         let ours = pid == std::process::id();
-        let is_tracked = self.tracked.as_ref().is_some_and(|t| t.exe.eq_ignore_ascii_case(name));
         let focused =
             Focused { exe, profiled: self.settings.profiles.find(exe).is_some(), fullscreen, ours };
         let action = {
@@ -881,9 +1010,6 @@ impl Actor {
             let asked = tracked.is_some_and(|t| self.prompted.contains(&pair_key(t, name)));
             focus_prompt::on_focus(tracked, focused, asked)
         };
-        if !focused.profiled && !is_tracked && !is_shell(exe) && !ours && !name.is_empty() {
-            self.remember_recent(name);
-        }
         match action {
             FocusAction::Ignore => false,
             FocusAction::Track => {
@@ -893,17 +1019,45 @@ impl Actor {
                 self.track_game(pid, exe);
                 true
             }
+            FocusAction::TrackAfterDebounce => {
+                if self.settings.video.capture_mode != CaptureMode::Game {
+                    return false;
+                }
+                self.schedule_pending(PendingKind::AutoTrack, pid, hwnd, name, AUTO_TRACK_DEBOUNCE);
+                false
+            }
             FocusAction::Ask => {
-                let candidate = Candidate { pid, hwnd, exe: name.to_owned() };
-                self.focus_pending = Some((candidate, Instant::now() + DEBOUNCE));
+                self.schedule_pending(PendingKind::Prompt, pid, hwnd, name, DEBOUNCE);
                 false
             }
         }
     }
 
+    /// Arms or updates the pending focus debounce without resetting the deadline if the same
+    /// candidate and kind are already waiting.
+    fn schedule_pending(
+        &mut self,
+        kind: PendingKind,
+        pid: u32,
+        hwnd: isize,
+        name: &str,
+        debounce: Duration,
+    ) {
+        if let Some(pending) = self.focus_pending.as_mut()
+            && pending.kind == kind
+            && focus_prompt::same_game(&pending.candidate.exe, name)
+        {
+            pending.candidate.pid = pid;
+            pending.candidate.hwnd = hwnd;
+            return;
+        }
+        let candidate = Candidate { pid, hwnd, exe: name.to_owned() };
+        self.focus_pending = Some(PendingFocus { kind, candidate, due: Instant::now() + debounce });
+    }
+
     /// Makes the app behind `pid` the tracked game: its process gets the input watch and
     /// the game audio, and its profile (the default for an app without one) applies. Used for a
-    /// profiled game when nothing is tracked, and for a switch the user picked.
+    /// profiled game when nothing is tracked, auto-tracked fullscreen games, and a user switch.
     fn track_game(&mut self, pid: u32, exe: &str) {
         let name = exe_name(exe);
         let profile = self.settings.profiles.resolve(exe).clone();
@@ -912,6 +1066,8 @@ impl Actor {
         self.stop_session();
         self.tracked =
             Some(Tracked { pid, exe: name.to_owned(), session: None, session_pending: false });
+        self.status.game = Some(name.to_owned());
+        self.remember_recent(name);
         if let Some(input) = self.ports.input.as_mut()
             && let Err(error) = input.watch_process(pid)
         {
@@ -924,29 +1080,52 @@ impl Actor {
     }
 
     /// A focus change to `exe` ends a candidate's wait and its prompt, unless `exe` is that
-    /// candidate. The tracked game is unchanged either way. The shell never ends them: a
-    /// fullscreen player reaches ZeroClip through the taskbar or alt-tab.
-    fn settle_candidates(&mut self, exe: &str) {
-        if is_shell(exe) {
+    /// candidate (and still qualifies for its pending kind). The tracked game is unchanged either
+    /// way. Shell hosts and transient overlays never end them.
+    fn settle_candidates(&mut self, exe: &str, is_candidate: bool) {
+        if is_shell_or_overlay(exe) {
             return;
         }
         let name = exe_name(exe);
-        if self.focus_pending.as_ref().is_some_and(|(c, _)| !focus_prompt::same_game(&c.exe, name))
-        {
-            self.focus_pending = None;
+        if let Some(pending) = &self.focus_pending {
+            let same = focus_prompt::same_game(&pending.candidate.exe, name);
+            if !(same && is_candidate) {
+                self.focus_pending = None;
+            }
         }
         if self.focus_prompt.as_ref().is_some_and(|c| !focus_prompt::same_game(&c.exe, name)) {
             self.focus_prompt = None;
         }
     }
 
-    /// The candidate kept focus for the debounce: ask the user, once per pair per session.
+    /// The pending focus debounce expired: either auto-track an unprofiled fullscreen game or emit
+    /// the focus prompt for a second candidate.
     fn on_focus_settled(&mut self) {
-        let Some((candidate, _)) = self.focus_pending.take() else { return };
-        let Some(current) = self.tracked.as_ref().map(|t| t.exe.clone()) else { return };
-        self.prompted.insert(pair_key(&current, &candidate.exe));
-        self.emit(EngineEvent::FocusPrompt { current, candidate: candidate.exe.clone() });
-        self.focus_prompt = Some(candidate);
+        let Some(pending) = self.focus_pending.take() else { return };
+        match pending.kind {
+            PendingKind::AutoTrack => {
+                if self.tracked.is_some() || self.settings.video.capture_mode != CaptureMode::Game {
+                    return;
+                }
+                let candidate = pending.candidate;
+                self.track_game(candidate.pid, &candidate.exe);
+                self.on_capture_focus(Focus {
+                    pid: candidate.pid,
+                    hwnd: candidate.hwnd,
+                    exe: &candidate.exe,
+                });
+                self.start_session();
+                self.status.game = self.active_game_name();
+                self.publish_status();
+            }
+            PendingKind::Prompt => {
+                let candidate = pending.candidate;
+                let Some(current) = self.tracked.as_ref().map(|t| t.exe.clone()) else { return };
+                self.prompted.insert(pair_key(&current, &candidate.exe));
+                self.emit(EngineEvent::FocusPrompt { current, candidate: candidate.exe.clone() });
+                self.focus_prompt = Some(candidate);
+            }
+        }
     }
 
     /// The user's answer to the focus prompt. Switch tracks the candidate as a profiled
@@ -962,6 +1141,7 @@ impl Actor {
                 exe: &candidate.exe,
             });
             self.start_session();
+            self.status.game = self.active_game_name();
         }
         self.publish_status();
     }
@@ -971,7 +1151,7 @@ impl Actor {
     /// already running is left alone: the user started it, so it isn't ours to replace.
     fn start_session(&mut self) {
         let Some(tracked) = self.tracked.as_ref() else { return };
-        let wanted = self.settings.profiles.find(&tracked.exe).is_some_and(|p| p.session_recording);
+        let wanted = self.settings.profiles.resolve(&tracked.exe).session_recording;
         if !wanted {
             return;
         }
@@ -1017,22 +1197,81 @@ impl Actor {
             return;
         };
         tracing::info!(pid, exit_code, "the tracked game exited");
+        let has_footage = self.settings.dvr.enabled
+            && self.video_track.is_some()
+            && self.recorder.buffered() > Hns::ZERO;
         // 0 is a clean quit. Task Manager's End task (Details tab) and `taskkill` report 1, and a
         // crash reports its NTSTATUS, such as 0xC0000005 for an access violation. So anything but
         // 0 is unexpected.
-        if exit_code != 0 {
-            // One dump at a time. The game stays tracked while the rescue waits, so its
-            // profile keeps the buffer at the game's window; `on_clip_written` comes back for it.
-            if self.saving.is_some() {
-                tracing::info!(pid, "crash rescue waits for the dump being written");
-                self.rescue_waiting = Some(WaitingRescue { pid, game, exit_code });
+        match game_exit::on_exit(exit_code, has_footage) {
+            OnExit::Rescue => {
+                // One dump at a time. The game stays tracked while the rescue waits, so its
+                // profile keeps the buffer at the game's window; `on_clip_written` comes back
+                // for it.
+                if self.saving.is_some() {
+                    tracing::info!(pid, "crash rescue waits for the dump being written");
+                    self.rescue_waiting = Some(WaitingRescue { pid, game, exit_code });
+                    return;
+                }
+                // Before anything below: the default profile can shrink the buffer and drop the
+                // footage the rescue exists to save.
+                self.rescue(&game, exit_code);
+            }
+            OnExit::Ask => {
+                self.ask_to_save(pid, game);
                 return;
             }
-            // Before anything below: the default profile can shrink the buffer and drop the
-            // footage the rescue exists to save.
-            self.rescue(&game, exit_code);
+            OnExit::Release => {}
         }
         self.release_game();
+    }
+
+    /// The game quit normally and its footage is still buffered: ask whether to save it. The
+    /// buffer keeps the old game until the answer, a timeout or another game's focus ends the
+    /// question ([`finish_exit`](Self::finish_exit)), so the next clip never holds it.
+    fn ask_to_save(&mut self, pid: u32, game: String) {
+        // The game's window is gone: stop the encoder and its session recording now, keep the
+        // buffer. `release_game` does the rest once the question ends.
+        self.stop_session();
+        self.stop_dead_game_capture(&game);
+        let duration = self.recorder.buffered().min(self.status.buffer_window);
+        self.exit_prompt = Some(ExitPrompt::new(pid, game.clone(), Instant::now()));
+        self.exit_saving = false;
+        self.publish_status();
+        self.emit(EngineEvent::GameClosed { game, duration });
+    }
+
+    /// The user's answer to the game-closed prompt.
+    fn on_exit_choice(&mut self, choice: ExitChoice) {
+        if !self.exit_saving {
+            self.step_exit(Some(choice));
+        }
+    }
+
+    /// Carries out the open question's next step. Save starts the clip and waits for its end;
+    /// Discard ends the question now.
+    fn step_exit(&mut self, answer: Option<ExitChoice>) {
+        let Some(prompt) = self.exit_prompt.as_ref() else { return };
+        match prompt.step(answer, Instant::now()) {
+            ExitStep::Wait => {}
+            // The normal save path: its `ClipSaved` is tagged with the still-tracked game. A
+            // busy dump slot has said so and leaves the question open for another try.
+            ExitStep::Save => self.exit_saving = self.save_clip(),
+            ExitStep::Discard => self.finish_exit(),
+        }
+    }
+
+    /// Ends the question: the old game's buffer is cleared and the game is let go, so the next
+    /// clip starts fresh. If another game was tracked meanwhile, that game owns the buffer now
+    /// and is left alone.
+    fn finish_exit(&mut self) {
+        self.exit_saving = false;
+        let Some(prompt) = self.exit_prompt.take() else { return };
+        if self.tracked.as_ref().is_some_and(|t| t.pid == prompt.pid) {
+            tracing::info!(game = prompt.game, "game closed; starting a fresh buffer");
+            self.recorder.clear();
+            self.release_game();
+        }
     }
 
     /// Runs a rescue that waited for the dump slot, then lets go of its game, unless another
@@ -1087,7 +1326,7 @@ impl Actor {
                 return;
             }
         };
-        let (tracks, cfg) = self.dump_output(video, None);
+        let (tracks, cfg) = self.dump_output(video, None, Some(game));
         // Milliseconds, so two rescues never share a name. `create_new` still refuses a name in
         // use rather than overwrite an unanswered rescue.
         let unix_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
@@ -1100,19 +1339,12 @@ impl Actor {
     /// releases its process, and the default profile applies again.
     fn release_game(&mut self) {
         self.stop_session();
+        self.pause_grace.clear();
         if let Some(audio) = self.ports.game_audio.as_mut() {
             audio.set_target_process(None);
         }
-        // Game mode captures the game's window, which is gone now: stop instead of leaving the
-        // encoder running on a dead target. The buffer stays for clips.
-        let gone = self.tracked.as_ref().map(|t| t.exe.as_str());
-        if self
-            .game_capture
-            .as_ref()
-            .is_some_and(|c| gone.is_some_and(|g| g.eq_ignore_ascii_case(&c.exe)))
-        {
-            self.game_capture = None;
-            self.stop_capture();
+        if let Some(gone) = self.tracked.as_ref().map(|t| t.exe.clone()) {
+            self.stop_dead_game_capture(&gone);
         }
         self.tracked = None;
         // A prompt about the game that just exited has nothing left to switch away from.
@@ -1122,6 +1354,15 @@ impl Actor {
         let default = self.settings.profiles.default.clone();
         self.apply_profile(&default, "*", false);
         self.publish_status();
+    }
+
+    /// Game mode captures the game's window, which is gone now: stop instead of leaving the
+    /// encoder running on a dead target. The buffer stays for clips.
+    fn stop_dead_game_capture(&mut self, gone: &str) {
+        if self.game_capture.as_ref().is_some_and(|c| gone.eq_ignore_ascii_case(&c.exe)) {
+            self.game_capture = None;
+            self.stop_capture();
+        }
     }
 
     /// Moves `exe` to the front of the recent games, dropping an older entry for it, and keeps
@@ -1318,15 +1559,23 @@ impl Actor {
         let health = self.health_emitter();
         let sink: SharedSink = self.recorder.clone();
         let gate_open = self.settings.audio.mic == MicMode::AlwaysOn;
+        // Reanchor the Master mix bus before any source starts so initial blocks land in place.
+        if let Some(master) = self.ports.master_audio.as_mut() {
+            master.prepare();
+        }
         let mut errors = Vec::new();
         let mut tracks = Vec::new();
-        if let Some(game) = self.ports.game_audio.as_mut() {
+        if self.settings.audio.game_audio
+            && let Some(game) = self.ports.game_audio.as_mut()
+        {
             match game.start(&config, Arc::clone(&sink), Arc::clone(&health)) {
                 Ok(()) => tracks.push(audio_track(game.track(), "Game", &config)),
                 Err(e) => errors.push(format!("Game audio unavailable: {e}")),
             }
         }
-        if let Some(mic) = self.ports.mic.as_mut() {
+        if self.settings.audio.mic != MicMode::Off
+            && let Some(mic) = self.ports.mic.as_mut()
+        {
             match mic.start(&config, Arc::clone(&sink), Arc::clone(&health)) {
                 Ok(()) => {
                     mic.set_gate(gate_open);
@@ -1338,6 +1587,16 @@ impl Actor {
         }
         // An app track that fails is reported and skipped; it never stops the recording.
         for (label, app) in &mut self.ports.app_audio {
+            let enabled = self
+                .settings
+                .audio
+                .app_tracks
+                .iter()
+                .find(|t| t.label.eq_ignore_ascii_case(label))
+                .is_none_or(|t| t.enabled);
+            if !enabled {
+                continue;
+            }
             match app.start(&config, Arc::clone(&sink), Arc::clone(&health)) {
                 Ok(()) => tracks.push(audio_track(app.track(), label, &config)),
                 Err(e) => errors.push(format!("{label} audio unavailable: {e}")),
@@ -1455,7 +1714,7 @@ impl Actor {
         }
     }
 
-    /// Starts, pauses or keeps capture for the window that took focus.
+    /// Starts, pauses (after [`PAUSE_GRACE`]) or keeps capture for the window that took focus.
     fn on_capture_focus(&mut self, focus: Focus<'_>) {
         let kept = self.game_capture.as_ref().map(|game| (game.hwnd, game.exe.as_str()));
         // `status.capturing` is false mid-recovery, but the capture session is still alive.
@@ -1470,16 +1729,15 @@ impl Actor {
             std::process::id(),
             focus,
         );
+        let returned_to_kept = kept.is_some_and(|(hwnd, exe)| {
+            hwnd == focus.hwnd && focus_prompt::same_game(exe, focus.exe)
+        });
+        // Not `status.capturing`: that is false mid-recovery, and a recovery left running would
+        // restart the encoder while the user is in another app.
+        let pipeline_alive = self.watchdog.is_some();
+        self.pause_grace.on_decision(decision, pipeline_alive, returned_to_kept, Instant::now());
         match decision {
-            CaptureDecision::Keep => {}
-            CaptureDecision::Pause => {
-                // Not `status.capturing`: that is false mid-recovery, and a recovery left running
-                // would restart the encoder while the user is in another app.
-                if self.watchdog.is_some() {
-                    tracing::info!("focus left the game; capture paused");
-                    self.stop_capture();
-                }
-            }
+            CaptureDecision::Keep | CaptureDecision::Pause => {}
             CaptureDecision::Start { hwnd, clear_buffer } => {
                 if active {
                     // The file's header holds the old window's size and codec, so it can't
@@ -1505,10 +1763,18 @@ impl Actor {
         }
     }
 
-    /// Stops the video and audio sources and keeps the DVR buffer. The input thread keeps running,
-    /// so the hotkeys work and the next game focus can start capture again.
-    fn stop_capture(&mut self) {
-        let Ports { video, game_audio, mic, app_audio, master_audio, .. } = &mut self.ports;
+    /// Focus stayed away from the captured game for [`PAUSE_GRACE`], so tear down capture now.
+    fn on_pause_grace_elapsed(&mut self) {
+        if self.settings.video.capture_mode == CaptureMode::Game && self.watchdog.is_some() {
+            tracing::info!("focus left the game for {:?}; capture paused", PAUSE_GRACE);
+            self.stop_capture();
+            self.publish_status();
+        }
+    }
+
+    /// Stops every audio source (Master last) and resets the running audio state.
+    fn stop_audio(&mut self) {
+        let Ports { game_audio, mic, app_audio, master_audio, .. } = &mut self.ports;
         // Master last: it still mixes what the sources wrote before they stopped.
         let sources = [game_audio, mic]
             .into_iter()
@@ -1518,7 +1784,55 @@ impl Actor {
         for audio in sources {
             audio.stop();
         }
-        if let Some(video) = video {
+        self.audio_tracks.clear();
+        self.audio_running = false;
+        self.mic_running = false;
+        self.status.mic = self.mic_state();
+    }
+
+    /// Rebuilds the audio adapters for the current settings, preserving the tracked game's PID.
+    fn rebuild_audio_ports(&mut self) {
+        let Some(rebuild) = self.ports.rebuild_audio else {
+            return;
+        };
+        if self.audio_running {
+            self.stop_audio();
+        }
+        let audio = rebuild(&self.settings);
+        self.ports.game_audio = audio.game_audio;
+        self.ports.mic = audio.mic;
+        self.ports.app_audio = audio.app_audio;
+        self.ports.master_audio = audio.master_audio;
+        if let (Some(tracked), Some(game_audio)) =
+            (self.tracked.as_ref(), self.ports.game_audio.as_mut())
+        {
+            game_audio.set_target_process(Some(tracked.pid));
+        }
+    }
+
+    /// Restarts running audio sources after an audio setting changed.
+    fn restart_audio(&mut self, clear_buffer: bool) {
+        tracing::info!("audio settings changed; restarting audio sources");
+        if self.recording.as_ref().is_some_and(|r| r.id.is_some()) {
+            self.stop_recording();
+            self.emit(EngineEvent::Warning(
+                "Audio settings changed, so the recording was stopped.".into(),
+            ));
+        }
+        self.stop_audio();
+        self.rebuild_audio_ports();
+        if clear_buffer {
+            self.recorder.clear();
+        }
+        self.start_audio();
+    }
+
+    /// Stops the video and audio sources and keeps the DVR buffer. The input thread keeps running,
+    /// so the hotkeys work and the next game focus can start capture again.
+    fn stop_capture(&mut self) {
+        self.pause_grace.clear();
+        self.stop_audio();
+        if let Some(video) = self.ports.video.as_mut() {
             video.stop();
         }
         // The next start carries on from the end of the buffered footage, not from the wall clock.
@@ -1532,15 +1846,21 @@ impl Actor {
         self.status.watchdog = WatchdogState::Running;
         tracing::info!(stats = ?self.recorder.stats(), "recorder totals");
         self.status.capturing = false;
-        self.audio_running = false;
-        self.mic_running = false;
-        self.status.mic = self.mic_state();
     }
 
     fn on_command(&mut self, command: Command) {
         match command {
-            Command::SaveClip => self.save_clip(),
+            // While the game-closed question is open, the hotkey is the same as answering Save,
+            // so the clip is followed by a fresh buffer. Otherwise it would save and leave the
+            // old game's footage behind.
+            Command::SaveClip if self.exit_prompt.is_some() => {
+                self.on_exit_choice(ExitChoice::Save);
+            }
+            Command::SaveClip => {
+                self.save_clip();
+            }
             Command::FocusChoice(choice) => self.on_focus_choice(choice),
+            Command::GameClosedChoice(choice) => self.on_exit_choice(choice),
             Command::SetHotkeysSuspended(suspended) => {
                 self.hotkeys_suspended = suspended;
                 if suspended && self.ptt_held {
@@ -1564,6 +1884,7 @@ impl Actor {
             Command::ApplySettings(settings) => {
                 // Phase 4: also re-size the DVR buffer. Until then it keeps its startup size.
                 let video_changed = self.settings.video != settings.video;
+                let audio_restart = audio_restart_needed(&self.settings.audio, &settings.audio);
                 let dvr_toggled = self.settings.dvr.enabled != settings.dvr.enabled;
                 self.settings = *settings;
                 if dvr_toggled {
@@ -1586,8 +1907,31 @@ impl Actor {
                 // new settings, so there is nothing to restart now.
                 let restart = self.settings.video.capture_mode == CaptureMode::Screen
                     || self.status.capturing;
-                if video_changed && self.ports.video.is_some() && restart {
+                if self.settings.video.capture_mode != CaptureMode::Game {
+                    self.pause_grace.clear();
+                    if self.focus_pending.as_ref().is_some_and(|p| p.kind == PendingKind::AutoTrack)
+                    {
+                        self.focus_pending = None;
+                    }
+                }
+                let video_restarted = video_changed && self.ports.video.is_some() && restart;
+                if audio_restart && self.audio_running && video_restarted {
+                    // Stop old audio before `restart_capture` clears the DVR buffer so stale
+                    // audio packets don't mix with the restarted video.
+                    self.stop_audio();
+                }
+                if video_restarted {
                     self.restart_capture();
+                }
+                if audio_restart {
+                    if video_restarted && self.status.capturing {
+                        self.rebuild_audio_ports();
+                        self.start_audio();
+                    } else if self.audio_running {
+                        self.restart_audio(true);
+                    } else {
+                        self.rebuild_audio_ports();
+                    }
                 }
                 let dir = resolve_output_dir(
                     self.settings.recording.output_dir.as_deref(),
@@ -1659,9 +2003,24 @@ impl Actor {
         }
     }
 
+    /// Executable file name of the active tracked or captured game, if any. Never returns a
+    /// non-game foreground app.
+    fn active_game_name(&self) -> Option<String> {
+        self.tracked
+            .as_ref()
+            .map(|t| t.exe.clone())
+            .or_else(|| self.game_capture.as_ref().map(|g| g.exe.clone()))
+    }
+
     /// Where a `kind` file ("Clips", "Recordings", "Screenshots") goes under the chosen layout.
     fn media_dir(&self, kind: &str) -> PathBuf {
-        match (self.settings.recording.layout, self.status.game.as_deref()) {
+        self.media_dir_for(kind, self.active_game_name().as_deref())
+    }
+
+    /// Where a `kind` file goes for an explicit `game` name (used by crash rescue so a dump
+    /// always lands in the crashed game's folder even if focus moved elsewhere).
+    fn media_dir_for(&self, kind: &str, game: Option<&str>) -> PathBuf {
+        match (self.settings.recording.layout, game) {
             (StorageLayout::PerGame, Some(game)) => {
                 self.output_dir.join(zc_core::fs_name::safe_folder_name(game)).join(kind)
             }
@@ -1676,6 +2035,7 @@ impl Actor {
             self.emit(EngineEvent::Warning("Nothing to record yet.".into()));
             return;
         };
+        let game = self.active_game_name();
         let tracks: Vec<TrackInfo> =
             std::iter::once(video).chain(self.audio_tracks.iter().cloned()).collect();
         // Recordings stream at the encode bitrate. Pacing is for DVR dumps, which come in bursts.
@@ -1716,8 +2076,13 @@ impl Actor {
         // Attached only once the IO thread exists, so a failed spawn never leaves a writer
         // feeding a spool that nothing reads.
         let id = self.recorder.attach(Box::new(tee_writer));
-        self.recording =
-            Some(ActiveRecording { id: Some(id), path: path.clone(), thread: io_thread, origin });
+        self.recording = Some(ActiveRecording {
+            id: Some(id),
+            path: path.clone(),
+            thread: io_thread,
+            origin,
+            game,
+        });
         self.status.recording = true;
         self.publish_status();
         tracing::info!(path = %path.display(), "recording started");
@@ -1756,7 +2121,7 @@ impl Actor {
         match result {
             Ok((path, duration)) => {
                 tracing::info!(path = %path.display(), "recording saved");
-                self.emit(EngineEvent::RecordingStopped { path, duration });
+                self.emit(EngineEvent::RecordingStopped { path, duration, game: recording.game });
             }
             Err(e) => {
                 tracing::error!(error = %e, "recording failed");
@@ -1781,32 +2146,34 @@ impl Actor {
     /// Saves the DVR's last `buffer_window` to a new clip file. The actor only checks the state
     /// and starts the IO thread. The snapshot and the disk write happen there, and the result
     /// comes back as `Msg::ClipWritten`.
-    fn save_clip(&mut self) {
+    /// Returns whether the clip thread started.
+    fn save_clip(&mut self) -> bool {
         if !self.settings.dvr.enabled {
             self.emit(EngineEvent::Warning("The DVR buffer is off (Settings, DVR buffer).".into()));
-            return;
+            return false;
         }
         // A press during a save is refused, not queued: two copies of the window at once would
         // double the RAM a dump takes.
         if self.saving.is_some() {
             self.emit(EngineEvent::Warning("Still saving the previous clip.".into()));
-            return;
+            return false;
         }
         // The buffer outlives a pause, so the track comes from the last encoder, not the
         // running one.
         let Some(video) = self.video_track.clone() else {
             self.emit(EngineEvent::Warning("Nothing to save yet: capture hasn't started.".into()));
-            return;
+            return false;
         };
         self.emit(EngineEvent::ClipSaving);
-        self.spawn_clip("clip", self.status.buffer_window, video);
+        self.spawn_clip("clip", self.status.buffer_window, video)
     }
 
     /// Starts the clip IO thread, which snapshots the last `window` of the DVR and writes it to a
     /// new `label` file, then reports `Msg::ClipWritten`. Returns whether the thread started; if
     /// not, the error has been reported.
     fn spawn_clip(&mut self, label: &'static str, window: Hns, video: TrackInfo) -> bool {
-        let (tracks, cfg) = self.dump_output(video, Some(window));
+        let game = self.active_game_name();
+        let (tracks, cfg) = self.dump_output(video, Some(window), game.as_deref());
         // The clip ends at the press. The Master mix trails real time, so when it runs the
         // copy waits until the mix has reached that point.
         let end = self.recorder.video_end();
@@ -1816,7 +2183,7 @@ impl Actor {
             Duration::ZERO
         };
         let recorder = Arc::clone(&self.recorder);
-        self.spawn_dump(Dump::Clip, move || {
+        self.spawn_dump(Dump::Clip { game }, move || {
             if !catch_up.is_zero() {
                 thread::sleep(catch_up);
             }
@@ -1826,7 +2193,12 @@ impl Actor {
 
     /// The tracks and output settings for a dump whose video track is `video`. Dumps come in
     /// bursts, so they are paced on a spinning disk, and always once the watchdog saw a slow one.
-    fn dump_output(&self, video: TrackInfo, window: Option<Hns>) -> (Vec<TrackInfo>, OutputConfig) {
+    fn dump_output(
+        &self,
+        video: TrackInfo,
+        window: Option<Hns>,
+        game_override: Option<&str>,
+    ) -> (Vec<TrackInfo>, OutputConfig) {
         // An app that made no sound in the clip's window gets no track. `None` keeps them all.
         let silent: Vec<TrackId> = window
             .map(|w| {
@@ -1841,8 +2213,12 @@ impl Actor {
         let tracks: Vec<TrackInfo> = std::iter::once(video)
             .chain(self.audio_tracks.iter().filter(|t| !silent.contains(&t.track)).cloned())
             .collect();
-        let mut cfg =
-            OutputConfig::from_settings(&self.settings, self.media_dir("Clips"), self.drive);
+        let dir = if game_override.is_some() {
+            self.media_dir_for("Clips", game_override)
+        } else {
+            self.media_dir("Clips")
+        };
+        let mut cfg = OutputConfig::from_settings(&self.settings, dir, self.drive);
         if self.pace_dumps {
             let hdd_rate = u64::from(self.settings.storage.hdd_write_mb_per_sec) * 1_000_000;
             cfg.pacer = WritePacer::limited(hdd_rate);
@@ -1910,10 +2286,15 @@ impl Actor {
             tracing::error!("clip thread panicked");
         }
         let flushed = std::mem::take(&mut self.flushing);
-        if let Dump::Rescue { game, exit_code } = dump {
-            self.on_rescue_written(game, exit_code, result);
-        } else {
-            self.on_dump_written(flushed, result);
+        match dump {
+            Dump::Rescue { game, exit_code } => self.on_rescue_written(game, exit_code, result),
+            Dump::Clip { game } => {
+                self.on_dump_written(flushed, game, result);
+                // The save the user chose for a closed game is written (or failed): start fresh.
+                if self.exit_saving {
+                    self.finish_exit();
+                }
+            }
         }
         // The rescue first: a flush moving on below ends in RESUMING, which clears the buffer.
         // The flush then waits behind the rescue's write, and starts at its end.
@@ -1956,7 +2337,12 @@ impl Actor {
     }
 
     /// Reports a written clip or flush.
-    fn on_dump_written(&mut self, flushed: bool, result: Result<(PathBuf, Hns), ClipError>) {
+    fn on_dump_written(
+        &mut self,
+        flushed: bool,
+        game: Option<String>,
+        result: Result<(PathBuf, Hns), ClipError>,
+    ) {
         match result {
             Ok((path, duration)) => {
                 tracing::info!(path = %path.display(), "clip saved");
@@ -1966,7 +2352,7 @@ impl Actor {
                         path.display()
                     )));
                 }
-                self.emit(EngineEvent::ClipSaved { path, duration });
+                self.emit(EngineEvent::ClipSaved { path, duration, game });
             }
             // An empty buffer has nothing to rescue, so the flush says nothing about it.
             Err(ClipError::NothingBuffered) if flushed => {}
@@ -2006,8 +2392,35 @@ impl Actor {
                 self.on_command(command);
             }
             OsEvent::Foreground { pid, hwnd, exe, fullscreen } => {
-                tracing::debug!(pid, exe, "foreground changed");
-                self.settle_candidates(&exe);
+                tracing::debug!(pid, exe, fullscreen, "foreground changed");
+                // A key-up can be lost around a focus change (alt-tab, UAC, an elevated or
+                // exclusive-fullscreen game). A modifier stuck "held" would turn the game's own
+                // F9/F10/F1 into a hotkey, so forget held keys. Release a held push-to-talk first.
+                if self.hotkeys.reset() {
+                    self.on_command(Command::PushToTalk(false));
+                }
+                // Another profiled game (or a relaunch) ends the closed game's question as a
+                // discard before it is tracked: its buffer must not carry the old footage.
+                if !self.exit_saving
+                    && pid != std::process::id()
+                    && self.exit_prompt.as_ref().is_some_and(|p| p.pid != pid)
+                    && self.settings.profiles.find(&exe).is_some()
+                {
+                    self.finish_exit();
+                }
+                let name = exe_name(&exe);
+                let ours = pid == std::process::id();
+                if !ours && !name.is_empty() {
+                    self.status.foreground_exe = Some(name.to_owned());
+                }
+                if ours || is_shell_or_overlay(&exe) || name.is_empty() {
+                    self.publish_status();
+                    return;
+                }
+                let profiled = self.settings.profiles.find(&exe).is_some();
+                let is_candidate = focus_prompt::classify_game_exe(&exe, profiled, fullscreen)
+                    != focus_prompt::GameDetection::NotGame;
+                self.settle_candidates(&exe, is_candidate);
                 let newly_tracked = self.on_profile_focus(pid, hwnd, &exe, fullscreen);
                 self.on_capture_focus(Focus { pid, hwnd, exe: &exe });
                 // After capture focus: in Game mode the encoder starts there, and a recording
@@ -2015,8 +2428,7 @@ impl Actor {
                 if newly_tracked {
                     self.start_session();
                 }
-                // The status holds the file name, not the full path.
-                self.status.game = Some(exe_name(&exe).to_owned());
+                self.status.game = self.active_game_name();
                 self.publish_status();
             }
             OsEvent::ProcessExited { pid, exit_code } => self.on_process_exited(pid, exit_code),
@@ -2071,10 +2483,8 @@ impl Actor {
             WatchdogAction::FlushToDisk => self.start_flush(),
             WatchdogAction::Reinit { codec } => Some(self.reinit(codec)),
             WatchdogAction::Resume => {
-                // The old GOPs are in the flushed file. `clear` keeps the master clock anchored,
-                // so PTS carries on from before the fault rather than from zero. The
-                // DVR skips frames until the IDR asked for here, which the source reports.
-                self.recorder.clear();
+                // The buffer was already cleared in `reinit` before the rebuilt encoder started,
+                // so its initial IDR keyframe stays intact while we request an immediate keyframe.
                 if let Some(video) = self.ports.video.as_mut() {
                     video.request_keyframe();
                 }
@@ -2117,6 +2527,10 @@ impl Actor {
                 "The encoder restarted, so the recording was stopped.".into(),
             ));
         }
+        // Clear the flushed pre-fault GOPs BEFORE starting the rebuilt encoder so its first IDR
+        // keyframe and initial packets are never wiped at `Resume`. `clear` keeps the master clock
+        // anchored so PTS carries on from before the fault.
+        self.recorder.clear();
         let sink: SharedSink = self.recorder.clone();
         let health = self.health_emitter();
         let Some(video) = self.ports.video.as_mut() else { return HealthEvent::ReinitFailed };
@@ -2131,7 +2545,7 @@ impl Actor {
                     )));
                 }
                 self.status.codec = Some(actual);
-                // A step down the ladder changes the track; the buffer is cleared at RESUMING,
+                // A step down the ladder changes the track; the buffer was cleared before start,
                 // so later clips hold only the new format.
                 self.video_track = format;
                 HealthEvent::ReinitSucceeded
@@ -2183,6 +2597,27 @@ impl Actor {
 /// The folder output goes to: the configured one, or the default when the setting is cleared.
 fn resolve_output_dir(configured: Option<&Path>, default: &Path) -> PathBuf {
     configured.unwrap_or(default).to_path_buf()
+}
+
+/// Whether changing audio settings from `old` to `new` requires restarting running audio
+/// sources. Toggling only between `AlwaysOn` and `PushToTalk` flips the mic gate live without
+/// interrupting capture.
+fn audio_restart_needed(
+    old: &zc_core::settings::AudioSettings,
+    new: &zc_core::settings::AudioSettings,
+) -> bool {
+    if old == new {
+        return false;
+    }
+    let only_live_mic_mode = old.game_audio == new.game_audio
+        && old.mic_device == new.mic_device
+        && old.mic_compressor == new.mic_compressor
+        && old.bitrate_kbps == new.bitrate_kbps
+        && old.mix_gain_db == new.mix_gain_db
+        && old.app_tracks == new.app_tracks
+        && old.mic != MicMode::Off
+        && new.mic != MicMode::Off;
+    !only_live_mic_mode
 }
 
 #[cfg(test)]
@@ -2548,7 +2983,7 @@ mod tests {
     }
 
     #[test]
-    fn zeroclip_and_the_shell_never_pause_capture() {
+    fn zeroclip_and_shell_overlays_never_pause_capture() {
         let (profiles, kept) = (ProfileSet::default(), Some((100, "cs2.exe")));
         let own = capture_decision(
             CaptureMode::Game,
@@ -2560,23 +2995,32 @@ mod tests {
             focus(1, 5, DISCORD),
         );
         assert_eq!(own, CaptureDecision::Keep, "our own window is ignored");
-        let shell = capture_decision(
-            CaptureMode::Game,
-            &profiles,
-            Some("cs2.exe"),
-            kept,
-            true,
-            1,
-            focus(3, 6, r"C:\Windows\explorer.exe"),
-        );
-        assert_eq!(shell, CaptureDecision::Keep, "the taskbar is ignored");
+        for exe in [
+            r"C:\Windows\explorer.exe",
+            r"C:\Windows\SystemApps\SearchHost.exe",
+            "GameBar.exe",
+            "GameOverlayUI.exe",
+            "NVIDIA Overlay.exe",
+            "OpenCrosshair.exe",
+        ] {
+            let decision = capture_decision(
+                CaptureMode::Game,
+                &profiles,
+                Some("cs2.exe"),
+                kept,
+                true,
+                1,
+                focus(3, 6, exe),
+            );
+            assert_eq!(decision, CaptureDecision::Keep, "{exe} must never pause capture");
+        }
     }
 
     #[test]
-    fn a_game_without_a_profile_is_not_captured() {
+    fn a_game_without_a_profile_is_captured_only_when_tracked() {
         let mut settings = Settings::default();
         settings.profiles.games.clear();
-        let decision = capture_decision(
+        let untracked = capture_decision(
             CaptureMode::Game,
             &settings.profiles,
             None,
@@ -2585,7 +3029,48 @@ mod tests {
             1,
             focus(42, 100, CS2),
         );
-        assert_eq!(decision, CaptureDecision::Pause, "without a profile, the game is not captured");
+        assert_eq!(untracked, CaptureDecision::Pause, "untracked without profile is not captured");
+
+        let tracked = capture_decision(
+            CaptureMode::Game,
+            &settings.profiles,
+            Some("cs2.exe"),
+            None,
+            false,
+            1,
+            focus(42, 100, CS2),
+        );
+        assert_eq!(
+            tracked,
+            CaptureDecision::Start { hwnd: 100, clear_buffer: false },
+            "tracked unprofiled game (Switch or auto-track) must be captured"
+        );
+    }
+
+    #[test]
+    fn pause_grace_debounces_focus_loss_and_cancels_on_return() {
+        let t0 = Instant::now();
+        let mut grace = PauseGrace::default();
+
+        // Leaving to Discord arms the 2-second grace deadline.
+        grace.on_decision(CaptureDecision::Pause, true, false, t0);
+        assert_eq!(grace.due(), Some(t0 + PAUSE_GRACE));
+        assert!(!grace.poll(t0 + Duration::from_millis(1500)));
+
+        // Switching to another desktop app keeps the original deadline rather than resetting.
+        grace.on_decision(CaptureDecision::Pause, true, false, t0 + Duration::from_millis(1600));
+        assert_eq!(grace.due(), Some(t0 + PAUSE_GRACE));
+
+        // Returning to the captured game before 2s cancels the pending pause cleanly.
+        grace.on_decision(CaptureDecision::Keep, true, true, t0 + Duration::from_millis(1800));
+        assert_eq!(grace.due(), None);
+        assert!(!grace.poll(t0 + Duration::from_secs(3)));
+
+        // Staying away for >= 2s fires once.
+        grace.on_decision(CaptureDecision::Pause, true, false, t0);
+        assert!(grace.poll(t0 + PAUSE_GRACE));
+        assert_eq!(grace.due(), None);
+        assert!(!grace.poll(t0 + PAUSE_GRACE + Duration::from_secs(1)));
     }
     #[test]
     fn file_stamp_is_sortable_and_has_no_colons() {
@@ -2725,6 +3210,33 @@ mod tests {
             &engine,
             |e| matches!(e, EngineEvent::Warning(m) if m.starts_with("Nothing to save yet")),
         );
+    }
+
+    #[test]
+    fn a_modifier_left_held_across_a_focus_change_does_not_arm_hotkeys() {
+        use zc_core::hotkey::Key;
+        let input = FakeInput::default();
+        let (engine, _) = spawn(Ports { input: Some(Box::new(input.clone())), ..Ports::default() });
+        wait_for(&engine, |e| matches!(e, EngineEvent::Status(_)));
+        input.key(Key::ALT, true); // its key-up never arrives
+        let emit = input.0.lock().unwrap().clone().expect("input started");
+        emit(OsEvent::Foreground {
+            pid: 9,
+            hwnd: 1,
+            exe: r"C:\Apps\Notepad.exe".into(),
+            fullscreen: false,
+        });
+        input.key(Key::f(10), true); // the game's own key, Alt is not really down
+        engine.send(Command::Screenshot).unwrap(); // barrier
+        loop {
+            match engine.wait_event(TIMEOUT).expect("timed out") {
+                EngineEvent::Warning(m) if m.starts_with("Nothing to save") => {
+                    panic!("stale Alt turned F10 into Save clip")
+                }
+                EngineEvent::Error(m) if m.starts_with("Screenshot") => break,
+                _ => {}
+            }
+        }
     }
 
     #[test]
@@ -2886,7 +3398,10 @@ mod tests {
             fullscreen: false,
         });
         emit(OsEvent::Foreground { pid: 9, hwnd: 300, exe: DISCORD.into(), fullscreen: false });
-        wait_for_focus(&engine, "Discord.exe", false);
+        wait_for(
+            &engine,
+            |e| matches!(e, EngineEvent::Status(s) if s.foreground_exe.as_deref() == Some("Discord.exe")),
+        );
         let state = game.0.lock().unwrap();
         assert_eq!(state.0, 1, "started once");
         assert_eq!(state.1, [Some(42)], "set once, for the game");
@@ -2956,7 +3471,7 @@ mod tests {
         let mut events = Vec::new();
         loop {
             let event = engine.wait_event(TIMEOUT).expect("timed out waiting for an event");
-            let done = matches!(&event, EngineEvent::Status(s) if s.game.as_deref() == Some("notepad.exe"));
+            let done = matches!(&event, EngineEvent::Status(s) if s.foreground_exe.as_deref() == Some("notepad.exe"));
             events.push(event);
             if done {
                 break;
@@ -2968,7 +3483,8 @@ mod tests {
         );
         let EngineEvent::Status(status) = events.pop().expect("the status") else { unreachable!() };
         assert_eq!(status.buffer_window, Hns::from_secs(120), "the game's window stays");
-        assert_eq!(status.recent_games, ["notepad.exe"]);
+        assert_eq!(status.game.as_deref(), Some("cs2.exe"), "active tracked game stays");
+        assert_eq!(status.recent_games, ["cs2.exe"], "unknown apps never enter recent_games");
         engine.shutdown();
     }
 
@@ -3049,6 +3565,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("zeroclip-session-{}", std::process::id()));
         let mut settings = screen_settings();
         settings.recording.output_dir = Some(dir.clone());
+        settings
+            .profiles
+            .games
+            .iter_mut()
+            .filter(|g| g.exe == "cs2.exe")
+            .for_each(|g| g.session_recording = true);
         let input = SyntheticInput::default();
         let ports = Ports {
             video: Some(Box::new(SyntheticVideoSource::new().realtime(true))),
@@ -3058,7 +3580,6 @@ mod tests {
         let (engine, _) = spawn_in(settings, ports);
         wait_for(&engine, |e| matches!(e, EngineEvent::Status(s) if s.capturing));
 
-        // cs2's default profile has session recording on.
         input.inject(OsEvent::Foreground {
             pid: 42,
             hwnd: 100,
@@ -3105,13 +3626,22 @@ mod tests {
 
         let emit = input.0.lock().unwrap().clone().expect("input started");
         emit(OsEvent::Foreground { pid: 7, hwnd: 900, exe: DISCORD.into(), fullscreen: false });
-        wait_for_focus(&engine, DISCORD, false);
+        wait_for(&engine, |e| {
+            matches!(
+                e,
+                EngineEvent::Status(s)
+                    if s.foreground_exe.as_deref() == Some("Discord.exe")
+                        && s.game.is_none()
+                        && !s.capturing
+            )
+        });
         emit(OsEvent::Foreground { pid: 42, hwnd: 100, exe: CS2.into(), fullscreen: false });
         wait_for_focus(&engine, CS2, true);
         assert_eq!(*targets.lock().unwrap(), [CaptureTarget::Window(100)]);
 
         emit(OsEvent::Foreground { pid: 7, hwnd: 900, exe: DISCORD.into(), fullscreen: false });
-        wait_for_focus(&engine, DISCORD, false);
+        // Focus-loss pause waits for the 2-second grace debounce before stopping capture.
+        wait_for(&engine, |e| matches!(e, EngineEvent::Status(s) if !s.capturing));
         // Alt+F10 still saves while capture is paused: the buffer is kept, so the save is only
         // "nothing buffered yet", not "capture hasn't started".
         engine.send(Command::SaveClip).unwrap();
@@ -3136,7 +3666,7 @@ mod tests {
         let name = exe_name(exe).to_owned();
         wait_for(
             engine,
-            move |e| matches!(e, EngineEvent::Status(s) if s.game.as_deref() == Some(name.as_str())),
+            move |e| matches!(e, EngineEvent::Status(s) if s.foreground_exe.as_deref() == Some(name.as_str())),
         );
     }
 
@@ -3204,7 +3734,7 @@ mod tests {
         });
         wait_for(
             &engine,
-            |e| matches!(e, EngineEvent::Status(s) if s.game.as_deref() == Some("explorer.exe")),
+            |e| matches!(e, EngineEvent::Status(s) if s.foreground_exe.as_deref() == Some("explorer.exe") && s.game.as_deref() == Some("cs2.exe")),
         );
 
         engine.send(Command::FocusChoice(FocusChoice::Switch)).unwrap();
@@ -3335,6 +3865,108 @@ mod tests {
                 let _ = thread.join();
             }
         }
+    }
+
+    /// Game mode with a synthetic encoder: cs2 takes focus and fills the buffer, then quits
+    /// normally. Returns once the engine asks whether to save. Capture stops at the exit, so the
+    /// buffer holds still until the answer.
+    fn quit_cs2_with_footage(dir: &Path) -> (EngineHandle, SyntheticInput) {
+        let mut settings = Settings::default();
+        settings.profiles.games.iter_mut().for_each(|game| game.session_recording = false);
+        settings.recording.output_dir = Some(dir.to_path_buf());
+        let input = SyntheticInput::default();
+        let ports = Ports {
+            video: Some(Box::new(SyntheticVideoSource::new().realtime(true))),
+            input: Some(Box::new(input.clone())),
+            ..Ports::default()
+        };
+        let config = EngineConfig { settings, default_output_dir: dir.to_path_buf() };
+        let engine = Engine::spawn(config, ports, Arc::new(|()| {})).expect("spawn");
+        wait_for(&engine, |e| matches!(e, EngineEvent::Status(_)));
+        input.inject(OsEvent::Foreground {
+            pid: 42,
+            hwnd: 100,
+            exe: CS2.into(),
+            fullscreen: false,
+        });
+        wait_for(
+            &engine,
+            |e| matches!(e, EngineEvent::Status(s) if s.buffered >= zc_core::Hns::from_secs(1)),
+        );
+        input.inject(OsEvent::ProcessExited { pid: 42, exit_code: 0 });
+        let EngineEvent::GameClosed { game, duration } =
+            wait_for(&engine, |e| matches!(e, EngineEvent::GameClosed { .. }))
+        else {
+            unreachable!()
+        };
+        assert_eq!(game, "cs2.exe");
+        assert!(duration >= zc_core::Hns::from_secs(1));
+        (engine, input)
+    }
+
+    /// Waits for the status that shows the old game let go and an empty buffer.
+    fn wait_for_fresh_buffer(engine: &EngineHandle) {
+        wait_for(
+            engine,
+            |e| matches!(e, EngineEvent::Status(s) if s.game.is_none() && s.buffered == Hns::ZERO),
+        );
+    }
+
+    #[test]
+    fn closing_a_game_and_discarding_starts_a_fresh_buffer() {
+        let dir = std::env::temp_dir().join(format!("zeroclip-exit-d-{}", std::process::id()));
+        let (engine, _input) = quit_cs2_with_footage(&dir);
+        engine.send(Command::GameClosedChoice(ExitChoice::Discard)).unwrap();
+        wait_for_fresh_buffer(&engine);
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn closing_a_game_and_saving_writes_a_clip_then_starts_a_fresh_buffer() {
+        let dir = std::env::temp_dir().join(format!("zeroclip-exit-s-{}", std::process::id()));
+        let (engine, _input) = quit_cs2_with_footage(&dir);
+        engine.send(Command::GameClosedChoice(ExitChoice::Save)).unwrap();
+        let EngineEvent::ClipSaved { path, .. } =
+            wait_for(&engine, |e| matches!(e, EngineEvent::ClipSaved { .. }))
+        else {
+            unreachable!()
+        };
+        assert!(path.exists());
+        wait_for_fresh_buffer(&engine);
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_save_hotkey_while_asked_answers_save() {
+        let dir = std::env::temp_dir().join(format!("zeroclip-exit-h-{}", std::process::id()));
+        let (engine, _input) = quit_cs2_with_footage(&dir);
+        engine.send(Command::SaveClip).unwrap();
+        wait_for(&engine, |e| matches!(e, EngineEvent::ClipSaved { .. }));
+        wait_for_fresh_buffer(&engine);
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_game_closing_with_nothing_buffered_is_not_asked_about() {
+        let (engine, input) = spawn_with_input(screen_settings());
+        input.inject(OsEvent::Foreground {
+            pid: 42,
+            hwnd: 100,
+            exe: CS2.into(),
+            fullscreen: false,
+        });
+        wait_for(&engine, |e| matches!(e, EngineEvent::ProfileApplied { .. }));
+        input.inject(OsEvent::ProcessExited { pid: 42, exit_code: 0 });
+        // No video source here, so the buffer is empty: the game is let go without a question.
+        let seen = wait_for(&engine, |e| {
+            matches!(e, EngineEvent::GameClosed { .. })
+                || matches!(e, EngineEvent::Status(s) if s.game.is_none())
+        });
+        assert!(matches!(seen, EngineEvent::Status(_)), "{seen:?}");
+        engine.shutdown();
     }
 
     #[test]
@@ -3784,5 +4416,592 @@ mod tests {
     fn dropping_the_handle_stops_the_engine() {
         let (engine, _) = spawn(Ports::default());
         drop(engine); // must not hang
+    }
+
+    #[test]
+    fn audio_restart_needed_only_skips_live_mic_mode_toggle() {
+        use zc_core::settings::AudioSettings;
+
+        let base = AudioSettings { mic: MicMode::AlwaysOn, ..AudioSettings::default() };
+        assert!(!audio_restart_needed(&base, &base));
+
+        let ptt = AudioSettings { mic: MicMode::PushToTalk, ..base.clone() };
+        assert!(!audio_restart_needed(&base, &ptt), "AlwaysOn <-> PushToTalk flips the gate live");
+
+        let off = AudioSettings { mic: MicMode::Off, ..base.clone() };
+        assert!(audio_restart_needed(&base, &off), "turning mic off restarts audio");
+
+        let bitrate = AudioSettings { bitrate_kbps: 128, ..base.clone() };
+        assert!(audio_restart_needed(&base, &bitrate));
+
+        let game_off = AudioSettings { game_audio: false, ..base.clone() };
+        assert!(audio_restart_needed(&base, &game_off));
+
+        let comp = AudioSettings { mic_compressor: false, ..base.clone() };
+        assert!(audio_restart_needed(&base, &comp));
+
+        let dev = AudioSettings { mic_device: Some("dev-1".into()), ..base.clone() };
+        assert!(audio_restart_needed(&base, &dev));
+
+        let mut gain = base.clone();
+        gain.mix_gain_db.mic = -6.0;
+        assert!(audio_restart_needed(&base, &gain));
+
+        let mut apps = base.clone();
+        apps.app_tracks[0].enabled = false;
+        assert!(audio_restart_needed(&base, &apps));
+    }
+
+    #[derive(Clone, Default)]
+    struct TrackedAudio {
+        track: Option<TrackId>,
+        starts: Arc<Mutex<Vec<u32>>>,
+        stops: Arc<AtomicUsize>,
+    }
+
+    impl AudioSource for TrackedAudio {
+        fn track(&self) -> TrackId {
+            self.track.unwrap_or(TrackId::GameAudio)
+        }
+        fn start(
+            &mut self,
+            config: &AudioStart,
+            _: SharedSink,
+            _: Emit<HealthEvent>,
+        ) -> Result<(), SourceError> {
+            self.starts.lock().unwrap().push(config.bitrate_bps);
+            Ok(())
+        }
+        fn stop(&mut self) {
+            self.stops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn changed_audio_settings_restart_running_audio_with_new_config() {
+        let mut settings = screen_settings();
+        settings.audio.mic = MicMode::AlwaysOn;
+        let game = TrackedAudio { track: Some(TrackId::GameAudio), ..TrackedAudio::default() };
+        let mic = TrackedAudio { track: Some(TrackId::Mic), ..TrackedAudio::default() };
+        let ports = Ports {
+            game_audio: Some(Box::new(game.clone())),
+            mic: Some(Box::new(mic.clone())),
+            ..Ports::default()
+        };
+        let (engine, _) = spawn_in(settings.clone(), ports);
+        wait_for(&engine, |e| matches!(e, EngineEvent::Status(s) if s.mic == MicState::Live));
+        assert_eq!(*game.starts.lock().unwrap(), [192_000]);
+        assert_eq!(*mic.starts.lock().unwrap(), [192_000]);
+
+        // Toggling AlwaysOn -> PushToTalk only flips the gate without restarting audio.
+        settings.audio.mic = MicMode::PushToTalk;
+        engine.send(Command::ApplySettings(Box::new(settings.clone()))).unwrap();
+        wait_for(&engine, |e| matches!(e, EngineEvent::Status(s) if s.mic == MicState::Muted));
+        assert_eq!(game.starts.lock().unwrap().len(), 1);
+        assert_eq!(mic.starts.lock().unwrap().len(), 1);
+
+        // Changing bitrate restarts running audio with the new bitrate.
+        settings.audio.bitrate_kbps = 128;
+        engine.send(Command::ApplySettings(Box::new(settings.clone()))).unwrap();
+        // Barrier: wait for status after ApplySettings.
+        wait_for(&engine, |e| matches!(e, EngineEvent::Status(_)));
+        assert_eq!(*game.starts.lock().unwrap(), [192_000, 128_000]);
+        assert_eq!(*mic.starts.lock().unwrap(), [192_000, 128_000]);
+
+        // Disabling game_audio stops it and does not restart it.
+        settings.audio.game_audio = false;
+        engine.send(Command::ApplySettings(Box::new(settings))).unwrap();
+        wait_for(&engine, |e| matches!(e, EngineEvent::Status(_)));
+        assert_eq!(game.starts.lock().unwrap().len(), 2, "game audio stayed stopped");
+        assert_eq!(mic.starts.lock().unwrap().len(), 3, "mic restarted");
+        assert_eq!(game.stops.load(Ordering::Relaxed), 2);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn rebuild_audio_runs_when_running_and_idle_and_preserves_game_pid() {
+        static REBUILDS: AtomicUsize = AtomicUsize::new(0);
+        static REBUILT_PIDS: Mutex<Vec<Option<u32>>> = Mutex::new(Vec::new());
+
+        #[derive(Clone)]
+        struct RebuiltGame;
+        impl AudioSource for RebuiltGame {
+            fn track(&self) -> TrackId {
+                TrackId::GameAudio
+            }
+            fn start(
+                &mut self,
+                _: &AudioStart,
+                _: SharedSink,
+                _: Emit<HealthEvent>,
+            ) -> Result<(), SourceError> {
+                Ok(())
+            }
+            fn stop(&mut self) {}
+            fn set_target_process(&mut self, pid: Option<u32>) {
+                REBUILT_PIDS.lock().unwrap().push(pid);
+            }
+        }
+
+        fn rebuild(_: &Settings) -> AudioPorts {
+            REBUILDS.fetch_add(1, Ordering::Relaxed);
+            AudioPorts { game_audio: Some(Box::new(RebuiltGame)), ..AudioPorts::default() }
+        }
+
+        // Idle Game mode (not capturing, audio not running): rebuild_audio still runs so the
+        // next game focus starts with the new audio settings.
+        let mut settings = Settings::default();
+        settings.profiles.games.iter_mut().for_each(|g| g.session_recording = false);
+        let input = FakeInput::default();
+        let ports = Ports {
+            input: Some(Box::new(input.clone())),
+            video: Some(Box::new(FakeVideo { fail: false, targets: Arc::default() })),
+            game_audio: Some(Box::new(FakeAudio::default())),
+            rebuild_audio: Some(rebuild),
+            ..Ports::default()
+        };
+        let (engine, _) = spawn_in(settings.clone(), ports);
+        wait_for(&engine, |e| matches!(e, EngineEvent::Status(_)));
+
+        settings.audio.bitrate_kbps = 128;
+        engine.send(Command::ApplySettings(Box::new(settings.clone()))).unwrap();
+        wait_for(&engine, |e| matches!(e, EngineEvent::Status(_)));
+        assert_eq!(REBUILDS.load(Ordering::Relaxed), 1, "rebuilt while idle");
+
+        // Now focus a profiled game so `tracked` is Some(42) and audio is running.
+        let emit = input.0.lock().unwrap().clone().expect("input started");
+        emit(OsEvent::Foreground { pid: 42, hwnd: 100, exe: CS2.into(), fullscreen: false });
+        wait_for_focus(&engine, CS2, true);
+
+        // Changing audio settings while running rebuilds again and re-applies pid 42.
+        settings.audio.bitrate_kbps = 256;
+        engine.send(Command::ApplySettings(Box::new(settings))).unwrap();
+        wait_for(&engine, |e| matches!(e, EngineEvent::Status(_)));
+        assert_eq!(REBUILDS.load(Ordering::Relaxed), 2, "rebuilt while running");
+        assert!(
+            REBUILT_PIDS.lock().unwrap().contains(&Some(42)),
+            "rebuilt game_audio got tracked game pid"
+        );
+        engine.shutdown();
+    }
+
+    #[test]
+    fn start_audio_calls_master_prepare_before_source_start() {
+        static EVENTS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+        struct OrderedSource(TrackId, &'static str);
+        impl AudioSource for OrderedSource {
+            fn track(&self) -> TrackId {
+                self.0
+            }
+            fn prepare(&mut self) {
+                EVENTS.lock().unwrap().push("master.prepare");
+            }
+            fn start(
+                &mut self,
+                _: &AudioStart,
+                _: SharedSink,
+                _: Emit<HealthEvent>,
+            ) -> Result<(), SourceError> {
+                EVENTS.lock().unwrap().push(self.1);
+                Ok(())
+            }
+            fn stop(&mut self) {}
+        }
+
+        let ports = Ports {
+            game_audio: Some(Box::new(OrderedSource(TrackId::GameAudio, "game.start"))),
+            master_audio: Some(Box::new(OrderedSource(TrackId::Master, "master.start"))),
+            ..Ports::default()
+        };
+        let (engine, _) = spawn_in(screen_settings(), ports);
+        wait_for(&engine, |e| matches!(e, EngineEvent::Status(_)));
+        let events = EVENTS.lock().unwrap().clone();
+        assert_eq!(events, vec!["master.prepare", "game.start", "master.start"]);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn watchdog_reinit_preserves_new_encoders_first_idr_gop() {
+        struct ReinitIdrVideo {
+            starts: usize,
+        }
+        impl VideoSource for ReinitIdrVideo {
+            fn start(
+                &mut self,
+                _: &VideoStart,
+                sink: SharedSink,
+                health: Emit<HealthEvent>,
+            ) -> Result<Codec, SourceError> {
+                self.starts += 1;
+                let mut stream = zc_core::testing::SyntheticStream::new();
+                if self.starts == 1 {
+                    // First start: push 1s of video, then inject an encoder fault.
+                    for p in stream.take_secs(1) {
+                        sink.push(p.view());
+                    }
+                    health(HealthEvent::EncoderFault { hresult: -1 });
+                } else {
+                    // Rebuilt encoder: immediately emit its first IDR GOP (1s) and KeyframeEmitted.
+                    let offset = Hns::from_secs(5);
+                    for mut p in stream.take_secs(1) {
+                        p.meta.pts += offset;
+                        sink.push(p.view());
+                    }
+                    health(HealthEvent::KeyframeEmitted);
+                }
+                Ok(Codec::Hevc)
+            }
+            fn format(&self) -> Option<TrackInfo> {
+                Some(TrackInfo {
+                    track: TrackId::Video,
+                    label: "Video".into(),
+                    kind: TrackKind::Video {
+                        codec: Codec::Hevc,
+                        width: 1920,
+                        height: 1080,
+                        fps: 60,
+                    },
+                    codec_private: Vec::new(),
+                })
+            }
+            fn stop(&mut self) {}
+            fn request_keyframe(&mut self) {}
+            fn screenshot(&mut self, _: &Path) -> Result<(), SourceError> {
+                Err(SourceError::Unsupported("none".into()))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("zeroclip-reinit-idr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut settings = screen_settings();
+        settings.recording.output_dir = Some(dir.clone());
+        let ports =
+            Ports { video: Some(Box::new(ReinitIdrVideo { starts: 0 })), ..Ports::default() };
+        let (engine, _) = spawn_in(settings, ports);
+
+        // Wait until recovery finishes (back in Running after Resuming).
+        let mut saw_resuming = false;
+        loop {
+            match engine.wait_event(TIMEOUT).expect("watchdog recovery event") {
+                EngineEvent::Status(s) if s.watchdog == WatchdogState::Resuming => {
+                    saw_resuming = true;
+                }
+                EngineEvent::Status(s)
+                    if saw_resuming && s.watchdog == WatchdogState::Running && s.capturing =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        // The new encoder's first IDR GOP pushed during `reinit` must still be in the DVR buffer.
+        engine.send(Command::SaveClip).unwrap();
+        let event = wait_for(&engine, |e| matches!(e, EngineEvent::ClipSaved { .. }));
+        let EngineEvent::ClipSaved { path, duration, .. } = event else { unreachable!() };
+        assert!(path.is_file());
+        assert!(duration > Hns::ZERO, "first IDR GOP was preserved: {duration:?}");
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Video source that counts starts and stops so grace-period tests can prove zero teardown.
+    struct CountingVideo {
+        targets: Arc<Mutex<Vec<CaptureTarget>>>,
+        stops: Arc<AtomicUsize>,
+    }
+
+    impl VideoSource for CountingVideo {
+        fn start(
+            &mut self,
+            config: &VideoStart,
+            _: SharedSink,
+            _: Emit<HealthEvent>,
+        ) -> Result<Codec, SourceError> {
+            self.targets.lock().unwrap().push(config.target);
+            Ok(Codec::Hevc)
+        }
+        fn format(&self) -> Option<TrackInfo> {
+            Some(TrackInfo {
+                track: TrackId::Video,
+                label: "Video".into(),
+                kind: TrackKind::Video { codec: Codec::Hevc, width: 1920, height: 1080, fps: 60 },
+                codec_private: Vec::new(),
+            })
+        }
+        fn stop(&mut self) {
+            self.stops.fetch_add(1, Ordering::SeqCst);
+        }
+        fn request_keyframe(&mut self) {}
+        fn screenshot(&mut self, path: &Path) -> Result<(), SourceError> {
+            std::fs::write(path, b"png").map_err(|e| SourceError::Other(e.to_string()))
+        }
+    }
+
+    #[test]
+    fn quick_alt_tab_and_transient_overlays_cause_zero_teardown() {
+        let targets = Arc::new(Mutex::new(Vec::new()));
+        let stops = Arc::new(AtomicUsize::new(0));
+        let input = SyntheticInput::default();
+        let ports = Ports {
+            input: Some(Box::new(input.clone())),
+            video: Some(Box::new(CountingVideo {
+                targets: Arc::clone(&targets),
+                stops: Arc::clone(&stops),
+            })),
+            ..Ports::default()
+        };
+        let mut settings = Settings::default();
+        settings.profiles.games.iter_mut().for_each(|g| g.session_recording = false);
+        let (engine, _) = spawn_in(settings, ports);
+        wait_for(&engine, |e| matches!(e, EngineEvent::Status(_)));
+
+        focus_app(&engine, &input, 42, 100, CS2, false);
+        assert_eq!(targets.lock().unwrap().len(), 1);
+
+        // Transient overlays never trigger pause grace or pollute status.
+        for overlay in
+            [r"C:\Windows\SystemApps\SearchHost.exe", "GameBar.exe", "NVIDIA Overlay.exe"]
+        {
+            focus_app(&engine, &input, 90, 910, overlay, false);
+        }
+        // Quick alt-tab to Discord and back before PAUSE_GRACE (2s) elapses.
+        focus_app(&engine, &input, 7, 900, DISCORD, false);
+        std::thread::sleep(Duration::from_millis(200));
+        focus_app(&engine, &input, 42, 100, CS2, false);
+
+        // Wait past PAUSE_GRACE to prove the pending pause was cancelled.
+        std::thread::sleep(Duration::from_millis(2100));
+        assert_eq!(stops.load(Ordering::SeqCst), 0, "no teardown on quick alt-tab or overlays");
+        assert_eq!(targets.lock().unwrap().len(), 1, "capture stayed on the same pipeline");
+
+        // Actual process exit still stops capture immediately.
+        input.inject(OsEvent::ProcessExited { pid: 42, exit_code: 0 });
+        wait_for(
+            &engine,
+            |e| matches!(e, EngineEvent::Status(s) if !s.capturing && s.game.is_none()),
+        );
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn switching_to_an_unprofiled_fullscreen_game_captures_its_window() {
+        let targets = Arc::new(Mutex::new(Vec::new()));
+        let input = SyntheticInput::default();
+        let ports = Ports {
+            input: Some(Box::new(input.clone())),
+            video: Some(Box::new(FakeVideo { fail: false, targets: Arc::clone(&targets) })),
+            ..Ports::default()
+        };
+        let mut settings = Settings::default();
+        settings.profiles.games.iter_mut().for_each(|g| g.session_recording = false);
+        let (engine, _) = spawn_in(settings, ports);
+        wait_for(&engine, |e| matches!(e, EngineEvent::Status(_)));
+
+        focus_app(&engine, &input, 42, 100, CS2, false);
+        input.inject(OsEvent::Foreground {
+            pid: 55,
+            hwnd: 500,
+            exe: WINDOWED.into(),
+            fullscreen: true,
+        });
+        wait_for(&engine, |e| matches!(e, EngineEvent::FocusPrompt { .. }));
+
+        engine.send(Command::FocusChoice(FocusChoice::Switch)).unwrap();
+        let EngineEvent::ProfileApplied { exe, window, .. } =
+            wait_for(&engine, |e| matches!(e, EngineEvent::ProfileApplied { .. }))
+        else {
+            unreachable!()
+        };
+        assert_eq!(exe, "Windowed.exe");
+        assert_eq!(window, Hns::from_secs(60), "falls back to profiles.default");
+        wait_for(&engine, |e| {
+            matches!(
+                e,
+                EngineEvent::Status(s)
+                    if s.capturing && s.game.as_deref() == Some("Windowed.exe")
+            )
+        });
+        assert_eq!(
+            *targets.lock().unwrap(),
+            [CaptureTarget::Window(100), CaptureTarget::Window(500)]
+        );
+        engine.shutdown();
+    }
+
+    #[test]
+    fn game_mode_auto_tracks_store_and_fullscreen_games_after_debounce() {
+        let targets = Arc::new(Mutex::new(Vec::new()));
+        let input = SyntheticInput::default();
+        let ports = Ports {
+            input: Some(Box::new(input.clone())),
+            video: Some(Box::new(FakeVideo { fail: false, targets: Arc::clone(&targets) })),
+            ..Ports::default()
+        };
+        let mut settings = Settings::default();
+        settings.profiles.games.clear();
+        let (engine, _) = spawn_in(settings, ports);
+        wait_for(&engine, |e| matches!(e, EngineEvent::Status(_)));
+
+        // Non-game fullscreen tools and excluded utilities under store paths never auto-track.
+        focus_app(&engine, &input, 10, 101, r"C:\Program Files\Google\Chrome\chrome.exe", true);
+        focus_app(
+            &engine,
+            &input,
+            11,
+            102,
+            r"E:\SteamLibrary\steamapps\common\Lossless Scaling\LosslessScaling.exe",
+            false,
+        );
+        // Transient splash that loses focus before 1.5 s never auto-tracks.
+        focus_app(&engine, &input, 12, 103, r"D:\MyGames\Splash.exe", true);
+        focus_app(&engine, &input, 13, 104, DISCORD, false);
+        std::thread::sleep(Duration::from_millis(1700));
+        assert!(targets.lock().unwrap().is_empty(), "splash and utilities must not start capture");
+
+        // Windowed Steam library game auto-tracks after ~1.5 s debounce using profiles.default.
+        const DEADLOCK: &str = r"E:\SteamLibrary\steamapps\common\Deadlock\deadlock.exe";
+        focus_app(&engine, &input, 88, 800, DEADLOCK, false);
+        let EngineEvent::ProfileApplied { exe, .. } =
+            wait_for(&engine, |e| matches!(e, EngineEvent::ProfileApplied { .. }))
+        else {
+            unreachable!()
+        };
+        assert_eq!(exe, "deadlock.exe");
+        let EngineEvent::Status(status) = wait_for(&engine, |e| {
+            matches!(
+                e,
+                EngineEvent::Status(s) if s.capturing && s.game.as_deref() == Some("deadlock.exe")
+            )
+        }) else {
+            unreachable!()
+        };
+        assert_eq!(status.recent_games, ["deadlock.exe"]);
+        assert_eq!(*targets.lock().unwrap(), [CaptureTarget::Window(800)]);
+        engine.shutdown();
+    }
+
+    struct ScreenshotableSynthetic(SyntheticVideoSource);
+
+    impl VideoSource for ScreenshotableSynthetic {
+        fn start(
+            &mut self,
+            config: &VideoStart,
+            sink: SharedSink,
+            health: Emit<HealthEvent>,
+        ) -> Result<Codec, SourceError> {
+            self.0.start(config, sink, health)
+        }
+        fn format(&self) -> Option<TrackInfo> {
+            self.0.format()
+        }
+        fn stop(&mut self) {
+            self.0.stop();
+        }
+        fn request_keyframe(&mut self) {
+            self.0.request_keyframe();
+        }
+        fn screenshot(&mut self, path: &Path) -> Result<(), SourceError> {
+            std::fs::write(path, b"png").map_err(|e| SourceError::Other(e.to_string()))
+        }
+    }
+
+    #[test]
+    fn per_game_media_dir_and_events_keep_the_game_even_after_exit() {
+        let dir = std::env::temp_dir().join(format!("zeroclip-per-game-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut settings = Settings::default();
+        settings.recording.output_dir = Some(dir.clone());
+        settings.recording.layout = StorageLayout::PerGame;
+        settings
+            .profiles
+            .games
+            .iter_mut()
+            .filter(|g| g.exe == "cs2.exe")
+            .for_each(|g| g.session_recording = true);
+        let input = SyntheticInput::default();
+        let ports = Ports {
+            video: Some(Box::new(ScreenshotableSynthetic(
+                SyntheticVideoSource::new().realtime(true),
+            ))),
+            input: Some(Box::new(input.clone())),
+            ..Ports::default()
+        };
+        let (engine, _) = spawn_in(settings, ports);
+        wait_for(&engine, |e| matches!(e, EngineEvent::Status(_)));
+
+        // Focus cs2, then alt-tab to WindowsTerminal during grace.
+        input.inject(OsEvent::Foreground {
+            pid: 42,
+            hwnd: 100,
+            exe: CS2.into(),
+            fullscreen: false,
+        });
+        let EngineEvent::RecordingStarted { path: rec_start } =
+            wait_for(&engine, |e| matches!(e, EngineEvent::RecordingStarted { .. }))
+        else {
+            unreachable!()
+        };
+        assert!(
+            rec_start.starts_with(dir.join("cs2").join("Recordings")),
+            "session recording went to {}",
+            rec_start.display()
+        );
+
+        wait_for(&engine, |e| matches!(e, EngineEvent::Status(s) if s.buffered > Hns::ZERO));
+        // Alt-tab to WindowsTerminal before saving clip & screenshot (still within 2s grace).
+        focus_app(&engine, &input, 77, 700, r"C:\Windows\System32\WindowsTerminal.exe", false);
+
+        engine.send(Command::Screenshot).unwrap();
+        let EngineEvent::ScreenshotSaved { path: shot_path } =
+            wait_for(&engine, |e| matches!(e, EngineEvent::ScreenshotSaved { .. }))
+        else {
+            unreachable!()
+        };
+        assert!(
+            shot_path.starts_with(dir.join("cs2").join("Screenshots")),
+            "screenshot went to {}",
+            shot_path.display()
+        );
+
+        engine.send(Command::SaveClip).unwrap();
+        let EngineEvent::ClipSaved { path: clip_path, game: clip_game, .. } =
+            wait_for(&engine, |e| matches!(e, EngineEvent::ClipSaved { .. }))
+        else {
+            unreachable!()
+        };
+        assert!(
+            clip_path.starts_with(dir.join("cs2").join("Clips")),
+            "clip went to {}",
+            clip_path.display()
+        );
+        assert_eq!(clip_game.as_deref(), Some("cs2.exe"));
+
+        // Unexpected exit triggers crash rescue in cs2/Clips and stops session recording with game tag.
+        input.inject(OsEvent::ProcessExited { pid: 42, exit_code: 1 });
+        let mut rec_game = None;
+        let mut rescue_path = None;
+        while rec_game.is_none() || rescue_path.is_none() {
+            match engine.wait_event(TIMEOUT).expect("recording stopped and rescue ready") {
+                EngineEvent::RecordingStopped { game, .. } => rec_game = Some(game),
+                EngineEvent::RecoveryReady { path, game, .. } => {
+                    assert_eq!(game, "cs2.exe");
+                    rescue_path = Some(path);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(rec_game.flatten().as_deref(), Some("cs2.exe"));
+        let rescue_path = rescue_path.unwrap();
+        assert!(
+            rescue_path.starts_with(dir.join("cs2").join("Clips")),
+            "rescue went to {}",
+            rescue_path.display()
+        );
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

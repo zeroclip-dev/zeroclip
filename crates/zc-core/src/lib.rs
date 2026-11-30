@@ -15,6 +15,7 @@
 //! | [`watchdog`] | the encoder watchdog state machine |
 //! | [`profile`] | per-game profiles and RAM clamping |
 //! | [`focus_prompt`] | what a focus change means while a game is tracked |
+//! | [`game_exit`] | what the tracked game's exit means for the DVR buffer |
 //! | [`hotkey`] | keys, chords and the chord matcher |
 //! | [`backoff`] | retry schedule for HDCP-protected content |
 //! | [`dsp`] | the mic dynamics compressor |
@@ -33,6 +34,8 @@ pub mod dsp;
 pub mod dvr;
 pub mod focus_prompt;
 pub mod fs_name;
+pub mod game_exit;
+pub mod game_name;
 pub mod game_tag;
 pub mod hotkey;
 pub mod media;

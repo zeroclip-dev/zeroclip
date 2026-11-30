@@ -29,10 +29,10 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use windows::Win32::Media::Audio::{
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioClient,
-    IAudioClock, IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX,
-    eConsole, eRender,
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioClient, IAudioClock, IAudioRenderClient,
+    IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, eConsole, eRender,
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use zc_core::Hns;
@@ -57,6 +57,20 @@ const FORMAT_IEEE_FLOAT: u16 = 3;
 const MAX_EXTRAPOLATION: Hns = Hns::from_millis(100);
 /// How long a blocked write waits before it re-checks for a close.
 const POLL: Duration = Duration::from_millis(20);
+/// Attempts to reopen the default output endpoint after a device switch/unplug (15 × 200 ms = 3 s).
+const REOPEN_ATTEMPTS: u32 = 15;
+const REOPEN_DELAY: Duration = Duration::from_millis(200);
+
+/// Whether a WASAPI render error represents a device change or unplug that can recover by
+/// reopening the default output endpoint.
+fn is_recoverable_device_error(err: &SourceError) -> bool {
+    matches!(err, SourceError::Platform { code, .. } if *code == AUDCLNT_E_DEVICE_INVALIDATED.0)
+}
+
+/// Advances the audible position monotonically across device reopens and silence padding.
+fn next_audible(base: Hns, device: Hns, silence: Hns, prev: Hns) -> Hns {
+    prev.max(base + (device - silence).max(Hns::ZERO))
+}
 
 /// `frames` at `rate` Hz as [`Hns`].
 fn frames_to_hns(frames: u64, rate: u32) -> Hns {
@@ -338,51 +352,105 @@ fn open() -> Result<Render, SourceError> {
     }
 }
 
-/// The render thread: open, wait for pre-roll, then feed the device on every event.
+/// The render thread: open, wait for pre-roll, then feed the device on every event, recovering
+/// if the default output endpoint is unplugged or switched mid-playback.
 fn run(shared: &Shared) -> Result<(), SourceError> {
     let _apartment = Apartment::multithreaded()?;
-    let r = open()?;
+    let mut r = open()?;
     let _mmcss = Mmcss::join();
-    // Wait for a little audio (or the end of the stream) so the device starts with data.
+    let mut base_audible = Hns::ZERO;
+    let mut audible = Hns::ZERO;
+    let mut ever_started = false;
+
     loop {
-        if shared.stop.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        {
-            let q = shared.queue();
-            if q.len >= PREROLL_FRAMES * PCM_CHANNELS || q.finished {
-                break;
+        // Wait for a little audio (or the end of the stream) so the device starts with data.
+        loop {
+            if shared.stop.load(Ordering::Acquire) {
+                return Ok(());
             }
+            {
+                let q = shared.queue();
+                if q.len >= PREROLL_FRAMES * PCM_CHANNELS || q.finished {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
-        std::thread::sleep(Duration::from_millis(5));
+
+        match run_device(&r, shared, base_audible, &mut audible, &mut ever_started) {
+            Ok(()) => return Ok(()),
+            Err(e) if is_recoverable_device_error(&e) => {
+                // SAFETY: plain COM call; nothing to do if the invalidated client fails to stop.
+                let _ = unsafe { r.client.Stop() };
+                drop(r);
+                base_audible = audible;
+                tracing::info!(%e, "preview audio output device changed; reopening");
+                match reopen_render(shared)? {
+                    Some(next) => r = next,
+                    None => return Ok(()),
+                }
+            }
+            Err(e) => return Err(e),
+        }
     }
+}
+
+/// Runs one opened render stream until stop is requested or the device fails.
+fn run_device(
+    r: &Render,
+    shared: &Shared,
+    base_audible: Hns,
+    audible: &mut Hns,
+    ever_started: &mut bool,
+) -> Result<(), SourceError> {
     let mut silence_frames = 0u64;
-    fill(&r, shared, &mut silence_frames)?;
+    fill(r, shared, &mut silence_frames)?;
     // SAFETY: plain COM call on a fully initialised client.
     unsafe { r.client.Start() }.context("IAudioClient::Start")?;
     let clock_rate = i64::try_from(r.clock_rate).unwrap_or(i64::MAX);
-    let mut audible = Hns::ZERO;
     while !shared.stop.load(Ordering::Acquire) {
         r.event.wait(20);
-        fill(&r, shared, &mut silence_frames)?;
+        fill(r, shared, &mut silence_frames)?;
         let (mut position, mut qpc) = (0u64, 0u64);
         // SAFETY: valid out-parameters for the call.
         unsafe { r.clock.GetPosition(&mut position, Some(&mut qpc)) }.context("GetPosition")?;
         let device =
             zc_win::clock::ticks_to_hns(i64::try_from(position).unwrap_or(i64::MAX), clock_rate);
-        // The clock never steps back, even when silence is inserted ahead of the position.
-        audible = audible.max((device - frames_to_hns(silence_frames, PCM_RATE)).max(Hns::ZERO));
+        let silence = frames_to_hns(silence_frames, PCM_RATE);
+        *audible = next_audible(base_audible, device, silence, *audible);
+        if position > 0 {
+            *ever_started = true;
+        }
         // u64QPCPosition is already in 100 ns units; fall back to now if it isn't given.
         let at = match i64::try_from(qpc) {
             Ok(q) if q > 0 => Hns(q),
             _ => zc_win::clock::now(),
         };
         *shared.reading.lock().unwrap_or_else(PoisonError::into_inner) =
-            Reading { started: position > 0, audible, at };
+            Reading { started: *ever_started || position > 0, audible: *audible, at };
     }
     // SAFETY: plain COM call; nothing to do if it fails.
     let _ = unsafe { r.client.Stop() };
     Ok(())
+}
+
+/// Retries `open()` with backoff after a device invalidation, returning `Ok(None)` if `stop` is set.
+fn reopen_render(shared: &Shared) -> Result<Option<Render>, SourceError> {
+    let mut last_err = None;
+    for _ in 0..REOPEN_ATTEMPTS {
+        if shared.stop.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        std::thread::sleep(REOPEN_DELAY);
+        if shared.stop.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        match open() {
+            Ok(r) => return Ok(Some(r)),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| SourceError::Other("audio output device unavailable".into())))
 }
 
 /// Moves queued PCM into the device buffer. If the device is about to run dry, pads silence up
@@ -469,5 +537,44 @@ mod tests {
         assert!(blocked.join().expect("writer thread"));
         shared.close();
         assert!(!writer.write(&[0.0; 2]));
+    }
+
+    #[test]
+    fn is_recoverable_device_error_matches_device_invalidated_only() {
+        let invalidated = SourceError::Platform {
+            context: "GetPosition".into(),
+            code: AUDCLNT_E_DEVICE_INVALIDATED.0,
+            message: "device invalidated".into(),
+        };
+        assert!(is_recoverable_device_error(&invalidated));
+
+        let other_platform = SourceError::Platform {
+            context: "GetPosition".into(),
+            code: -1,
+            message: "other".into(),
+        };
+        assert!(!is_recoverable_device_error(&other_platform));
+        assert!(!is_recoverable_device_error(&SourceError::Unsupported("none".into())));
+        assert!(!is_recoverable_device_error(&SourceError::Other("err".into())));
+    }
+
+    #[test]
+    fn next_audible_is_monotonic_across_reopens_and_silence() {
+        let ms = Hns::from_millis;
+        // First device plays 500 ms with 50 ms of silence -> 450 ms audible.
+        let a1 = next_audible(Hns::ZERO, ms(500), ms(50), Hns::ZERO);
+        assert_eq!(a1, ms(450));
+
+        // Additional silence on the first device never pulls the clock backwards.
+        let a2 = next_audible(Hns::ZERO, ms(520), ms(100), a1);
+        assert_eq!(a2, ms(450));
+
+        // Device switches: base_audible = a2 (450 ms), new device starts at 0 with 20 ms silence.
+        let a3 = next_audible(a2, ms(0), ms(20), a2);
+        assert_eq!(a3, ms(450));
+
+        // New device plays past its initial silence padding -> clock advances smoothly from 450 ms.
+        let a4 = next_audible(a2, ms(120), ms(20), a3);
+        assert_eq!(a4, ms(550));
     }
 }

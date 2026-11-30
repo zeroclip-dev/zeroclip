@@ -23,22 +23,26 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW,
-    CreateSolidBrush, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, Ellipse, FillRect,
-    GdiFlush, GetDC, HBITMAP, HDC, HGDIOBJ, OUT_DEFAULT_PRECIS, ReleaseDC, SelectObject, SetBkMode,
-    SetTextColor, TRANSPARENT,
+    AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
+    BLENDFUNCTION, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW,
+    DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
+    DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, GdiFlush, GetDC, GetMonitorInfoW,
+    HBITMAP, HDC, HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    OUT_DEFAULT_PRECIS, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::GetDpiForSystem;
+use windows::Win32::UI::HiDpi::{
+    GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow, MDT_EFFECTIVE_DPI,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GWL_EXSTYLE, GetMessageW, GetWindowLongPtrW,
-    HWND_TOPMOST, KillTimer, MSG, PostMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow,
-    WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_LBUTTONDOWN, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GWL_EXSTYLE, GetForegroundWindow,
+    GetMessageW, GetWindowLongPtrW, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, KillTimer,
+    MA_NOACTIVATE, MSG, PostMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetTimer, SetWindowDisplayAffinity,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow,
+    WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_TIMER,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_POPUP,
 };
 use windows::core::w;
 
@@ -51,6 +55,8 @@ const MARGIN: f32 = 24.0;
 const ALERT_W: f32 = 360.0;
 const ALERT_H: f32 = 92.0;
 const CLOSE_SIZE: f32 = 36.0;
+/// Subtle vertical settle-in travel in logical pixels when enter motion is enabled.
+const SETTLE_PX: f32 = 6.0;
 
 const WM_SHOW: u32 = WM_APP + 1;
 const TICK: usize = 1;
@@ -94,10 +100,25 @@ static WINDOW: OnceLock<Result<isize, String>> = OnceLock::new();
 /// The window couldn't be made, or couldn't be excluded from capture. Nothing is shown then.
 pub fn show(toast: Toast) -> Result<(), String> {
     let hwnd = WINDOW.get_or_init(spawn_window).as_ref().map_err(Clone::clone)?;
-    *PENDING.lock().map_err(|e| e.to_string())? = Some(toast);
+    let queued = {
+        let mut guard = PENDING.lock().map_err(|e| e.to_string())?;
+        enqueue_toast(&mut guard, toast)
+    };
+    if !queued {
+        return Ok(());
+    }
     // SAFETY: the window belongs to a thread that runs for the life of the process.
     unsafe { PostMessageW(Some(HWND(*hwnd as *mut c_void)), WM_SHOW, WPARAM(0), LPARAM(0)) }
         .map_err(|e| e.to_string())
+}
+
+/// Inserts `toast` into `slot`, except a non-alert toast never clobbers a pending alert.
+fn enqueue_toast(slot: &mut Option<Toast>, toast: Toast) -> bool {
+    if !toast.alert && slot.as_ref().is_some_and(|pending| pending.alert) {
+        return false;
+    }
+    *slot = Some(toast);
+    true
 }
 
 /// The overlay window, if it has been made. Other Win32 helpers use it as an owner window.
@@ -174,6 +195,7 @@ struct Live {
     old: HGDIOBJ,
     size: SIZE,
     at: POINT,
+    scale: f32,
     started: Instant,
     hold: Duration,
     fade: Duration,
@@ -194,21 +216,9 @@ impl Live {
         }
     }
 
-    /// 0..=255 for how long the card has been up: in, hold, out. `None` once it is over.
-    fn alpha(&self) -> Option<u8> {
-        let (e, f) = (self.started.elapsed(), self.fade);
-        let total = f * 2 + self.hold;
-        if e >= total {
-            return None;
-        }
-        let level = if e < f {
-            e.as_secs_f32() / f.as_secs_f32()
-        } else if e < f + self.hold {
-            1.0
-        } else {
-            (total - e).as_secs_f32() / f.as_secs_f32()
-        };
-        Some((level.clamp(0.0, 1.0) * 255.0).round() as u8)
+    /// `(alpha, y_offset_frac)` for how long the card has been up: in, hold, out. `None` once over.
+    fn frame(&self) -> Option<(u8, f32)> {
+        animation_frame(self.started.elapsed(), self.hold, self.fade)
     }
 }
 
@@ -216,16 +226,219 @@ thread_local! {
     static LIVE: RefCell<Option<Live>> = const { RefCell::new(None) };
 }
 
+/// Computes `(alpha, y_offset_frac)` for the toast animation at `elapsed`, or `None` once done.
+///
+/// Enter uses cubic ease-out (`1 - (1 - t)^3`) with a `1.0 -> 0.0` vertical settle-in fraction;
+/// exit uses a snappy quadratic fade-out (`(1 - t)^2`). Reduced motion (`fade == Duration::ZERO`)
+/// and zero-duration edge cases are handled without division by zero.
+fn animation_frame(elapsed: Duration, hold: Duration, fade: Duration) -> Option<(u8, f32)> {
+    let total = hold.saturating_add(fade.saturating_mul(2));
+    if elapsed >= total {
+        return None;
+    }
+    if fade.is_zero() {
+        return Some((255, 0.0));
+    }
+    let f = fade.as_secs_f32();
+    if elapsed < fade {
+        let t = (elapsed.as_secs_f32() / f).clamp(0.0, 1.0);
+        let ease = 1.0 - (1.0 - t).powi(3);
+        let alpha = (ease * 255.0).round().clamp(0.0, 255.0) as u8;
+        Some((alpha, 1.0 - ease))
+    } else if elapsed < fade.saturating_add(hold) {
+        Some((255, 0.0))
+    } else {
+        let rem = ((total - elapsed).as_secs_f32() / f).clamp(0.0, 1.0);
+        let alpha = (rem * rem * 255.0).round().clamp(0.0, 255.0) as u8;
+        Some((alpha, 0.0))
+    }
+}
+
+/// Computes the top-left screen coordinates of the toast card on a monitor at
+/// `(monitor_left, monitor_top)` with logical `margin` and DPI `scale`.
+fn toast_origin(monitor_left: i32, monitor_top: i32, margin: f32, scale: f32) -> (i32, i32) {
+    let offset = (margin * scale).round() as i32;
+    (monitor_left + offset, monitor_top + offset)
+}
+
+fn decode_lparam_point(lp: LPARAM) -> (i32, i32) {
+    ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32)
+}
+
+fn point_in_rect(x: i32, y: i32, rect: RECT) -> bool {
+    x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
+}
+
+fn hit_test_close(screen_x: i32, screen_y: i32, card_origin: POINT, close: Option<RECT>) -> bool {
+    let Some(rect) = close else { return false };
+    point_in_rect(screen_x - card_origin.x, screen_y - card_origin.y, rect)
+}
+
 fn colorref(rgb: u32) -> COLORREF {
     COLORREF(((rgb & 0xFF) << 16) | (rgb & 0xFF00) | ((rgb >> 16) & 0xFF))
 }
 
+fn unpack_rgb(rgb: u32) -> (u8, u8, u8) {
+    (((rgb >> 16) & 0xFF) as u8, ((rgb >> 8) & 0xFF) as u8, (rgb & 0xFF) as u8)
+}
+
+fn pack_bgra(a: u8, r: u8, g: u8, b: u8) -> u32 {
+    ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+}
+
+/// Linearly blends `fg` (`0xRRGGBB`) over `bg` (`0xRRGGBB`) by `t` in `0.0..=1.0`.
+fn blend_rgb(bg: u32, fg: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    let (br, bg_c, bb) = unpack_rgb(bg);
+    let (fr, fg_c, fb) = unpack_rgb(fg);
+    let r = (br as f32 * inv + fr as f32 * t).round().clamp(0.0, 255.0) as u8;
+    let g = (bg_c as f32 * inv + fg_c as f32 * t).round().clamp(0.0, 255.0) as u8;
+    let b = (bb as f32 * inv + fb as f32 * t).round().clamp(0.0, 255.0) as u8;
+    pack_bgra(0, r, g, b)
+}
+
+/// Premultiplies `rgb` by `alpha` (`0.0..=1.0`) into `0xAARRGGBB` for `ULW_ALPHA`.
+fn premultiply_bgra(rgb: u32, alpha: f32) -> u32 {
+    let cov = alpha.clamp(0.0, 1.0);
+    let (r, g, b) = unpack_rgb(rgb);
+    let a = (cov * 255.0).round().clamp(0.0, 255.0) as u8;
+    let pr = (r as f32 * cov).round().clamp(0.0, 255.0) as u8;
+    let pg = (g as f32 * cov).round().clamp(0.0, 255.0) as u8;
+    let pb = (b as f32 * cov).round().clamp(0.0, 255.0) as u8;
+    pack_bgra(a, pr, pg, pb)
+}
+
+/// Exact signed distance from `(fx, fy)` to the rounded box `[0, w] x [0, h]` with radius `r`.
+/// Negative inside, zero on the boundary, positive outside.
+fn sdf_rounded_box(fx: f32, fy: f32, w: f32, h: f32, r: f32) -> f32 {
+    let hx = w * 0.5;
+    let hy = h * 0.5;
+    let r = r.clamp(0.0, hx.min(hy));
+    let qx = (fx - hx).abs() - (hx - r);
+    let qy = (fy - hy).abs() - (hy - r);
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+}
+
+/// Anti-aliased coverage (`0.0..=1.0`) of a circle centered at `(cx, cy)` with `radius`.
+fn sdf_circle_coverage(fx: f32, fy: f32, cx: f32, cy: f32, radius: f32) -> f32 {
+    if radius <= 0.0 {
+        return 0.0;
+    }
+    let d = (fx - cx).hypot(fy - cy) - radius;
+    (0.5 - d).clamp(0.0, 1.0)
+}
+
+/// Paints an anti-aliased SDF circle of `diameter` at `(dx, dy)` onto a solid `bg` pixel buffer.
+#[allow(clippy::too_many_arguments)]
+fn paint_sdf_circle(
+    pixels: &mut [u32],
+    w: i32,
+    h: i32,
+    dx: i32,
+    dy: i32,
+    diameter: i32,
+    fg: u32,
+    bg: u32,
+) {
+    if diameter <= 0 || w <= 0 || h <= 0 {
+        return;
+    }
+    let radius = diameter as f32 * 0.5;
+    let cx = dx as f32 + radius;
+    let cy = dy as f32 + radius;
+    let x0 = (dx - 1).max(0);
+    let y0 = (dy - 1).max(0);
+    let x1 = (dx + diameter + 2).min(w);
+    let y1 = (dy + diameter + 2).min(h);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let cov = sdf_circle_coverage(x as f32 + 0.5, y as f32 + 0.5, cx, cy, radius);
+            if cov > 0.0 {
+                pixels[(y * w + x) as usize] = blend_rgb(bg, fg, cov);
+            }
+        }
+    }
+}
+
+/// Applies the rounded-box SDF outer alpha, seamless 1 logical-px border ring around all edges
+/// and corners, subtle 1 px top inner highlight, and premultiplied alpha to `pixels`.
+fn finish_card_pixels(pixels: &mut [u32], w: i32, h: i32, scale: f32, border: u32) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let fw = w as f32;
+    let fh = h as f32;
+    let r = RADIUS * scale;
+    let border_w = (1.0 * scale).max(1.0);
+    let highlight_start = border_w;
+    let highlight_end = border_w + (1.0 * scale).max(1.0);
+
+    for y in 0..h {
+        let y_lo = y as f32;
+        let y_hi = y_lo + 1.0;
+        let top_overlap = (y_hi.min(highlight_end) - y_lo.max(highlight_start)).clamp(0.0, 1.0);
+        let fy = y_lo + 0.5;
+        for x in 0..w {
+            let fx = x as f32 + 0.5;
+            let d = sdf_rounded_box(fx, fy, fw, fh, r);
+            let outer_cov = (0.5 - d).clamp(0.0, 1.0);
+            let inner_cov = (-border_w - d + 0.5).clamp(0.0, 1.0);
+            let p = &mut pixels[(y * w + x) as usize];
+            let lit = if top_overlap > 0.0 && inner_cov > 0.0 {
+                blend_rgb(*p, 0xFFFFFF, 0.06 * top_overlap * inner_cov)
+            } else {
+                *p
+            };
+            let bordered = blend_rgb(lit, border, 1.0 - inner_cov);
+            *p = premultiply_bgra(bordered, outer_cov);
+        }
+    }
+}
+
+struct TargetMonitor {
+    origin: POINT,
+    scale: f32,
+}
+
+/// Finds the monitor holding the foreground window and reads its effective DPI and origin.
+fn foreground_monitor_target() -> TargetMonitor {
+    // SAFETY: queries the foreground window, its nearest monitor, that monitor's bounds, and
+    // its effective DPI; all out-pointers live on the stack for the duration of each call.
+    unsafe {
+        let fg = GetForegroundWindow();
+        let monitor = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        let mut info =
+            MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let (left, top) = if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            (info.rcMonitor.left, info.rcMonitor.top)
+        } else {
+            (0, 0)
+        };
+        let mut dpi_x = 0u32;
+        let mut dpi_y = 0u32;
+        let dpi = if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
+            && dpi_x > 0
+        {
+            dpi_x
+        } else {
+            let win_dpi = if !fg.0.is_null() { GetDpiForWindow(fg) } else { 0 };
+            if win_dpi > 0 { win_dpi } else { GetDpiForSystem() }
+        };
+        let scale = (dpi as f32 / 96.0).max(1.0);
+        let (x, y) = toast_origin(left, top, MARGIN, scale);
+        TargetMonitor { origin: POINT { x, y }, scale }
+    }
+}
+
 /// Draws the card into a new bitmap.
-fn render(toast: &Toast, scale: f32) -> Option<Live> {
+fn render(toast: &Toast, target: TargetMonitor) -> Option<Live> {
+    let scale = target.scale;
     let (cw, ch) = if toast.alert { (ALERT_W, ALERT_H) } else { (CARD_W, CARD_H) };
     let (w, h) = ((cw * scale).round() as i32, (ch * scale).round() as i32);
     // SAFETY: GDI calls on handles made here; the bitmap's pixels are read and written only
-    // between `CreateDIBSection` and `DeleteObject`, within its `w * h` size.
+    // between `CreateDIBSection` and `DeleteObject`, within its `w * h` size, and flushed before
+    // and after GDI text rendering so no Rust slice aliases GDI calls.
     unsafe {
         let screen = GetDC(None);
         let dc = CreateCompatibleDC(Some(screen));
@@ -249,23 +462,15 @@ fn render(toast: &Toast, scale: f32) -> Option<Live> {
             return None;
         };
         let old = SelectObject(dc, bitmap.into());
+        let _ = GdiFlush();
 
-        let fill = |r: RECT, rgb: u32| {
-            let brush = CreateSolidBrush(colorref(rgb));
-            FillRect(dc, &r, brush);
-            let _ = DeleteObject(brush.into());
-        };
-        fill(RECT { left: 0, top: 0, right: w, bottom: h }, toast.border);
-        fill(RECT { left: 1, top: 1, right: w - 1, bottom: h - 1 }, toast.background);
-
-        // The status dot, or for an alert a larger disc with a "!" in it.
         let dot = ((if toast.alert { 28.0 } else { 10.0 }) * scale).round() as i32;
         let (dx, dy) = ((16.0 * scale).round() as i32, (h - dot) / 2);
-        let brush = CreateSolidBrush(colorref(toast.accent));
-        let before = SelectObject(dc, brush.into());
-        let _ = Ellipse(dc, dx, dy, dx + dot, dy + dot);
-        SelectObject(dc, before);
-        let _ = DeleteObject(brush.into());
+        {
+            let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (w * h) as usize);
+            pixels.fill(toast.background & 0x00FF_FFFF);
+            paint_sdf_circle(pixels, w, h, dx, dy, dot, toast.accent, toast.background);
+        }
 
         SetBkMode(dc, TRANSPARENT);
         let font_for = |px: f32, weight: i32| {
@@ -281,7 +486,7 @@ fn render(toast: &Toast, scale: f32) -> Option<Live> {
                 DEFAULT_CHARSET,
                 OUT_DEFAULT_PRECIS,
                 CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_QUALITY,
+                ANTIALIASED_QUALITY,
                 0,
                 w!("Segoe UI"),
             )
@@ -305,11 +510,17 @@ fn render(toast: &Toast, scale: f32) -> Option<Live> {
         if toast.alert {
             let glyph = RECT { left: dx, top: dy, right: dx + dot, bottom: dy + dot };
             centered(dc, "!", 17.0, toast.background, glyph);
+            let pad_edge = (4.0 * scale).round() as i32;
             let side = (CLOSE_SIZE * scale).round() as i32;
-            let hit = RECT { left: w - side - 4, top: 4, right: w - 4, bottom: 4 + side };
+            let hit = RECT {
+                left: w - side - pad_edge,
+                top: pad_edge,
+                right: w - pad_edge,
+                bottom: pad_edge + side,
+            };
             centered(dc, "×", 22.0, toast.muted, hit);
             close = Some(hit);
-            right_pad = side + 8;
+            right_pad = side + pad_edge * 2;
         }
 
         // The text: a semibold title, and a smaller muted line under it.
@@ -339,35 +550,9 @@ fn render(toast: &Toast, scale: f32) -> Option<Live> {
         }
         let _ = GdiFlush();
 
-        // Rounded corners, and premultiplied alpha: GDI left every alpha at 0.
-        let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (w * h) as usize);
-        let r = RADIUS * scale;
-        for y in 0..h {
-            for x in 0..w {
-                let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-                // Distance past the corner's arc, when the pixel is in a corner square.
-                let cx = if fx < r {
-                    r
-                } else if fx > w as f32 - r {
-                    w as f32 - r
-                } else {
-                    fx
-                };
-                let cy = if fy < r {
-                    r
-                } else if fy > h as f32 - r {
-                    h as f32 - r
-                } else {
-                    fy
-                };
-                let d = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt();
-                let cover = (r - d + 0.5).clamp(0.0, 1.0);
-                let p = &mut pixels[(y * w + x) as usize];
-                let (red, green, blue) = ((*p >> 16) & 0xFF, (*p >> 8) & 0xFF, *p & 0xFF);
-                let m = |c: u32| (c as f32 * cover).round() as u32;
-                *p =
-                    ((cover * 255.0).round() as u32) << 24 | m(red) << 16 | m(green) << 8 | m(blue);
-            }
+        {
+            let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (w * h) as usize);
+            finish_card_pixels(pixels, w, h, scale, toast.border);
         }
 
         Some(Live {
@@ -375,7 +560,8 @@ fn render(toast: &Toast, scale: f32) -> Option<Live> {
             bitmap,
             old,
             size: SIZE { cx: w, cy: h },
-            at: POINT { x: (MARGIN * scale).round() as i32, y: (MARGIN * scale).round() as i32 },
+            at: target.origin,
+            scale,
             started: Instant::now(),
             hold: toast.hold,
             fade: toast.fade,
@@ -386,8 +572,12 @@ fn render(toast: &Toast, scale: f32) -> Option<Live> {
     }
 }
 
-/// Puts the card on screen at constant alpha `alpha`.
-fn present(hwnd: HWND, live: &Live, alpha: u8) {
+/// Puts the card on screen at constant alpha `alpha` and vertical settle offset fraction.
+fn present(hwnd: HWND, live: &Live, alpha: u8, y_offset_frac: f32) {
+    let at = POINT {
+        x: live.at.x,
+        y: live.at.y + (y_offset_frac * SETTLE_PX * live.scale).round() as i32,
+    };
     let blend = BLENDFUNCTION {
         BlendOp: AC_SRC_OVER as u8,
         BlendFlags: 0,
@@ -401,7 +591,7 @@ fn present(hwnd: HWND, live: &Live, alpha: u8) {
         let _ = UpdateLayeredWindow(
             hwnd,
             Some(screen),
-            Some(&live.at),
+            Some(&at),
             Some(&live.size),
             Some(live.dc),
             Some(&POINT::default()),
@@ -437,24 +627,33 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_SHOW => {
             let toast = PENDING.lock().ok().and_then(|mut p| p.take());
             let Some(toast) = toast else { return LRESULT(0) };
-            // SAFETY: reads the system DPI; no arguments.
-            let scale = (unsafe { GetDpiForSystem() } as f32 / 96.0).max(1.0);
             // A plain card never knocks an alert off the screen.
             let alert_up =
-                LIVE.with_borrow(|l| l.as_ref().is_some_and(|l| l.alert && l.alpha().is_some()));
+                LIVE.with_borrow(|l| l.as_ref().is_some_and(|l| l.alert && l.frame().is_some()));
             if alert_up && !toast.alert {
                 return LRESULT(0);
             }
-            let Some(live) = render(&toast, scale) else { return LRESULT(0) };
-            // An alert takes clicks, for its close button; a card passes them through.
-            // SAFETY: reads and writes our own window's extended style.
+            let target = foreground_monitor_target();
+            let Some(live) = render(&toast, target) else { return LRESULT(0) };
+            // An alert takes clicks only on its close button; a card passes everything through.
+            // SAFETY: reads and writes our own window's extended style and flushes frame change.
             unsafe {
                 let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
                 let clicks = WS_EX_TRANSPARENT.0 as isize;
                 let ex = if toast.alert { ex & !clicks } else { ex | clicks };
                 SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
             }
-            present(hwnd, &live, live.alpha().unwrap_or(255));
+            let (alpha, y_off) = live.frame().unwrap_or((255, 0.0));
+            present(hwnd, &live, alpha, y_off);
             // SAFETY: `hwnd` is our window. SW_SHOWNOACTIVATE shows it without taking focus.
             unsafe {
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -470,9 +669,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let done = LIVE.with_borrow_mut(|slot| {
                 let Some(live) = slot.as_mut() else { return true };
                 live.ticks += 1;
-                match live.alpha() {
-                    Some(alpha) => {
-                        present(hwnd, live, alpha);
+                match live.frame() {
+                    Some((alpha, y_off)) => {
+                        present(hwnd, live, alpha, y_off);
                         // Some games take the top-most place back; get above them again.
                         if live.ticks % RAISE_EVERY == 0 {
                             raise(hwnd);
@@ -487,13 +686,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             LRESULT(0)
         }
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_NCHITTEST => {
+            let (sx, sy) = decode_lparam_point(lp);
+            let on_close = LIVE.with_borrow(|l| {
+                l.as_ref().is_some_and(|live| {
+                    live.alert
+                        && live.frame().is_some()
+                        && hit_test_close(sx, sy, live.at, live.close)
+                })
+            });
+            LRESULT(if on_close { HTCLIENT as isize } else { HTTRANSPARENT as isize })
+        }
         WM_LBUTTONDOWN => {
             // The click's position is the low and high words of `lp`, in client pixels.
-            let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
+            let (x, y) = decode_lparam_point(lp);
             let hit = LIVE.with_borrow(|l| {
-                l.as_ref()
-                    .and_then(|l| l.close)
-                    .is_some_and(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+                l.as_ref().and_then(|l| l.close).is_some_and(|r| point_in_rect(x, y, r))
             });
             if hit {
                 dismiss(hwnd);
@@ -502,5 +711,141 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         // SAFETY: the default handling of a message this window doesn't deal with.
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_toast(alert: bool) -> Toast {
+        Toast {
+            title: "Test".into(),
+            detail: None,
+            accent: 0x2DD4BF,
+            background: 0x18181E,
+            border: 0x3E3E4C,
+            text: 0xF3F3F6,
+            muted: 0x8A8A98,
+            hold: Duration::from_secs(2),
+            fade: Duration::from_millis(200),
+            alert,
+        }
+    }
+
+    #[test]
+    fn toast_origin_places_card_on_target_monitor_with_dpi_scale() {
+        assert_eq!(toast_origin(0, 0, 24.0, 1.0), (24, 24));
+        assert_eq!(toast_origin(1920, 0, 24.0, 1.5), (1956, 36));
+        assert_eq!(toast_origin(-2560, -1440, 24.0, 2.0), (-2512, -1392));
+    }
+
+    #[test]
+    fn hit_test_close_only_accepts_close_rect_relative_to_origin() {
+        let origin = POINT { x: 1944, y: 24 };
+        let close = Some(RECT { left: 320, top: 4, right: 356, bottom: 40 });
+        assert!(hit_test_close(1944 + 320, 24 + 4, origin, close));
+        assert!(hit_test_close(1944 + 355, 24 + 39, origin, close));
+        assert!(!hit_test_close(1944 + 356, 24 + 40, origin, close));
+        assert!(!hit_test_close(1944 + 100, 24 + 20, origin, close));
+        assert!(!hit_test_close(1944 + 330, 24 + 20, origin, None));
+    }
+
+    #[test]
+    fn sdf_rounded_box_and_circle_coverage_are_smooth() {
+        // Center of box is strictly inside (negative distance).
+        assert!(sdf_rounded_box(150.0, 30.0, 300.0, 60.0, 10.0) < -10.0);
+        // Far outside corner is positive.
+        assert!(sdf_rounded_box(0.5, 0.5, 300.0, 60.0, 10.0) > 1.0);
+        // Circle center has full coverage; outside has zero; boundary is anti-aliased.
+        assert_eq!(sdf_circle_coverage(10.0, 10.0, 10.0, 10.0, 5.0), 1.0);
+        assert_eq!(sdf_circle_coverage(20.0, 10.0, 10.0, 10.0, 5.0), 0.0);
+        let edge = sdf_circle_coverage(15.0, 10.0, 10.0, 10.0, 5.0);
+        assert!((edge - 0.5).abs() < 1e-4, "edge={edge}");
+    }
+
+    #[test]
+    fn finish_card_pixels_preserves_rounded_corner_border_and_transparent_outside() {
+        let (w, h) = (60, 40);
+        let bg = 0x101018;
+        let border = 0xFF0000;
+        let mut pixels = vec![bg; (w * h) as usize];
+        finish_card_pixels(&mut pixels, w, h, 1.0, border);
+
+        // Outer corner (0, 0) lies outside the rounded corner arc -> alpha == 0.
+        assert_eq!(pixels[0] >> 24, 0);
+        // Straight top border pixel (w / 2, 0) has full alpha and border color.
+        let top_mid = pixels[(w / 2) as usize];
+        assert_eq!(top_mid >> 24, 255);
+        assert_eq!(top_mid & 0x00FF_FFFF, border);
+        // Top inner highlight row (w / 2, 1) is subtly brighter than base bg.
+        let highlight = pixels[(w + w / 2) as usize];
+        assert_eq!(highlight >> 24, 255);
+        assert!((highlight & 0xFF) > (bg & 0xFF));
+        // Outer rounded corner pixel (2, 3) has partial anti-aliased alpha and border tint.
+        let arc = pixels[(3 * w + 2) as usize];
+        assert!((arc >> 24) > 0 && (arc >> 24) < 255, "alpha={}", arc >> 24);
+        assert!(((arc >> 16) & 0xFF) > 0);
+        // Inner rounded corner border pixel (3, 3) keeps the border ring around the curve.
+        let corner_border = pixels[(3 * w + 3) as usize];
+        assert_eq!(corner_border >> 24, 255);
+        assert!(((corner_border >> 16) & 0xFF) > 0);
+        // Interior pixel has full alpha and untouched background.
+        let center = pixels[((h / 2) * w + w / 2) as usize];
+        assert_eq!(center, 0xFF00_0000 | bg);
+    }
+
+    #[test]
+    fn paint_sdf_circle_blends_without_black_outline() {
+        let (w, h) = (30, 30);
+        let bg = 0x202020;
+        let fg = 0x2DD4BF;
+        let mut pixels = vec![bg; (w * h) as usize];
+        paint_sdf_circle(&mut pixels, w, h, 10, 10, 10, fg, bg);
+
+        let center = pixels[(15 * w + 15) as usize];
+        assert_eq!(center, fg);
+        // Outside circle stays background, never blackened.
+        assert_eq!(pixels[0], bg);
+    }
+
+    #[test]
+    fn animation_frame_handles_motion_reduced_motion_and_zero_durations() {
+        let hold = Duration::from_millis(1000);
+        let fade = Duration::from_millis(200);
+
+        // Enter start: alpha 0, full settle offset 1.0.
+        assert_eq!(animation_frame(Duration::ZERO, hold, fade), Some((0, 1.0)));
+        // Enter midpoint (t = 0.5): cubic ease-out 1 - 0.5^3 = 0.875.
+        let (mid_a, mid_y) = animation_frame(Duration::from_millis(100), hold, fade).unwrap();
+        assert_eq!(mid_a, 223);
+        assert!((mid_y - 0.125).abs() < 1e-4, "mid_y={mid_y}");
+        // Hold: full opacity, settled.
+        assert_eq!(animation_frame(Duration::from_millis(500), hold, fade), Some((255, 0.0)));
+        // Exit midpoint (rem = 0.5): quadratic snappy fade 0.25 * 255 = 64.
+        assert_eq!(animation_frame(Duration::from_millis(1300), hold, fade), Some((64, 0.0)));
+        // Complete.
+        assert_eq!(animation_frame(Duration::from_millis(1400), hold, fade), None);
+
+        // Reduced motion (fade == ZERO): instant 255 and zero offset, no NaN.
+        assert_eq!(animation_frame(Duration::ZERO, hold, Duration::ZERO), Some((255, 0.0)));
+        assert_eq!(animation_frame(hold, hold, Duration::ZERO), None);
+
+        // Zero hold & zero fade: immediately done, no division by zero.
+        assert_eq!(animation_frame(Duration::ZERO, Duration::ZERO, Duration::ZERO), None);
+    }
+
+    #[test]
+    fn enqueue_toast_does_not_let_plain_toast_clobber_pending_alert() {
+        let mut slot = None;
+        assert!(enqueue_toast(&mut slot, sample_toast(true)));
+        assert!(!enqueue_toast(&mut slot, sample_toast(false)));
+        assert!(slot.as_ref().is_some_and(|t| t.alert));
+
+        // A newer alert can replace an older pending alert.
+        let mut newer_alert = sample_toast(true);
+        newer_alert.title = "Newer".into();
+        assert!(enqueue_toast(&mut slot, newer_alert));
+        assert_eq!(slot.as_ref().map(|t| t.title.as_str()), Some("Newer"));
     }
 }

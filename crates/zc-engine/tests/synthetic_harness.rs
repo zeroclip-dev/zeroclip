@@ -126,7 +126,7 @@ fn saving_a_clip_writes_a_file() {
     std::thread::sleep(Duration::from_secs(3));
     engine.send(Command::SaveClip).unwrap();
     let event = wait_for(&engine, |e| matches!(e, EngineEvent::ClipSaved { .. }));
-    let EngineEvent::ClipSaved { path, duration } = event else { unreachable!() };
+    let EngineEvent::ClipSaved { path, duration, .. } = event else { unreachable!() };
     assert!(path.exists());
     assert!(duration.as_secs_f64() >= 2.0);
 }
@@ -147,7 +147,7 @@ fn disk_mode_saves_a_clip_from_the_ring_file() {
 
     engine.send(Command::SaveClip).unwrap();
     let event = wait_for(&engine, |e| matches!(e, EngineEvent::ClipSaved { .. }));
-    let EngineEvent::ClipSaved { path, duration } = event else { unreachable!() };
+    let EngineEvent::ClipSaved { path, duration, .. } = event else { unreachable!() };
     assert!(path.is_file());
     assert!(duration.as_secs_f64() >= 3.0, "{duration:?}");
     let ring = scratch.0.join("zeroclip-dvr.ring");
@@ -227,7 +227,7 @@ fn manual_recording_writes_a_file() {
     std::thread::sleep(Duration::from_secs(2));
     engine.send(Command::ToggleRecording).unwrap();
     let event = wait_for(&engine, |e| matches!(e, EngineEvent::RecordingStopped { .. }));
-    let EngineEvent::RecordingStopped { path, duration } = event else { unreachable!() };
+    let EngineEvent::RecordingStopped { path, duration, .. } = event else { unreachable!() };
 
     assert_eq!(path.extension().and_then(|e| e.to_str()), Some("mp4"));
     assert!(path.is_file());
@@ -338,7 +338,13 @@ fn a_clean_game_exit_needs_no_rescue() {
     start_game(&engine, &input);
 
     input.inject(OsEvent::ProcessExited { pid: GAME_PID, exit_code: 0 });
+    // A clean quit with footage asks whether to save it; it never takes the crash-rescue path.
     let mut rescued = false;
+    wait_for(&engine, |e| {
+        rescued |= matches!(e, EngineEvent::RecoveryReady { .. });
+        matches!(e, EngineEvent::GameClosed { .. })
+    });
+    engine.send(Command::GameClosedChoice(zc_core::game_exit::ExitChoice::Discard)).unwrap();
     wait_for(&engine, |e| {
         rescued |= matches!(e, EngineEvent::RecoveryReady { .. });
         matches!(e, EngineEvent::Status(s) if s.game.is_none())

@@ -14,14 +14,238 @@ use zc_editor::snap::snap_in_point;
 /// The shortest piece a split may leave.
 pub const MIN_PIECE: Hns = Hns::from_millis(100);
 
-/// Active pointer tool on the editor timeline (`V` = Select, `S` = Split).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum TimelineTool {
-    /// Default pointer mode: click selects, drags scrub/trim/envelope only.
-    #[default]
-    Select,
-    /// Razor mode: clicking on the timeline splits at the clicked time.
-    Split,
+/// Minimum and maximum horizontal zoom factors on the editor timeline.
+pub const MIN_ZOOM: f32 = 1.0;
+pub const MAX_ZOOM: f32 = 32.0;
+
+/// Total virtual width of the timeline strip at `zoom`.
+#[must_use]
+pub fn content_width(viewport_w: f32, zoom: f32) -> f32 {
+    viewport_w.max(1.0) * zoom.clamp(MIN_ZOOM, MAX_ZOOM)
+}
+
+/// Clamps horizontal pan `pan_x` to `[0.0, content_width - viewport_w]`.
+#[must_use]
+pub fn clamp_pan(pan_x: f32, viewport_w: f32, zoom: f32) -> f32 {
+    let max_pan = (content_width(viewport_w, zoom) - viewport_w.max(1.0)).max(0.0);
+    pan_x.clamp(0.0, max_pan)
+}
+
+/// Multiplies `zoom` by `factor` and clamps to `[MIN_ZOOM, MAX_ZOOM]`.
+#[must_use]
+pub fn zoom_step(zoom: f32, factor: f32) -> f32 {
+    (zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM)
+}
+
+/// Computes the new `pan_x` after zooming from `old_zoom` to `new_zoom` so the content point
+/// under `anchor_viewport_x` stays fixed on screen.
+#[must_use]
+pub fn pan_for_anchored_zoom(
+    old_zoom: f32,
+    new_zoom: f32,
+    old_pan: f32,
+    anchor_viewport_x: f32,
+    viewport_w: f32,
+) -> f32 {
+    let vw = viewport_w.max(1.0);
+    let old_cw = content_width(vw, old_zoom);
+    let new_cw = content_width(vw, new_zoom);
+    let anchor = anchor_viewport_x.clamp(0.0, vw);
+    let frac = (clamp_pan(old_pan, vw, old_zoom) + anchor) / old_cw;
+    clamp_pan(frac * new_cw - anchor, vw, new_zoom)
+}
+
+/// Maps display time `t` (`0..=total`) to viewport-local x (`px`) at `(zoom, pan_x)`.
+#[must_use]
+pub fn disp_to_viewport_x(t: Hns, total: Hns, viewport_w: f32, zoom: f32, pan_x: f32) -> f32 {
+    time_to_x(t, total, content_width(viewport_w, zoom)) - clamp_pan(pan_x, viewport_w, zoom)
+}
+
+/// Maps viewport-local x (`px`) back to display time (`0..=total`) at `(zoom, pan_x)`.
+#[must_use]
+pub fn viewport_x_to_disp(x: f32, total: Hns, viewport_w: f32, zoom: f32, pan_x: f32) -> Hns {
+    let pan = clamp_pan(pan_x, viewport_w, zoom);
+    x_to_time(x + pan, total, content_width(viewport_w, zoom))
+}
+
+/// Adjusts `pan_x` during playback when zoomed so the playhead stays visible inside the viewport.
+#[must_use]
+pub fn auto_scroll_pan(
+    playhead_disp: Hns,
+    total: Hns,
+    viewport_w: f32,
+    zoom: f32,
+    pan_x: f32,
+) -> f32 {
+    let vw = viewport_w.max(1.0);
+    let zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+    if zoom <= 1.01 {
+        return 0.0;
+    }
+    let pan = clamp_pan(pan_x, vw, zoom);
+    let cw = content_width(vw, zoom);
+    let cx = time_to_x(playhead_disp, total, cw);
+    let sx = cx - pan;
+    if sx < 0.0 {
+        clamp_pan(cx - vw * 0.15, vw, zoom)
+    } else if sx > vw * 0.92 {
+        clamp_pan(cx - vw * 0.25, vw, zoom)
+    } else {
+        pan
+    }
+}
+
+/// One tick mark on the timeline's time ruler.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RulerTick {
+    pub x: f32,
+    pub major: bool,
+    pub label: Option<String>,
+}
+
+/// Formats a ruler timestamp (`0:00`, `0:05`, `1:20`, or `0:02.5` when `show_tenths`).
+#[must_use]
+pub fn format_ruler_time(t: Hns, show_tenths: bool) -> String {
+    let secs = t.as_secs_f64().max(0.0);
+    if show_tenths {
+        let total_tenths = (secs * 10.0).round() as u64;
+        let tenths = total_tenths % 10;
+        let whole = total_tenths / 10;
+        format!("{}:{:02}.{tenths}", whole / 60, whole % 60)
+    } else {
+        let whole = secs.round() as u64;
+        format!("{}:{:02}", whole / 60, whole % 60)
+    }
+}
+
+/// Generates major and minor tick marks for the visible portion of the timeline ruler.
+#[must_use]
+pub fn ruler_ticks(total: Hns, viewport_w: f32, zoom: f32, pan_x: f32) -> Vec<RulerTick> {
+    let vw = viewport_w.max(1.0);
+    let total_secs = total.as_secs_f64();
+    if total_secs <= 0.0 {
+        return Vec::new();
+    }
+    let cw = content_width(vw, zoom);
+    let px_per_sec = cw as f64 / total_secs;
+    const INTERVALS: [f64; 14] =
+        [0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1200.0];
+    let major_secs =
+        INTERVALS.iter().copied().find(|&step| step * px_per_sec >= 76.0).unwrap_or(1200.0);
+    let minor_divs: usize = if (major_secs - 0.2).abs() < 1e-6
+        || (major_secs - 2.0).abs() < 1e-6
+        || (major_secs - 20.0).abs() < 1e-6
+    {
+        4
+    } else {
+        5
+    };
+    let minor_secs = major_secs / minor_divs as f64;
+    let show_tenths = major_secs < 1.0;
+
+    let pan = clamp_pan(pan_x, vw, zoom);
+    let vis_start_sec = ((f64::from(pan) / f64::from(cw)) * total_secs).max(0.0);
+    let vis_end_sec =
+        (((f64::from(pan) + f64::from(vw)) / f64::from(cw)) * total_secs).min(total_secs);
+
+    let first_idx = (vis_start_sec / minor_secs).floor() as usize;
+    let last_idx = ((vis_end_sec / minor_secs).ceil() as usize).min(first_idx.saturating_add(500));
+
+    let mut ticks = Vec::new();
+    for idx in first_idx..=last_idx {
+        let t_sec = idx as f64 * minor_secs;
+        if t_sec > total_secs + 1e-6 {
+            break;
+        }
+        let x = (t_sec / total_secs * f64::from(cw)) as f32 - pan;
+        if x < -2.0 || x > vw + 2.0 {
+            continue;
+        }
+        let major = idx % minor_divs == 0;
+        let label = major.then(|| format_ruler_time(Hns::from_secs_f64(t_sec), show_tenths));
+        ticks.push(RulerTick { x, major, label });
+    }
+    ticks
+}
+
+/// Computes the typical spacing between keyframes and returns a concise label like
+/// `"Snaps to 1.0s keyframes"`, or `None` if fewer than 2 keyframes exist.
+#[must_use]
+pub fn keyframe_interval_label(keyframes: &[Hns]) -> Option<String> {
+    if keyframes.len() < 2 {
+        return None;
+    }
+    let mut diffs: Vec<i64> =
+        keyframes.windows(2).map(|w| (w[1] - w[0]).ticks()).filter(|&d| d > 0).collect();
+    if diffs.is_empty() {
+        return None;
+    }
+    diffs.sort_unstable();
+    let median_secs = Hns::from_ticks(diffs[diffs.len() / 2]).as_secs_f64();
+    if median_secs < 0.05 {
+        return None;
+    }
+    Some(format!("Snaps to {median_secs:.1}s keyframes"))
+}
+
+/// Picks the keyframe nearest to `at` (source time) inside `piece` that leaves both halves at
+/// least [`MIN_PIECE`] long. Matches [`Timeline::split`].
+#[must_use]
+pub fn nearest_split_keyframe(piece: &Piece, at: Hns, keyframes: &[Hns]) -> Option<Hns> {
+    if piece.gap {
+        return None;
+    }
+    let distance = |k: Hns| (k.as_secs_f64() - at.as_secs_f64()).abs();
+    keyframes
+        .iter()
+        .copied()
+        .filter(|&k| k >= piece.a + MIN_PIECE && k <= piece.b - MIN_PIECE)
+        .min_by(|&x, &y| distance(x).total_cmp(&distance(y)))
+}
+
+/// Display-timeline boundaries for a piece and its surrounding ghost rooms during an active trim
+/// drag, in one consistent coordinate space (no scale jump when dragging starts).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrimSlotTimes {
+    pub slot_start: Hns,
+    pub kept_start: Hns,
+    pub kept_end: Hns,
+    pub slot_end: Hns,
+}
+
+/// Computes [`TrimSlotTimes`] given the piece's display start at grab time (`orig_start_disp`),
+/// its original `[orig_a, orig_b)` and ghost rooms `(gl, gr)`, and its current `[new_a, new_b)`.
+#[must_use]
+pub fn trim_slot_times(
+    orig_start_disp: Hns,
+    orig_a: Hns,
+    orig_b: Hns,
+    gl: Hns,
+    gr: Hns,
+    new_a: Hns,
+    new_b: Hns,
+) -> TrimSlotTimes {
+    let slot_start = orig_start_disp - gl;
+    let kept_start = orig_start_disp + (new_a - orig_a);
+    let kept_end = kept_start + (new_b - new_a);
+    let slot_end = orig_start_disp + (orig_b - orig_a) + gr;
+    TrimSlotTimes { slot_start, kept_start, kept_end, slot_end }
+}
+
+/// Trims either the In (`trim_in = true`) or Out (`trim_in = false`) edge of `piece` (starting at
+/// `piece_start` on the timeline) to `playhead`, returning the updated piece if it actually changed.
+#[must_use]
+pub fn trim_edge_to_playhead(
+    piece: &Piece,
+    piece_start: Hns,
+    playhead: Hns,
+    duration: Hns,
+    trim_in: bool,
+) -> Option<Piece> {
+    let target = piece.a + (playhead - piece_start);
+    let (a, b) = if trim_in { (target, piece.b) } else { (piece.a, target) };
+    let next = piece.trimmed(a, b, duration);
+    (next.a != piece.a || next.b != piece.b).then_some(next)
 }
 
 /// How long "Add gap" makes a black, silent piece.
@@ -579,12 +803,7 @@ impl Timeline {
         }
         // A stream copy can only start on a keyframe, so the cut goes on the keyframe nearest the
         // playhead (before or after it) that leaves both pieces long enough.
-        let distance = |k: Hns| (k.as_secs_f64() - at.as_secs_f64()).abs();
-        let cut = keyframes
-            .iter()
-            .copied()
-            .filter(|&k| k >= piece.a + MIN_PIECE && k <= piece.b - MIN_PIECE)
-            .min_by(|&x, &y| distance(x).total_cmp(&distance(y)))
+        let cut = nearest_split_keyframe(piece, at, keyframes)
             .ok_or("There is no keyframe inside this piece to cut on, so it can't be split.")?;
         let (span, offset) = (piece.span(), cut - piece.a);
         let halves: Vec<(TrackEdit, TrackEdit)> =
@@ -663,16 +882,26 @@ impl Timeline {
         at
     }
 
+    /// Whether piece `i`'s start and end are cut straight from the neighbouring piece (a split
+    /// seam): same clip, source times meeting. The drawn gray "trimmed-off" room is skipped on such
+    /// a side, or it would show as a gap between the two halves.
+    pub fn seams(&self, i: usize) -> (bool, bool) {
+        let meets = |x: &Piece, y: &Piece| !x.gap && !y.gap && x.source == y.source && x.b == y.a;
+        let p = &self.pieces[i];
+        (
+            i > 0 && meets(&self.pieces[i - 1], p),
+            self.pieces.get(i + 1).is_some_and(|n| meets(p, n)),
+        )
+    }
+
     /// Whether a split at timeline time `t` would work: on a clip (not a gap), at least
-    /// [`MIN_PIECE`] from both of its edges, with a keyframe to cut on. Drives the razor preview
-    /// and the click, so the line is dimmed exactly when a click would do nothing.
+    /// [`MIN_PIECE`] from both of its edges, with a keyframe leaving both halves valid.
     pub fn can_split_at(&self, t: Hns, keyframes: &[Hns]) -> bool {
         let Some((i, at)) = self.locate(t) else { return false };
         let p = &self.pieces[i];
-        !p.gap
-            && at >= p.a + MIN_PIECE
+        at >= p.a + MIN_PIECE
             && at <= p.b - MIN_PIECE
-            && keyframes.iter().any(|&k| k >= p.a + MIN_PIECE && k <= p.b - MIN_PIECE)
+            && nearest_split_keyframe(p, at, keyframes).is_some()
     }
 
     /// Timeline time `t`, pulled onto the nearest piece boundary (the start, every seam and the
@@ -1030,6 +1259,19 @@ mod tests {
         assert_eq!((t.pieces[1].a, t.pieces[1].b), (secs(6), secs(20)));
         // Nothing is lost or repeated.
         assert_eq!(t.total(), secs(20));
+    }
+
+    #[test]
+    fn split_leaves_no_gap_between_the_halves() {
+        let mut t = one(20);
+        t.split(Hns::from_millis(5_300), &keyframes()).unwrap();
+        let (a, b) = (&t.pieces[0], &t.pieces[1]);
+        assert_eq!(t.start_of(0) + a.span(), t.start_of(1), "A.end == B.start");
+        assert_eq!(b.a, a.b, "B.source_in == A.source_in + (split - A.start)");
+        assert_eq!(t.seams(0), (false, true));
+        assert_eq!(t.seams(1), (true, false));
+        t.delete(0);
+        assert_eq!(t.seams(0), (false, false), "no seam once the neighbour is gone");
     }
 
     #[test]
@@ -1559,5 +1801,78 @@ mod tests {
             Piece { source: 0, a: Hns::ZERO, b: Hns::from_millis(80), tracks: vec![], gap: false };
         let t = p.trimmed(Hns::ZERO, Hns::from_millis(80), Hns::from_millis(80));
         assert_eq!(t.b, Hns::from_millis(80));
+    }
+
+    #[test]
+    fn anchored_zoom_keeps_cursor_position_fixed() {
+        let vw = 800.0;
+        let pan1 = 0.0;
+        // Zoom 1x -> 2x anchored at x = 200 px (1/4 of viewport).
+        let pan2 = pan_for_anchored_zoom(1.0, 2.0, pan1, 200.0, vw);
+        // At 2x (1600 px), 1/4 of content is 400 px, so pan = 400 - 200 = 200 px.
+        assert!((pan2 - 200.0).abs() < 1e-3, "got {pan2}");
+        // Viewport mapping round-trips at (zoom=2, pan2).
+        let total = secs(20);
+        let disp = viewport_x_to_disp(200.0, total, vw, 2.0, pan2);
+        assert_eq!(disp, secs(5));
+        assert!((disp_to_viewport_x(disp, total, vw, 2.0, pan2) - 200.0).abs() < 1e-3);
+        // Zooming back to 1x clamps pan to 0.
+        assert_eq!(pan_for_anchored_zoom(2.0, 1.0, pan2, 200.0, vw), 0.0);
+    }
+
+    #[test]
+    fn ruler_ticks_pick_readable_intervals_and_respect_pan() {
+        let ticks = ruler_ticks(secs(30), 800.0, 1.0, 0.0);
+        assert!(!ticks.is_empty());
+        let majors: Vec<&str> = ticks.iter().filter_map(|t| t.label.as_deref()).collect();
+        assert_eq!(majors[0], "0:00");
+        assert!(majors.contains(&"0:05") || majors.contains(&"0:10"), "{majors:?}");
+
+        // Zoomed 10x and panned right: ticks stay within viewport and show finer labels.
+        let pan = clamp_pan(2000.0, 800.0, 10.0);
+        let zoomed = ruler_ticks(secs(30), 800.0, 10.0, pan);
+        assert!(zoomed.iter().all(|t| t.x >= -2.0 && t.x <= 802.0));
+        assert!(zoomed.iter().any(|t| t.major));
+    }
+
+    #[test]
+    fn keyframe_interval_and_snap_match_split_behaviour() {
+        let kfs = [secs(0), secs(1), secs(2), secs(3)];
+        assert_eq!(keyframe_interval_label(&kfs).as_deref(), Some("Snaps to 1.0s keyframes"));
+        assert_eq!(keyframe_interval_label(&[secs(0)]), None);
+        let piece = Piece { source: 0, a: secs(0), b: secs(3), tracks: vec![], gap: false };
+        assert_eq!(nearest_split_keyframe(&piece, Hns::from_millis(1_400), &kfs), Some(secs(1)));
+        assert_eq!(nearest_split_keyframe(&piece, Hns::from_millis(1_600), &kfs), Some(secs(2)));
+    }
+
+    #[test]
+    fn trim_slot_times_do_not_jump_on_drag_start() {
+        // Piece originally at 5..15s with 5s left ghost (`gl = 5s`) and 5s right ghost (`gr = 5s`).
+        // `orig_start_disp = 5s` (already includes `gl`), `orig_a = 5s`, `orig_b = 15s`.
+        let start =
+            trim_slot_times(secs(5), secs(5), secs(15), secs(5), secs(5), secs(5), secs(15));
+        assert_eq!(start.slot_start, secs(0));
+        assert_eq!(start.kept_start, secs(5));
+        assert_eq!(start.kept_end, secs(15));
+        assert_eq!(start.slot_end, secs(20));
+
+        // Drag left handle in by 2s (`new_a = 7s`): left ghost grows from 5s to 7s, kept_end stays 15s.
+        let trimmed_in =
+            trim_slot_times(secs(5), secs(5), secs(15), secs(5), secs(5), secs(7), secs(15));
+        assert_eq!(trimmed_in.kept_start, secs(7));
+        assert_eq!(trimmed_in.kept_end, secs(15));
+        assert_eq!(trimmed_in.slot_start, secs(0));
+        assert_eq!(trimmed_in.slot_end, secs(20));
+    }
+
+    #[test]
+    fn trim_edge_to_playhead_updates_in_and_out_respecting_bounds() {
+        let p = Piece { source: 0, a: secs(2), b: secs(10), tracks: vec![], gap: false };
+        let in_trimmed = trim_edge_to_playhead(&p, secs(4), secs(6), secs(20), true).unwrap();
+        assert_eq!((in_trimmed.a, in_trimmed.b), (secs(4), secs(10)));
+        let out_trimmed = trim_edge_to_playhead(&p, secs(4), secs(9), secs(20), false).unwrap();
+        assert_eq!((out_trimmed.a, out_trimmed.b), (secs(2), secs(7)));
+        // No-op when playhead is already at edge.
+        assert!(trim_edge_to_playhead(&p, secs(4), secs(4), secs(20), true).is_none());
     }
 }

@@ -18,14 +18,15 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, Bounds, Context, ExternalPaths, FocusHandle, FontWeight, ImageSource,
-    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, ObjectFit, ParentElement, Pixels, Render, RenderImage, Role, SharedString,
+    AnyElement, BorderStyle, Bounds, Context, Corners, Edges, ExternalPaths, FocusHandle,
+    FontWeight, ImageSource, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement, PathBuilder, Pixels, Render,
+    RenderImage, Role, ScrollDelta, ScrollWheelEvent, SharedString,
     StatefulInteractiveElement as _, Styled, StyledImage as _, WeakEntity, Window, canvas, div,
-    img, px, relative, rgb, rgba, transparent_black,
+    fill, img, point, px, quad, relative, rgb, rgba, size, transparent_black,
 };
 use zc_core::Hns;
 use zc_core::settings::{EditorSettings, FinishChoice, PlayerSettings};
@@ -34,7 +35,8 @@ use zc_editor::ffmpeg::{AudioEdit, Ffmpeg, FfmpegError, ProbeInfo};
 use zc_editor::waveform::{file_key, rms_peaks};
 use zc_store::Store;
 
-use self::model::{Piece, PiecePlan, Timeline, TimelineTool, TrackEdit, TrackMix, mixed_tracks};
+use self::export::ExportProgress;
+use self::model::{Piece, PiecePlan, Timeline, TrackEdit, TrackMix, mixed_tracks};
 use self::player::{
     Item, Player, Sound, clamp_volume, pause_on_focus_loss, step_volume, volume_gain, volume_icon,
 };
@@ -56,7 +58,8 @@ const BUCKETS: usize = 1_000;
 const SAMPLE_RATE: u32 = 8_000;
 /// Bar width before the first paint has measured the real one.
 const FALLBACK_WIDTH: f32 = 720.0;
-const HEAD_HEIGHT: f32 = 32.0;
+const HEAD_HEIGHT: f32 = 28.0;
+const RULER_HEIGHT: f32 = 24.0;
 const VIDEO_LANE_HEIGHT: f32 = 48.0;
 const LANE_HEIGHT: f32 = 40.0;
 /// Width of each trim-edge grab handle on the selected piece.
@@ -77,23 +80,26 @@ const WIDE: f32 = 1_020.0;
 const SPLIT_BELOW: f32 = 680.0;
 /// How often the picture is refreshed while playing.
 const TICK: Duration = Duration::from_millis(16);
+/// Minimum interval between background thumbnail visibility scans while playing/scrolling.
+const THUMB_SCAN_THROTTLE: Duration = Duration::from_millis(150);
 /// Pieces are tinted in turn so neighbours read as separate.
 const TINTS: [u32; 2] = [theme::BRAND_SOFT, theme::PIECE_ALT];
 
 /// How far (px) a press on a piece must move before it becomes a reorder drag, so a click still
-/// just selects.
-const MOVE_THRESHOLD: f32 = 4.0;
+/// just selects without surprise jumps.
+const MOVE_THRESHOLD: f32 = 8.0;
 /// A picked range's ends snap to a piece boundary within this many px.
 const SNAP_PX: f32 = 6.0;
 /// What Up and Down change the preview volume by, in percentage points.
 const VOLUME_STEP: i32 = 5;
 /// How long after the last volume change the setting is written to disk.
 const PERSIST_DEBOUNCE: Duration = Duration::from_millis(200);
-/// How long after the last mixer change playback restarts to apply it (a fader drag restarts once).
-const MIX_SETTLE: Duration = Duration::from_millis(150);
 /// The range of a track's gain slider in the lane header.
 const MIX_MIN_DB: f64 = -30.0;
 const MIX_MAX_DB: f64 = 12.0;
+/// Fine step size (0.1 s) for Left/Right arrow keys, and coarse jump (5 s) for Shift+Left/Right.
+const STEP_FINE: Hns = Hns::from_millis(100);
+const STEP_COARSE: Hns = Hns::from_secs(5);
 
 /// A clip on the timeline's list of sources.
 struct Source {
@@ -108,9 +114,35 @@ struct Source {
 
 enum Export {
     Idle,
-    Running(String),
+    Running { label: String, progress: Arc<ExportProgress> },
     Done { files: Vec<PathBuf>, took: Duration },
     Failed(String),
+}
+
+/// Undo/Redo snapshot keeping pieces together with their mixer and solo configuration.
+#[derive(Clone)]
+struct HistorySnapshot {
+    pieces: Vec<Piece>,
+    mix: Vec<TrackMix>,
+    solo: Option<usize>,
+}
+
+/// A volume envelope point being dragged; defers pushing undo until it actually moves.
+struct PointDrag {
+    piece: usize,
+    track: usize,
+    point: usize,
+    before: Option<HistorySnapshot>,
+}
+
+/// Hovered audio-lane envelope target: `(piece, track, piece_time, db, existing_point)`.
+#[derive(Clone, Copy)]
+struct HoverEnvelope {
+    piece: usize,
+    track: usize,
+    at: Hns,
+    db: f64,
+    point: Option<usize>,
 }
 
 pub struct EditorView {
@@ -122,17 +154,26 @@ pub struct EditorView {
     bitrate_bps: u32,
     sources: Vec<Source>,
     timeline: Timeline,
-    /// The piece under the playhead.
+    /// The selected piece (always kept in sync with the inspector and Delete).
     selected: Option<usize>,
+    /// Selected interior volume envelope point `(piece, track, point)`, highlighted & deletable.
+    selected_point: Option<(usize, usize, usize)>,
     /// Names of clips still being read, and the last problem adding one.
     loading: Vec<String>,
     problem: Option<String>,
     /// Bumped when the project is replaced, so a slow job for the old one is ignored.
     generation: u64,
-    /// The timeline's bounds from the last paint, to turn mouse positions into times.
+    /// The timeline's viewport bounds from the last paint, to turn mouse positions into times.
     strip: Rc<Cell<Bounds<Pixels>>>,
-    /// The width the timeline was last drawn at.
+    /// The width the timeline viewport was last drawn at.
     drawn_width: f32,
+    /// Horizontal timeline zoom (`1.0` = fit all) and pan offset in content px.
+    zoom: f32,
+    pan_x: f32,
+    /// Horizontal scrollbar drag `(pointer_x0, orig_pan_x)`.
+    scrollbar_drag: Option<(f32, f32)>,
+    /// Scrollbar track bounds from the last paint.
+    scrollbar_bounds: Rc<Cell<Bounds<Pixels>>>,
     scrubbing: bool,
     /// Playback was running when the scrub started; resumes from the final position on release.
     scrub_resume: bool,
@@ -159,16 +200,15 @@ pub struct EditorView {
     mix: Vec<TrackMix>,
     /// One per track's gain slider in the lane headers.
     mix_sliders: Vec<SliderState>,
-    /// Bumped on every mixer change, so a slider drag restarts playback once it settles.
-    mix_gen: u64,
-    /// Active timeline pointer tool (`V` = Select, `S` = Split).
-    tool: TimelineTool,
     /// Bounded LRU cache of timeline thumbnails keyed by `(source path, quantized timestamp)`.
     thumb_cache: ThumbCache<Arc<RenderImage>>,
     /// Keys currently being decoded on a background thread so we never spawn duplicates.
     thumb_in_flight: HashSet<ThumbKey>,
     /// Thumbnails ffmpeg gave nothing for: not asked again (cleared with the project).
     thumb_failed: HashSet<ThumbKey>,
+    /// Last time `ensure_visible_thumbs` scanned and the layout signature of that scan.
+    last_thumb_scan: Option<Instant>,
+    last_thumb_layout: (u64, usize, i32, i32, i64),
     focus: Option<FocusHandle>,
     /// Subscription pausing playback when the OS window loses focus or is minimised.
     window_activation_sub: Option<gpui::Subscription>,
@@ -184,23 +224,28 @@ pub struct EditorView {
     /// The picture is showing over the whole window, with a bar to seek by.
     fullscreen: bool,
     full_bar: Rc<Cell<Bounds<Pixels>>>,
+    full_volume_slider: SliderState,
+    /// Hover fraction (`0..=1`) over the fullscreen seek bar for preview tooltip.
+    full_hover_frac: Option<f32>,
     /// Each audio lane's bounds from the last paint, to turn a mouse position into a level.
     lanes: Rc<RefCell<Vec<Bounds<Pixels>>>>,
-    /// The volume point being dragged: piece, track, point.
-    drag: Option<(usize, usize, usize)>,
-    /// A stretch of one track picked with the mouse (track, piece, from, to, in piece time) and
-    /// whether it is still being dragged out. Delete silences it.
+    /// The volume point being dragged.
+    drag: Option<PointDrag>,
+    /// Hovered envelope target in an audio lane.
+    hover_env: Option<HoverEnvelope>,
+    /// Whether the user is hovering the Split button (to preview the snap keyframe line).
+    hover_split: bool,
+    /// A stretch of one track picked with Shift+drag (track, piece, from, to, in piece time).
+    /// Delete silences it.
     range: Option<(usize, usize, Hns, Hns)>,
     ranging: bool,
     /// A range of the whole timeline picked with Alt+drag (timeline time, ends in either order
     /// while dragging), and the fixed edge while one of its ends is being dragged.
     sel: Option<(Hns, Hns)>,
     sel_anchor: Option<Hns>,
-    /// The mouse over the timeline (window x), for the Split tool's razor line.
-    hover: Option<Pixels>,
-    /// Earlier and undone states of the pieces.
-    undo: Vec<Vec<Piece>>,
-    redo: Vec<Vec<Piece>>,
+    /// Earlier and undone timeline + mixer states.
+    undo: Vec<HistorySnapshot>,
+    redo: Vec<HistorySnapshot>,
     /// A piece being pressed or dragged to a new place in the order.
     moving: Option<MoveDrag>,
     /// The preview's volume (`0..=100`), mute, and the level Unmute returns to. Preview only:
@@ -216,10 +261,12 @@ pub struct EditorView {
     persist_gen: u64,
 }
 
-/// A piece pressed in Select mode. It turns into a drag once the mouse has moved
-/// [`MOVE_THRESHOLD`] px; until then it is only a click.
+/// A piece pressed on the video strip. It turns into a reorder drag once the mouse has moved
+/// [`MOVE_THRESHOLD`] px; until then a release is a clean click.
 struct MoveDrag {
     from: usize,
+    /// Timeline time under the initial press, used to seek on a plain click.
+    click_t: Hns,
     /// Where the mouse went down, window x.
     x0: f32,
     active: bool,
@@ -230,20 +277,27 @@ struct MoveDrag {
 }
 
 /// A piece edge being dragged: which piece and side, where the mouse went down, how much time a
-/// pixel is, and the piece as it was.
+/// pixel is, the piece as it was, and the frozen display coordinate frame so ghosts don't jump.
 struct TrimDrag {
     index: usize,
     left: bool,
     x0: f32,
     per_px: f64,
     orig: Piece,
-    /// Where every piece started, and the timeline's length, when the edge was grabbed.
+    /// Ghost room (`gl`, `gr`) of the dragged piece at the moment the handle was grabbed.
+    gl: Hns,
+    gr: Hns,
+    /// Display start of every piece (with `gl`/`gr` baked in) and total display length at grab time.
     starts: Vec<Hns>,
     total: Hns,
+    /// Pre-trim snapshot pushed to `undo` only once the pointer actually mutates the piece.
+    before: Option<HistorySnapshot>,
 }
 
 impl EditorView {
     pub fn new(app: WeakEntity<ZeroClipApp>) -> Self {
+        let player = Player::default();
+        player.enable_live_mix();
         Self {
             app,
             ffmpeg_path: None,
@@ -253,21 +307,27 @@ impl EditorView {
             sources: Vec::new(),
             timeline: Timeline::default(),
             selected: None,
+            selected_point: None,
             loading: Vec::new(),
             problem: None,
             generation: 0,
             strip: Rc::new(Cell::new(Bounds::default())),
             drawn_width: 0.0,
+            zoom: model::MIN_ZOOM,
+            pan_x: 0.0,
+            scrollbar_drag: None,
+            scrollbar_bounds: Rc::new(Cell::new(Bounds::default())),
             scrubbing: false,
             scrub_resume: false,
             scrub_pending: None,
             lanes: Rc::default(),
             drag: None,
+            hover_env: None,
+            hover_split: false,
             range: None,
             ranging: false,
             sel: None,
             sel_anchor: None,
-            hover: None,
             undo: Vec::new(),
             redo: Vec::new(),
             moving: None,
@@ -278,7 +338,7 @@ impl EditorView {
             prefs_loaded: false,
             prefs_dirty: false,
             persist_gen: 0,
-            player: Player::default(),
+            player,
             ticking: false,
             picking: false,
             export: Export::Idle,
@@ -290,11 +350,11 @@ impl EditorView {
             solo: None,
             mix: Vec::new(),
             mix_sliders: Vec::new(),
-            mix_gen: 0,
-            tool: TimelineTool::Select,
             thumb_cache: ThumbCache::default(),
             thumb_in_flight: HashSet::new(),
             thumb_failed: HashSet::new(),
+            last_thumb_scan: None,
+            last_thumb_layout: (0, 0, 0, 0, 0),
             focus: None,
             window_activation_sub: None,
             window_active: true,
@@ -303,6 +363,8 @@ impl EditorView {
             editing: true,
             fullscreen: false,
             full_bar: Rc::new(Cell::new(Bounds::default())),
+            full_volume_slider: SliderState::default(),
+            full_hover_frac: None,
         }
     }
 
@@ -344,6 +406,9 @@ impl EditorView {
     /// so reopening a clip reuses previously decoded frames.
     fn reset(&mut self) {
         self.generation += 1;
+        if let Export::Running { progress, .. } = &self.export {
+            progress.cancel();
+        }
         self.player.pause();
         self.ffmpeg = None;
         self.sources.clear();
@@ -353,27 +418,35 @@ impl EditorView {
         self.undo.clear();
         self.redo.clear();
         self.drag = None;
+        self.hover_env = None;
+        self.hover_split = false;
         self.moving = None;
+        self.trim = None;
         self.selected = None;
+        self.selected_point = None;
         self.loading.clear();
         self.problem = None;
+        self.zoom = model::MIN_ZOOM;
+        self.pan_x = 0.0;
+        self.scrollbar_drag = None;
         self.scrubbing = false;
         self.scrub_resume = false;
         self.scrub_pending = None;
         self.player.reset();
+        self.sync_live_mix();
         self.picking = false;
         self.finishing = false;
         self.confirm_close = false;
         self.range = None;
+        self.ranging = false;
         self.sel = None;
         self.sel_anchor = None;
-        self.hover = None;
         self.export = Export::Idle;
-        self.solo = None;
-        self.tool = TimelineTool::Select;
         self.paused_on_blur = false;
         self.thumb_in_flight.clear();
         self.thumb_failed.clear();
+        self.last_thumb_scan = None;
+        self.last_thumb_layout = (0, 0, 0, 0, 0);
     }
 
     /// Reads `path` in the background, then puts it at the end of the timeline.
@@ -484,15 +557,18 @@ impl EditorView {
                 }
                 // Anything that still points at a track that was just dropped would index past it.
                 if self.range.is_some_and(|r| r.0 >= tracks)
-                    || self.drag.is_some_and(|d| d.1 >= tracks)
+                    || self.drag.as_ref().is_some_and(|d| d.track >= tracks)
+                    || self.selected_point.is_some_and(|p| p.1 >= tracks)
                 {
                     self.range = None;
                     self.drag = None;
+                    self.selected_point = None;
                     self.ranging = false;
                 }
                 if self.solo.is_some_and(|s| s >= tracks) {
                     self.solo = None;
                 }
+                self.sync_live_mix();
                 let first = self.timeline.pieces.is_empty();
                 self.timeline.pieces.push(Piece {
                     source: index,
@@ -501,6 +577,7 @@ impl EditorView {
                     tracks: vec![TrackEdit::default(); tracks],
                     gap: false,
                 });
+                self.player.set_source_size(&path, info.stream.size);
                 self.sources.push(Source {
                     bookmarks: zc_core::bookmarks::load(&path),
                     path,
@@ -647,16 +724,36 @@ impl EditorView {
     }
 
     /// Touches visible cached thumbnails so they stay hot in the LRU, and queues background
-    /// decodes for any missing quantized slots (e.g. after zooming in via trim or split) while
-    /// keeping existing cached frames visible so the timeline never flashes blank.
+    /// decodes for any missing quantized slots (throttled so playback repaints never spin).
     fn ensure_visible_thumbs(&mut self, cx: &mut Context<Self>) {
-        if self.trim.is_some() || self.timeline.pieces.is_empty() {
+        if self.trim.is_some()
+            || self.scrubbing
+            || self.moving.is_some()
+            || self.timeline.pieces.is_empty()
+        {
             return;
         }
         let Some(ffmpeg) = self.ffmpeg.clone() else { return };
-        let width = if self.drawn_width > 0.0 { self.drawn_width } else { FALLBACK_WIDTH };
+        let width = self.viewport_width();
         let total = self.disp_total();
-        let xd = |d: Hns| model::time_to_x(d, total, width);
+        let layout_key = (
+            self.generation,
+            self.timeline.pieces.len(),
+            (width * 10.0) as i32,
+            (self.zoom * 100.0) as i32,
+            total.ticks(),
+        );
+        let layout_changed = layout_key != self.last_thumb_layout;
+        if !layout_changed
+            && self.last_thumb_scan.is_some_and(|t| t.elapsed() < THUMB_SCAN_THROTTLE)
+        {
+            return;
+        }
+        self.last_thumb_scan = Some(Instant::now());
+        self.last_thumb_layout = layout_key;
+
+        let cw = model::content_width(width, self.zoom);
+        let xd = |d: Hns| model::time_to_x(d, total, cw);
         let mut missing = Vec::new();
         for (i, piece) in self.timeline.pieces.iter().enumerate() {
             if piece.gap {
@@ -748,15 +845,57 @@ impl EditorView {
         }
     }
 
-    /// Timeline x, window-relative, to a time.
+    fn viewport_width(&self) -> f32 {
+        let measured = f32::from(self.strip.get().size.width);
+        if measured > 0.0 {
+            measured
+        } else if self.drawn_width > 0.0 {
+            self.drawn_width
+        } else {
+            FALLBACK_WIDTH
+        }
+    }
+
+    /// Sets zoom centered on viewport-local `anchor_x` (px from strip left).
+    fn set_zoom_at(&mut self, new_zoom: f32, anchor_x: f32, cx: &mut Context<Self>) {
+        let vw = self.viewport_width();
+        let next = new_zoom.clamp(model::MIN_ZOOM, model::MAX_ZOOM);
+        self.pan_x = model::pan_for_anchored_zoom(self.zoom, next, self.pan_x, anchor_x, vw);
+        self.zoom = next;
+        cx.notify();
+    }
+
+    /// Zooms around the playhead (if visible) or center of the viewport.
+    fn zoom_around_playhead(&mut self, factor: f32, cx: &mut Context<Self>) {
+        let vw = self.viewport_width();
+        let ph_disp = self.to_disp(self.player.playhead);
+        let ph_x = model::disp_to_viewport_x(ph_disp, self.disp_total(), vw, self.zoom, self.pan_x);
+        let anchor = if ph_x >= 0.0 && ph_x <= vw { ph_x } else { vw * 0.5 };
+        self.set_zoom_at(model::zoom_step(self.zoom, factor), anchor, cx);
+    }
+
+    /// Fits the entire timeline in the viewport (`zoom = 1.0`).
+    fn zoom_fit(&mut self, cx: &mut Context<Self>) {
+        self.zoom = model::MIN_ZOOM;
+        self.pan_x = 0.0;
+        cx.notify();
+    }
+
+    /// Pans the zoomed timeline horizontally by `delta_px`.
+    fn pan_by(&mut self, delta_px: f32, cx: &mut Context<Self>) {
+        let vw = self.viewport_width();
+        self.pan_x = model::clamp_pan(self.pan_x + delta_px, vw, self.zoom);
+        cx.notify();
+    }
+
     /// How much room the selected piece's trimmed-off parts get on the timeline (left, right):
     /// they show as gray around it, so trimming doesn't zoom the picture in. Capped, so a short
     /// piece of a long recording isn't a sliver. None while an edge is being dragged.
     fn ghost(&self) -> (Hns, Hns) {
-        let Some(piece) = self.selected.filter(|_| self.trim.is_none()) else {
+        let Some(i) = self.selected.filter(|_| self.trim.is_none()) else {
             return (Hns::ZERO, Hns::ZERO);
         };
-        let Some(piece) = self.timeline.pieces.get(piece).filter(|p| !p.gap) else {
+        let Some(piece) = self.timeline.pieces.get(i).filter(|p| !p.gap) else {
             return (Hns::ZERO, Hns::ZERO);
         };
         let Some(source) = self.sources.get(piece.source) else { return (Hns::ZERO, Hns::ZERO) };
@@ -764,7 +903,13 @@ impl EditorView {
         let side = |cut: Hns| {
             if cut < Hns::from_millis(200) { Hns::ZERO } else { cut.min(cap) }
         };
-        (side(piece.a), side((source.info.duration - piece.b).max(Hns::ZERO)))
+        // A side cut straight from its neighbour (a split) gets no gray room: it would look like a
+        // gap between the two halves.
+        let (seam_l, seam_r) = self.timeline.seams(i);
+        (
+            if seam_l { Hns::ZERO } else { side(piece.a) },
+            if seam_r { Hns::ZERO } else { side((source.info.duration - piece.b).max(Hns::ZERO)) },
+        )
     }
 
     /// Timeline time to the time on the drawn scale, which has the gray room added.
@@ -809,13 +954,20 @@ impl EditorView {
 
     fn time_at(&self, x: Pixels) -> Hns {
         let bounds = self.strip.get();
-        let width = f32::from(bounds.size.width);
-        self.undisp(model::x_to_time(f32::from(x - bounds.origin.x), self.disp_total(), width))
+        let vw = f32::from(bounds.size.width).max(1.0);
+        let disp = model::viewport_x_to_disp(
+            f32::from(x - bounds.origin.x),
+            self.disp_total(),
+            vw,
+            self.zoom,
+            self.pan_x,
+        );
+        self.undisp(disp)
     }
 
     /// Pauses and shows the frame at timeline time `t`.
     fn seek(&mut self, t: Hns, cx: &mut Context<Self>) {
-        let t = t.min(self.timeline.total());
+        let t = t.clamp(Hns::ZERO, self.timeline.total());
         let Some((i, _)) = self.timeline.locate(t) else { return };
         if self.ffmpeg.is_none() {
             return;
@@ -826,6 +978,9 @@ impl EditorView {
             self.scrub_pending = Some(t);
         } else {
             self.show_still(t);
+        }
+        if self.selected != Some(i) {
+            self.selected_point = None;
         }
         self.selected = Some(i);
         self.ensure_ticking(cx);
@@ -894,6 +1049,7 @@ impl EditorView {
         let Some((first, src)) = self.timeline.locate(at) else { return };
         let Some(ffmpeg) = self.ffmpeg.as_ref() else { return };
         self.paused_on_blur = false;
+        self.sync_live_mix();
         let items: Vec<Item> = self
             .timeline
             .pieces
@@ -905,14 +1061,15 @@ impl EditorView {
                 if piece.gap {
                     return Item::gap(from, piece.b);
                 }
-                let tracks = mixed_tracks(&piece.tracks, &self.mix);
-                let (sounds, solo) = build_piece_sounds(&tracks, from - piece.a, self.solo);
+                // Pass unmixed piece tracks + solo=None so `LiveMixState` applies Mute/Solo/Gain
+                // atomically on the mixer thread without ever restarting ffmpeg or WASAPI.
+                let (sounds, _) = build_piece_sounds(&piece.tracks, from - piece.a, None);
                 Item {
                     path: self.sources[piece.source].path.clone(),
                     from,
                     to: piece.b,
                     sounds,
-                    solo,
+                    solo: None,
                 }
             })
             .collect();
@@ -985,7 +1142,21 @@ impl EditorView {
                             busy = this.player.busy();
                         }
                         if this.player.playing {
-                            this.selected = this.timeline.locate(this.player.playhead).map(|l| l.0);
+                            let next_sel = this.timeline.locate(this.player.playhead).map(|l| l.0);
+                            if this.selected != next_sel {
+                                this.selected_point = None;
+                            }
+                            this.selected = next_sel;
+                            if this.zoom > 1.01 && this.scrollbar_drag.is_none() {
+                                let vw = this.viewport_width();
+                                this.pan_x = model::auto_scroll_pan(
+                                    this.to_disp(this.player.playhead),
+                                    this.disp_total(),
+                                    vw,
+                                    this.zoom,
+                                    this.pan_x,
+                                );
+                            }
                         }
                         cx.notify();
                         if !busy {
@@ -1002,36 +1173,31 @@ impl EditorView {
         .detach();
     }
 
-    /// Whether a split at timeline time `t` would work (see [`Timeline::can_split_at`]).
-    fn can_split(&self, t: Hns) -> bool {
-        self.timeline
-            .locate(t)
-            .and_then(|(i, _)| self.sources.get(self.timeline.pieces[i].source))
-            .is_some_and(|s| self.timeline.can_split_at(t, &s.info.keyframes))
-    }
-
-    /// A click with the Split tool: moves the playhead there and cuts, unless the razor line was
-    /// showing as blocked.
-    fn click_split(&mut self, t: Hns, cx: &mut Context<Self>) {
-        self.seek(t, cx);
-        if self.can_split(t) {
-            self.split_at(t, cx);
-        }
-    }
-
+    /// Returns whether any interactive drag/scrub was active on entry.
     fn release(&mut self, cx: &mut Context<Self>) {
+        let was_active = self.sel_anchor.is_some()
+            || self.moving.is_some()
+            || self.drag.is_some()
+            || self.trim.is_some()
+            || self.ranging
+            || self.scrubbing
+            || self.scrollbar_drag.is_some();
+
+        self.scrollbar_drag = None;
         if self.sel_anchor.take().is_some() {
             let total = self.timeline.total();
             self.sel = self.sel.and_then(|(a, b)| model::clamp_range(a, b, total));
         }
-        if let Some(m) = self.moving.take()
-            && m.active
-            && m.target != m.from
-        {
-            self.commit_move(m.from, m.target, cx);
+        let mut click_seek = None;
+        if let Some(m) = self.moving.take() {
+            if m.active && m.target != m.from {
+                self.commit_move(m.from, m.target, cx);
+            } else if !m.active {
+                click_seek = Some((m.from, m.click_t));
+            }
         }
-        let edited_audio = self.drag.is_some();
-        let trimmed = self.trim.take().is_some();
+        let edited_audio = self.drag.as_ref().is_some_and(|d| d.before.is_none());
+        let trimmed = self.trim.take().is_some_and(|t| t.before.is_none());
         if trimmed {
             // The trim may have shortened the timeline under the playhead.
             self.player.playhead = self.player.playhead.min(self.timeline.total());
@@ -1047,6 +1213,16 @@ impl EditorView {
         if edited_audio {
             self.restart_if_playing(cx);
         }
+        if let Some((piece_idx, t)) = click_seek {
+            self.selected_point = None;
+            self.seek(t, cx);
+            if piece_idx < self.timeline.pieces.len() {
+                self.selected = Some(piece_idx);
+            }
+        }
+        if was_active {
+            cx.notify();
+        }
     }
 
     /// Silences the picked stretch of its track.
@@ -1058,7 +1234,9 @@ impl EditorView {
             return;
         }
         self.checkpoint();
-        self.timeline.pieces[i].tracks[t].silence(a.min(b), a.max(b), span);
+        if let Some(edit) = self.timeline.pieces.get_mut(i).and_then(|p| p.tracks.get_mut(t)) {
+            edit.silence(a.min(b), a.max(b), span);
+        }
         // Playback restarts at the playhead so the new edit is heard.
         let at = self.player.playhead;
         if self.player.playing {
@@ -1070,92 +1248,174 @@ impl EditorView {
 
     /// Where, in piece `i`, timeline x `x` falls, as time from the piece's start.
     fn piece_time(&self, i: usize, x: Pixels) -> Hns {
+        let Some(piece) = self.timeline.pieces.get(i) else { return Hns::ZERO };
         let t = self.time_at(x) - self.timeline.start_of(i);
-        t.clamp(Hns::ZERO, self.timeline.pieces[i].span())
+        t.clamp(Hns::ZERO, piece.span())
     }
 
-    /// A press on audio lane `t`: in Split mode splits at the clicked time; in Select mode grabs a
-    /// volume point (Shift removes it), starts a new one on the line, or selects/scrubs.
+    /// Hit-tests audio lane `t` at window `(x, y)` for existing volume points and the envelope line.
+    fn hit_test_lane_envelope(&self, t: usize, x: Pixels, y: Pixels) -> Option<HoverEnvelope> {
+        const GRAB: f32 = 9.0;
+        let here = self.time_at(x);
+        let lane = self.lanes.borrow().get(t).copied()?;
+        let (i, _) = self.timeline.locate(here)?;
+        let piece = self.timeline.pieces.get(i)?;
+        if piece.gap {
+            return None;
+        }
+        let edit = piece.tracks.get(t)?;
+        let span = piece.span();
+        let bounds = self.strip.get();
+        let vw = f32::from(bounds.size.width).max(1.0);
+        let total = self.disp_total();
+        let start = self.to_disp(self.timeline.start_of(i));
+        let to_x =
+            |at: Hns| model::disp_to_viewport_x(start + at, total, vw, self.zoom, self.pan_x);
+        let (mx, my) = (f32::from(x - bounds.origin.x), f32::from(y - lane.origin.y));
+        let y_of = |db: f64| model::db_to_frac(db) * LANE_HEIGHT;
+        let line = edit.line(span);
+        let near = |pt: &model::EnvPoint| {
+            (to_x(pt.at) - mx).abs() <= GRAB && (y_of(pt.db) - my).abs() <= GRAB
+        };
+        let point = if edit.has_line() { line.iter().position(near) } else { None };
+        let at = self.piece_time(i, x);
+        let on_line = (y_of(edit.db_at(at)) - my).abs() <= GRAB && at > Hns::ZERO && at < span;
+        if point.is_some() || on_line {
+            let db = model::frac_to_db(my / LANE_HEIGHT);
+            Some(HoverEnvelope { piece: i, track: t, at, db, point })
+        } else {
+            None
+        }
+    }
+
+    /// Updates envelope hover highlight while moving over audio lanes.
+    fn update_lane_hover(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let mut next = None;
+        let lanes = self.lanes.borrow();
+        for (t, lane) in lanes.iter().enumerate() {
+            if lane.size.height > px(0.)
+                && ev.position.y >= lane.origin.y
+                && ev.position.y <= lane.origin.y + lane.size.height
+            {
+                drop(lanes);
+                next = self.hit_test_lane_envelope(t, ev.position.x, ev.position.y);
+                break;
+            }
+        }
+        let changed = match (self.hover_env, next) {
+            (None, None) => false,
+            (Some(a), Some(b)) => {
+                a.piece != b.piece
+                    || a.track != b.track
+                    || a.point != b.point
+                    || (a.at - b.at).ticks().abs() > 200_000
+            }
+            _ => true,
+        };
+        if changed {
+            self.hover_env = next;
+            cx.notify();
+        }
+    }
+
+    /// A press on audio lane `t`:
+    /// - Double-click or Alt+Click on the envelope line inserts a volume keyframe.
+    /// - Single-click on an existing point selects & drags it (Shift+Click removes interior point).
+    /// - Shift+drag selects a track silence range (`self.range`).
+    /// - Plain single-click / drag scrubs the playhead and selects the piece.
     fn press_lane(&mut self, t: usize, ev: &MouseDownEvent, cx: &mut Context<Self>) {
         let here = self.time_at(ev.position.x);
+        self.sel = None;
+        let hit = self.hit_test_lane_envelope(t, ev.position.x, ev.position.y);
+        if let Some(h) = hit
+            && let Some(k) = h.point
+        {
+            self.selected = Some(h.piece);
+            if ev.modifiers.shift {
+                let len = self
+                    .timeline
+                    .pieces
+                    .get(h.piece)
+                    .and_then(|p| p.tracks.get(t))
+                    .map_or(0, |e| e.points.len());
+                if k != 0 && k + 1 != len {
+                    self.checkpoint();
+                    if let Some(edit) =
+                        self.timeline.pieces.get_mut(h.piece).and_then(|p| p.tracks.get_mut(t))
+                    {
+                        edit.remove_point(k);
+                    }
+                    self.selected_point = None;
+                    self.restart_if_playing(cx);
+                }
+            } else {
+                self.selected_point = Some((h.piece, t, k));
+                self.drag = Some(PointDrag {
+                    piece: h.piece,
+                    track: t,
+                    point: k,
+                    before: Some(self.snapshot()),
+                });
+            }
+            cx.notify();
+            return;
+        }
+        // Double-click or Alt+Click inserts a volume envelope keyframe on/near the line.
+        if (ev.click_count >= 2 || ev.modifiers.alt)
+            && let Some(h) = hit
+        {
+            let Some(span) = self.timeline.pieces.get(h.piece).map(Piece::span) else { return };
+            self.checkpoint();
+            self.selected = Some(h.piece);
+            if let Some(edit) =
+                self.timeline.pieces.get_mut(h.piece).and_then(|p| p.tracks.get_mut(t))
+            {
+                let k = edit.add_point(h.at, h.db, span);
+                self.selected_point = Some((h.piece, t, k));
+                self.drag = Some(PointDrag { piece: h.piece, track: t, point: k, before: None });
+            }
+            cx.notify();
+            return;
+        }
         if ev.modifiers.alt {
             let at = self.snapped_time_at(ev.position.x);
             self.begin_range(at);
             cx.notify();
             return;
         }
-        self.sel = None;
-        if self.tool == TimelineTool::Split {
-            self.click_split(here, cx);
-            return;
-        }
-        const GRAB: f32 = 9.0;
-        let lane = self.lanes.borrow().get(t).copied();
-        let (Some(lane), Some((i, _))) = (lane, self.timeline.locate(here)) else {
-            self.begin_scrub();
-            self.seek(here, cx);
-            return;
-        };
-        if self.timeline.pieces[i].gap {
-            // A gap has no sound to edit: the press just moves the playhead there.
-            self.begin_scrub();
-            self.seek(here, cx);
-            return;
-        }
-        let span = self.timeline.pieces[i].span();
-        let bounds = self.strip.get();
-        let total = self.disp_total();
-        let start = self.to_disp(self.timeline.start_of(i));
-        let to_x = |at: Hns| model::time_to_x(start + at, total, f32::from(bounds.size.width));
-        let (mx, my) =
-            (f32::from(ev.position.x - bounds.origin.x), f32::from(ev.position.y - lane.origin.y));
-        let y_of = |db: f64| model::db_to_frac(db) * LANE_HEIGHT;
-        let edit = &self.timeline.pieces[i].tracks[t];
-        let line = edit.line(span);
-        let near = |pt: &model::EnvPoint| {
-            (to_x(pt.at) - mx).abs() <= GRAB && (y_of(pt.db) - my).abs() <= GRAB
-        };
-        let grabbed = if edit.has_line() { line.iter().position(near) } else { None };
-        let at = self.piece_time(i, ev.position.x);
-        let on_line = (y_of(edit.db_at(at)) - my).abs() <= GRAB && at > Hns::ZERO && at < span;
-        if let Some(k) = grabbed {
-            self.checkpoint();
+        if ev.modifiers.shift
+            && let Some((i, _)) = self.timeline.locate(here)
+            && !self.timeline.pieces[i].gap
+        {
+            let at = self.piece_time(i, ev.position.x);
             self.selected = Some(i);
-            if ev.modifiers.shift {
-                if k != 0 && k + 1 != line.len() {
-                    self.timeline.pieces[i].tracks[t].remove_point(k);
-                }
-            } else {
-                self.drag = Some((i, t, k));
-            }
-            cx.notify();
-        } else if on_line {
-            self.checkpoint();
-            self.selected = Some(i);
-            let db = model::frac_to_db(my / LANE_HEIGHT);
-            let k = self.timeline.pieces[i].tracks[t].add_point(at, db, span);
-            self.drag = Some((i, t, k));
-            cx.notify();
-        } else {
-            // Drag across the lane to pick a stretch; a plain click just moves the playhead.
+            self.selected_point = None;
             self.range = Some((t, i, at, at));
             self.ranging = true;
-            self.seek(here, cx);
+            cx.notify();
+            return;
         }
+        // Plain click / drag scrubs the playhead and selects the piece cleanly.
+        self.selected_point = None;
+        self.range = None;
+        self.begin_scrub();
+        self.seek(here, cx);
     }
 
-    /// Where piece `i` is drawn on the timeline (x of its start and end), when no edge is being
-    /// dragged.
+    /// Where piece `i` is drawn in viewport coordinates `(x0, x1)` when no edge is being dragged.
     fn piece_span_x(&self, i: usize) -> (f32, f32) {
-        let width = f32::from(self.strip.get().size.width).max(1.0);
+        let vw = self.viewport_width();
         let total = self.disp_total();
         let start = self.to_disp(self.timeline.start_of(i));
         let end = start + self.timeline.pieces[i].span();
-        (model::time_to_x(start, total, width), model::time_to_x(end, total, width))
+        (
+            model::disp_to_viewport_x(start, total, vw, self.zoom, self.pan_x),
+            model::disp_to_viewport_x(end, total, vw, self.zoom, self.pan_x),
+        )
     }
 
-    /// Follows the mouse while a pressed piece is dragged: once past the threshold, works out
-    /// where it would land.
+    /// Follows the mouse while a pressed piece is dragged: once past the 8 px hysteresis threshold,
+    /// works out where it would land.
     fn drag_move(&mut self, ev: &MouseMoveEvent) {
         let Some(m) = self.moving.as_ref() else { return };
         let dx = f32::from(ev.position.x) - m.x0;
@@ -1266,8 +1526,14 @@ impl EditorView {
         };
         self.problem = None;
         self.range = None;
-        self.selected = self.timeline.locate(start).map(|l| l.0);
-        self.seek(start, cx);
+        self.selected_point = None;
+        if self.timeline.pieces.is_empty() {
+            self.selected = None;
+            self.player.reset();
+        } else {
+            self.selected = self.timeline.locate(start).map(|l| l.0);
+            self.seek(start, cx);
+        }
         cx.notify();
     }
 
@@ -1286,10 +1552,21 @@ impl EditorView {
         self.apply_gain();
     }
 
-    /// Hands the preview its master gain; the mixer picks it up on its next chunk, so it is
-    /// heard at once without restarting playback.
+    /// Hands the preview its master gain and syncs all live mixer state atomically.
     fn apply_gain(&self) {
         self.player.set_gain(volume_gain(self.volume, self.muted));
+    }
+
+    /// Pushes current `solo`, per-track `mix`, and master preview volume to the lock-free
+    /// [`LiveMixState`] read directly by the PCM mixer thread (zero restarts, zero stutter).
+    fn sync_live_mix(&self) {
+        let live = self.player.live_mix();
+        live.set_preview_gain(volume_gain(self.volume, self.muted));
+        live.set_solo(self.solo);
+        for t in 0..self.mix.len().max(player::MAX_LIVE_TRACKS) {
+            let m = self.mix.get(t).copied().unwrap_or_default();
+            live.set_track(t, m.mute, m.gain_db);
+        }
     }
 
     /// Copies the volume into the app's settings and draft (so a later Settings save keeps it)
@@ -1374,37 +1651,62 @@ impl EditorView {
     }
 
     /// Drags the grabbed piece edge to the mouse, from the piece as it was when grabbed.
+    /// Defers pushing the undo snapshot until the piece actually changes.
     fn drag_edge(&mut self, ev: &MouseMoveEvent) {
-        let Some(t) = &self.trim else { return };
+        let Some(t) = self.trim.as_mut() else { return };
         let Some(source) = self.sources.get(t.orig.source) else { return };
         let by = Hns::from_ticks((f64::from(f32::from(ev.position.x) - t.x0) * t.per_px) as i64);
         let (a, b) = if t.left { (t.orig.a + by, t.orig.b) } else { (t.orig.a, t.orig.b + by) };
         let trimmed = t.orig.trimmed(a, b, source.info.duration);
-        if let Some(piece) = self.timeline.pieces.get_mut(t.index) {
+        let changed = trimmed != t.orig;
+        let idx = t.index;
+        let before = if changed { t.before.take() } else { None };
+        if let Some(snap) = before {
+            self.push_snapshot(snap);
+        }
+        if let Some(piece) = self.timeline.pieces.get_mut(idx) {
             *piece = trimmed;
         }
     }
 
-    /// Moves the grabbed
+    /// Moves the grabbed volume envelope point, deferring undo checkpoint until first move.
     fn drag_point(&mut self, ev: &MouseMoveEvent) {
-        let Some((i, t, k)) = self.drag else { return };
+        let Some(d) = self.drag.as_ref() else { return };
+        let (i, t, k) = (d.piece, d.track, d.point);
         let Some(lane) = self.lanes.borrow().get(t).copied() else { return };
-        if i >= self.timeline.pieces.len() {
-            return;
-        }
-        let span = self.timeline.pieces[i].span();
+        let Some(piece) = self.timeline.pieces.get(i) else { return };
+        let span = piece.span();
         let at = self.piece_time(i, ev.position.x);
         let frac = f32::from(ev.position.y - lane.origin.y) / LANE_HEIGHT;
-        self.timeline.pieces[i].tracks[t].move_point(k, at, model::frac_to_db(frac), span);
+        let db = model::frac_to_db(frac);
+        if let Some(snap) = self.drag.as_mut().and_then(|d| d.before.take()) {
+            self.push_snapshot(snap);
+        }
+        if let Some(edit) = self.timeline.pieces.get_mut(i).and_then(|p| p.tracks.get_mut(t)) {
+            edit.move_point(k, at, db, span);
+        }
     }
 
-    /// Remembers the pieces as they are, before a change.
-    fn checkpoint(&mut self) {
-        self.undo.push(self.timeline.pieces.clone());
+    fn snapshot(&self) -> HistorySnapshot {
+        HistorySnapshot {
+            pieces: self.timeline.pieces.clone(),
+            mix: self.mix.clone(),
+            solo: self.solo,
+        }
+    }
+
+    fn push_snapshot(&mut self, snap: HistorySnapshot) {
+        self.undo.push(snap);
         if self.undo.len() > 100 {
             self.undo.remove(0);
         }
         self.redo.clear();
+    }
+
+    /// Remembers the pieces and mixer configuration as they are, before a change.
+    fn checkpoint(&mut self) {
+        let snap = self.snapshot();
+        self.push_snapshot(snap);
     }
 
     /// Steps back (`forward` false) or forward through the history.
@@ -1415,19 +1717,36 @@ impl EditorView {
             (&mut self.undo, &mut self.redo)
         };
         let Some(state) = from.pop() else { return };
-        to.push(std::mem::replace(&mut self.timeline.pieces, state));
-        // The restored state may have fewer tracks than the soloed one.
+        let current = HistorySnapshot {
+            pieces: std::mem::replace(&mut self.timeline.pieces, state.pieces),
+            mix: std::mem::replace(&mut self.mix, state.mix),
+            solo: std::mem::replace(&mut self.solo, state.solo),
+        };
+        to.push(current);
         let tracks = self.timeline.pieces.first().map_or(0, |p| p.tracks.len());
+        if self.mix_sliders.len() < tracks {
+            self.mix_sliders.resize_with(tracks, SliderState::default);
+        }
         if self.solo.is_some_and(|s| s >= tracks) {
             self.solo = None;
         }
+        self.sync_live_mix();
         self.problem = None;
         self.drag = None;
+        self.trim = None;
+        self.moving = None;
+        self.hover_env = None;
+        self.selected_point = None;
         self.range = None;
         self.sel = None;
-        let at = self.player.playhead.min(self.timeline.total());
-        self.selected = self.timeline.locate(at).map(|l| l.0);
-        self.seek(at, cx);
+        if self.timeline.pieces.is_empty() {
+            self.selected = None;
+            self.player.reset();
+        } else {
+            let at = self.player.playhead.min(self.timeline.total());
+            self.selected = self.timeline.locate(at).map(|l| l.0);
+            self.seek(at, cx);
+        }
         cx.notify();
     }
 
@@ -1469,25 +1788,17 @@ impl EditorView {
         self.join_at(i, cx);
     }
 
-    /// Switches the active timeline tool (`V` = Select, `S` = Split).
-    fn set_tool(&mut self, tool: TimelineTool, cx: &mut Context<Self>) {
-        if self.tool != tool {
-            self.tool = tool;
-            cx.notify();
-        }
-    }
-
     /// Cuts the piece at timeline time `at` in two.
     fn split_at(&mut self, at: Hns, cx: &mut Context<Self>) {
         let Some((i, _)) = self.timeline.locate(at) else { return };
         let Some(piece) = self.timeline.pieces.get(i) else { return };
         let keyframes = &self.sources[piece.source].info.keyframes;
-        let before = self.timeline.pieces.clone();
+        let before = self.snapshot();
         match self.timeline.split(at, keyframes) {
             Ok(new) => {
-                self.undo.push(before);
-                self.redo.clear();
+                self.push_snapshot(before);
                 self.problem = None;
+                self.selected_point = None;
                 self.selected = Some(new);
                 self.structure_changed(cx);
             }
@@ -1501,20 +1812,69 @@ impl EditorView {
         self.split_at(self.player.playhead, cx);
     }
 
-    /// Removes the selected piece; the ones after it close up.
+    /// Trims the selected piece's In (`trim_in = true`) or Out (`trim_in = false`) edge to the
+    /// playhead (`I` / `O`).
+    fn trim_selected_to_playhead(&mut self, trim_in: bool, cx: &mut Context<Self>) {
+        let Some(i) = self.selected else { return };
+        let Some(piece) = self.timeline.pieces.get(i) else { return };
+        let duration = self.sources.get(piece.source).map_or(piece.b, |s| s.info.duration);
+        let piece_start = self.timeline.start_of(i);
+        let Some(next) = model::trim_edge_to_playhead(
+            piece,
+            piece_start,
+            self.player.playhead,
+            duration,
+            trim_in,
+        ) else {
+            return;
+        };
+        self.checkpoint();
+        self.timeline.pieces[i] = next;
+        self.selected_point = None;
+        self.problem = None;
+        let target = if trim_in {
+            self.timeline.start_of(i)
+        } else {
+            (self.timeline.start_of(i) + self.timeline.pieces[i].span()).min(self.timeline.total())
+        };
+        self.seek(target, cx);
+        self.restart_if_playing(cx);
+        cx.notify();
+    }
+
+    /// Deletes the currently selected volume point (if any), else the selected piece.
     fn delete_selected(&mut self, cx: &mut Context<Self>) {
+        if let Some((pi, t, k)) = self.selected_point.take()
+            && let Some(piece) = self.timeline.pieces.get(pi)
+            && let Some(edit) = piece.tracks.get(t)
+        {
+            let len = edit.points.len();
+            if k > 0 && k + 1 < len {
+                self.checkpoint();
+                if let Some(edit) =
+                    self.timeline.pieces.get_mut(pi).and_then(|p| p.tracks.get_mut(t))
+                {
+                    edit.remove_point(k);
+                }
+                self.restart_if_playing(cx);
+                cx.notify();
+                return;
+            }
+        }
         let Some(i) = self.selected else { return };
         let at = self.timeline.start_of(i);
         self.checkpoint();
         self.timeline.delete(i);
         self.range = None;
         self.sel = None;
+        self.selected_point = None;
         self.problem = None;
-        self.seek(at, cx);
         if self.timeline.pieces.is_empty() {
             self.selected = None;
-            // Nothing is left to play: stop the player so it doesn't run on over a stale piece.
-            self.player.pause();
+            // Nothing left on the timeline: clear shown frame, pause playback, and reset playhead.
+            self.player.reset();
+        } else {
+            self.seek(at.min(self.timeline.total()), cx);
         }
         cx.notify();
     }
@@ -1546,33 +1906,26 @@ impl EditorView {
             f(edit);
             self.restart_if_playing(cx);
             cx.notify();
+        } else {
+            self.undo.pop();
         }
     }
 
-    /// Solos `track` in preview (`None` returns to the full mix of individual tracks).
+    /// Solos `track` in preview (`None` returns to the full mix of individual tracks). Applied
+    /// immediately without restarting ffmpeg or WASAPI.
     fn set_solo(&mut self, track: Option<usize>, cx: &mut Context<Self>) {
         self.solo = track;
-        self.restart_if_playing(cx);
+        self.sync_live_mix();
         cx.notify();
     }
 
-    /// Changes track `t`'s mixer settings; playback picks them up once they settle.
+    /// Changes track `t`'s mixer settings immediately via lock-free [`LiveMixState`].
     fn edit_mix(&mut self, t: usize, cx: &mut Context<Self>, f: impl FnOnce(&mut TrackMix)) {
         if self.mix.len() <= t {
             self.mix.resize(t + 1, TrackMix::default());
         }
         f(&mut self.mix[t]);
-        self.mix_gen = self.mix_gen.wrapping_add(1);
-        let generation = self.mix_gen;
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(MIX_SETTLE).await;
-            let _ = this.update(cx, |this, cx| {
-                if this.mix_gen == generation {
-                    this.restart_if_playing(cx);
-                }
-            });
-        })
-        .detach();
+        self.sync_live_mix();
         cx.notify();
     }
 
@@ -1651,6 +2004,7 @@ impl EditorView {
                     .id(("track-gain-reset", t))
                     .w(px(56.))
                     .text_size(px(theme::TEXT_CAPTION))
+                    .font_features(tabular_features())
                     .text_color(rgb(if m.gain_db == 0.0 { theme::MUTED_FG } else { theme::FG }))
                     .cursor_pointer()
                     .on_click(
@@ -1705,7 +2059,7 @@ impl EditorView {
 
     /// Done: asks what to do unless a choice was remembered.
     fn done(&mut self, cx: &mut Context<Self>) {
-        if self.timeline.pieces.is_empty() || matches!(self.export, Export::Running(_)) {
+        if self.timeline.pieces.is_empty() || matches!(self.export, Export::Running { .. }) {
             return;
         }
         match self.finish {
@@ -1753,19 +2107,30 @@ impl EditorView {
         }
     }
 
-    /// Saves each of pieces `which` as its own file next to its clip. The timeline is untouched,
-    /// so editing carries on.
+    /// Saves each non-gap piece in `which` as its own file next to its clip. The timeline is
+    /// untouched, so editing carries on.
     fn extract(&mut self, which: &[usize], cx: &mut Context<Self>) {
-        if matches!(self.export, Export::Running(_)) {
+        if matches!(self.export, Export::Running { .. }) {
             return;
         }
-        let plans = match self.plans(which) {
+        let non_gap: Vec<usize> = which
+            .iter()
+            .copied()
+            .filter(|&i| self.timeline.pieces.get(i).is_some_and(|p| !p.gap))
+            .collect();
+        if non_gap.is_empty() {
+            return self.fail(
+                "Only black gaps are on the timeline \u{2014} nothing to extract.".into(),
+                cx,
+            );
+        }
+        let plans = match self.plans(&non_gap) {
             Ok(plans) => plans,
             Err(message) => return self.fail(message, cx),
         };
         let mut taken: Vec<PathBuf> = Vec::new();
         let mut jobs = Vec::new();
-        for (&i, plan) in which.iter().zip(plans) {
+        for (&i, plan) in non_gap.iter().zip(plans) {
             let source = &self.sources[self.timeline.pieces[i].source].path;
             let tag = format!("clip {}", self.timeline.label(i));
             let output = model::numbered_name(
@@ -1777,7 +2142,7 @@ impl EditorView {
             taken.push(output.clone());
             jobs.push((vec![plan], output));
         }
-        self.run_jobs("Extracting.", jobs, cx);
+        self.run_jobs("Extracting", jobs, cx);
     }
 
     fn fail(&mut self, message: String, cx: &mut Context<Self>) {
@@ -1785,7 +2150,16 @@ impl EditorView {
         cx.notify();
     }
 
-    /// Runs each job (its plans joined into its output file) one after another in the background.
+    /// Cancels an active export, killing its ffmpeg child process and deleting partial outputs.
+    fn cancel_export(&mut self, cx: &mut Context<Self>) {
+        if let Export::Running { progress, .. } = &self.export {
+            progress.cancel();
+            cx.notify();
+        }
+    }
+
+    /// Runs each job (its plans joined into its output file) one after another in the background,
+    /// streaming live progress and supporting cancellation.
     fn run_jobs(
         &mut self,
         label: &str,
@@ -1795,23 +2169,82 @@ impl EditorView {
         let Some(ffmpeg) = self.ffmpeg.clone() else { return };
         let sources: Vec<PathBuf> = self.sources.iter().map(|s| s.path.clone()).collect();
         let infos: Vec<StreamInfo> = self.sources.iter().map(|s| s.info.stream).collect();
-        self.export = Export::Running(label.to_owned());
+        let progress = Arc::new(ExportProgress::new());
+        self.export = Export::Running { label: label.to_owned(), progress: Arc::clone(&progress) };
         let generation = self.generation;
         cx.notify();
+
+        // Refresh UI progress smoothly at ~10 Hz while the background export runs.
+        let poll_progress = Arc::clone(&progress);
+        cx.spawn(async move |this, cx| {
+            let mut last_pct = -1i32;
+            loop {
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+                let pct = (poll_progress.fraction() * 100.0).round() as i32;
+                let keep = this
+                    .update(cx, |this, cx| {
+                        if this.generation != generation
+                            || !matches!(this.export, Export::Running { .. })
+                        {
+                            return false;
+                        }
+                        if pct != last_pct || poll_progress.is_cancelled() {
+                            last_pct = pct;
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let job_progress = Arc::clone(&progress);
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
+                    let count = jobs.len().max(1) as f32;
                     let mut files = Vec::new();
                     let mut took = Duration::ZERO;
-                    for (plans, output) in jobs {
-                        took += export::run(&ffmpeg, &plans, &sources, &infos, &output)?;
+                    for (idx, (plans, output)) in jobs.into_iter().enumerate() {
+                        let base = idx as f32 / count;
+                        let span = 1.0 / count;
+                        took += export::run(
+                            &ffmpeg,
+                            &plans,
+                            &sources,
+                            &infos,
+                            &output,
+                            base,
+                            span,
+                            &job_progress,
+                        )?;
                         files.push(output);
                     }
                     Ok::<_, anyhow::Error>((files, took))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                if progress.is_cancelled()
+                    || matches!(
+                        result.as_ref().err().and_then(|e| e.downcast_ref::<FfmpegError>()),
+                        Some(FfmpegError::Cancelled)
+                    )
+                {
+                    if generation == this.generation {
+                        this.export = Export::Idle;
+                    }
+                    let _ = this.app.update(cx, |app, cx| {
+                        app.notify(NoticeLevel::Info, "Export cancelled.");
+                        cx.notify();
+                    });
+                    cx.notify();
+                    return;
+                }
                 let export = match result {
                     Ok((files, took)) => Export::Done { files, took },
                     Err(error) => Export::Failed(format!("{error:#}")),
@@ -1857,6 +2290,8 @@ impl EditorView {
 
     fn key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &ev.keystroke;
+        let no_mods =
+            !(k.modifiers.control || k.modifiers.alt || k.modifiers.platform || k.modifiers.shift);
         let plain = !(k.modifiers.control || k.modifiers.alt || k.modifiers.platform);
         match k.key.as_str() {
             // Esc drops a piece being dragged back where it was.
@@ -1866,7 +2301,28 @@ impl EditorView {
             }
             "f" if plain => self.set_fullscreen(!self.fullscreen, window, cx),
             "escape" if self.fullscreen => self.set_fullscreen(false, window, cx),
-            "space" if plain => self.toggle_play(cx),
+            "space" | "k" if plain => self.toggle_play(cx),
+            "left" if no_mods => {
+                let target = (self.player.playhead - STEP_FINE).max(Hns::ZERO);
+                self.seek(target, cx);
+            }
+            "right" if no_mods => {
+                let target = (self.player.playhead + STEP_FINE).min(self.timeline.total());
+                self.seek(target, cx);
+            }
+            "left" if k.modifiers.shift && !k.modifiers.control && !k.modifiers.alt => {
+                let target = (self.player.playhead - STEP_COARSE).max(Hns::ZERO);
+                self.seek(target, cx);
+            }
+            "right" if k.modifiers.shift && !k.modifiers.control && !k.modifiers.alt => {
+                let target = (self.player.playhead + STEP_COARSE).min(self.timeline.total());
+                self.seek(target, cx);
+            }
+            "home" if plain => self.seek(Hns::ZERO, cx),
+            "end" if plain => {
+                let total = self.timeline.total();
+                self.seek(total, cx);
+            }
             // The preview volume. The editor has no text field, so these keys are always free.
             "m" if plain => self.toggle_mute(cx),
             "up" if plain => self.adjust_volume(VOLUME_STEP, cx),
@@ -1883,22 +2339,28 @@ impl EditorView {
                 self.ranging = false;
                 cx.notify();
             }
-            "escape" if plain && self.tool != TimelineTool::Select => {
-                self.set_tool(TimelineTool::Select, cx);
+            "escape" if plain && self.selected_point.is_some() => {
+                self.selected_point = None;
+                cx.notify();
             }
             "g" if plain => self.gap_selection(cx),
             "delete" | "backspace" if plain && self.sel.is_some() => self.cut_selection(cx),
-            "v" if plain => self.set_tool(TimelineTool::Select, cx),
-            "s" if plain => self.set_tool(TimelineTool::Split, cx),
             "delete" | "backspace" if plain && self.range.is_some() => self.silence_range(cx),
             "delete" | "backspace" if plain => self.delete_selected(cx),
+            "s" if plain => self.split(cx),
+            "i" if plain => self.trim_selected_to_playhead(true, cx),
+            "o" if plain => self.trim_selected_to_playhead(false, cx),
             "j" if plain => self.join_selected(cx),
+            "=" | "+" if !k.modifiers.alt => self.zoom_around_playhead(1.5, cx),
+            "-" if !k.modifiers.alt => self.zoom_around_playhead(1.0 / 1.5, cx),
+            "0" if !k.modifiers.alt => self.zoom_fit(cx),
             "left" if k.modifiers.alt && !k.modifiers.control => self.shift_selected(-1, cx),
             "right" if k.modifiers.alt && !k.modifiers.control => self.shift_selected(1, cx),
             "z" if k.modifiers.control && !k.modifiers.alt => {
                 self.step_history(k.modifiers.shift, cx);
             }
             "y" if k.modifiers.control => self.step_history(true, cx),
+            "s" if k.modifiers.control && !k.modifiers.alt => self.done(cx),
             "v" if k.modifiers.control => self.paste(cx),
             _ => {}
         }
@@ -2032,6 +2494,46 @@ fn clock(t: Hns) -> String {
     format!("{}:{:02}.{}", whole / 60, whole % 60, ((secs - whole as f64) * 10.0) as u64)
 }
 
+fn with_alpha(hex: u32, a: f32) -> gpui::Rgba {
+    let mut c = rgb(hex);
+    c.a = a;
+    c
+}
+
+fn button_enabled(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    enabled: bool,
+) -> gpui::Stateful<gpui::Div> {
+    if enabled {
+        button(id, label)
+    } else {
+        let label = label.into();
+        div()
+            .id(id)
+            .border_1()
+            .border_color(rgb(theme::BORDER_SUBTLE))
+            .bg(rgb(theme::MUTED))
+            .text_color(rgb(theme::TEXT_DIM))
+            .h(px(theme::CONTROL_H))
+            .px_3()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .rounded(px(theme::RADIUS_MD))
+            .text_size(px(theme::TEXT_BODY))
+            .font_weight(FontWeight::MEDIUM)
+            .cursor_default()
+            .child(label)
+    }
+}
+
+fn tabular_features() -> gpui::FontFeatures {
+    gpui::FontFeatures(std::sync::Arc::new(vec![("tnum".to_owned(), 1)]))
+}
+
 fn muted(text: impl Into<SharedString>) -> gpui::Div {
     theme::caption(text)
 }
@@ -2051,7 +2553,7 @@ impl Render for EditorView {
                     this.handle_window_activation(window.is_window_active(), cx);
                 }));
         }
-        if !window.is_window_active() {
+        if self.window_active && !window.is_window_active() {
             self.handle_window_activation(false, cx);
         }
         // Frames that left the screen are removed from the GPU cache, or playback fills it.
@@ -2062,6 +2564,7 @@ impl Render for EditorView {
         let measured = f32::from(self.strip.get().size.width);
         if measured > 0.0 && (measured - self.drawn_width).abs() > 0.5 {
             self.drawn_width = measured;
+            self.pan_x = model::clamp_pan(self.pan_x, measured, self.zoom);
             cx.notify();
         }
         self.load_volume_prefs(cx);
@@ -2075,6 +2578,32 @@ impl Render for EditorView {
             window.focus(&focus, cx);
         }
         self.focus_pending = false;
+
+        if self.fullscreen && !self.timeline.pieces.is_empty() {
+            return div()
+                .id("editor-fullscreen-root")
+                .track_focus(&focus)
+                .size_full()
+                .on_key_down(
+                    cx.listener(|this, ev: &KeyDownEvent, window, cx| this.key(ev, window, cx)),
+                )
+                .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                    if this.scrubbing && ev.dragging() {
+                        let bounds = this.full_bar.get();
+                        let x = f32::from(ev.position.x - bounds.origin.x);
+                        let t = model::x_to_time(
+                            x,
+                            this.timeline.total(),
+                            f32::from(bounds.size.width),
+                        );
+                        this.seek(t, cx);
+                    }
+                }))
+                .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.release(cx)))
+                .child(self.full_view(cx))
+                .into_any_element();
+        }
+
         let viewport = window.viewport_size();
         let vp_h = f32::from(viewport.height);
         let vp_w = f32::from(viewport.width);
@@ -2129,6 +2658,45 @@ impl Render for EditorView {
                     }
                 }),
             )
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if this.moving.is_some() {
+                    this.drag_move(ev);
+                    cx.notify();
+                } else if this.trim.is_some() {
+                    this.drag_edge(ev);
+                    cx.notify();
+                } else if this.drag.is_some() {
+                    this.drag_point(ev);
+                    cx.notify();
+                } else if let Some((x0, pan0)) = this.scrollbar_drag {
+                    let vw = this.viewport_width();
+                    let cw = model::content_width(vw, this.zoom);
+                    let dx = f32::from(ev.position.x) - x0;
+                    if vw > 0.0 && cw > vw {
+                        let track_range = (cw - vw).max(1.0);
+                        let thumb_w = (vw * (vw / cw)).clamp(28.0, vw);
+                        let thumb_travel = (vw - thumb_w).max(1.0);
+                        this.pan_x =
+                            model::clamp_pan(pan0 + dx * track_range / thumb_travel, vw, this.zoom);
+                        cx.notify();
+                    }
+                } else if this.scrubbing {
+                    this.seek(this.time_at(ev.position.x), cx);
+                } else if this.sel_anchor.is_some() && ev.dragging() {
+                    this.drag_range(ev.position.x);
+                    cx.notify();
+                } else if this.ranging
+                    && ev.dragging()
+                    && let Some(i) = this.range.map(|r| r.1)
+                {
+                    let at = this.piece_time(i, ev.position.x);
+                    if let Some(r) = this.range.as_mut() {
+                        r.3 = at;
+                    }
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.release(cx)))
             .on_key_down(
                 cx.listener(|this, ev: &KeyDownEvent, window, cx| this.key(ev, window, cx)),
             )
@@ -2192,11 +2760,12 @@ impl Render for EditorView {
             }
         }
         if !self.timeline.pieces.is_empty() && self.editing {
+            let export_priority = self.finishing || !matches!(self.export, Export::Idle);
             // Wide windows pair the hero video with a slim right inspector and full-width timeline
             // below; narrow windows (such as 760x500) keep video + timeline together at top and
             // fold inspector + export underneath so nothing clips.
             if flex_edit {
-                let side = div()
+                let mut side = div()
                     .id("editor-side")
                     .w(px(SIDE_WIDTH))
                     .flex_none()
@@ -2205,9 +2774,12 @@ impl Render for EditorView {
                     .overflow_y_scroll()
                     .flex()
                     .flex_col()
-                    .gap_3()
-                    .children(self.inspector(cx))
-                    .child(self.finish_card(cx));
+                    .gap_3();
+                if export_priority {
+                    side = side.child(self.finish_card(cx)).children(self.inspector(cx));
+                } else {
+                    side = side.children(self.inspector(cx)).child(self.finish_card(cx));
+                }
                 let top = div()
                     .w_full()
                     .flex_1()
@@ -2226,14 +2798,12 @@ impl Render for EditorView {
                     .child(side);
                 page = page.child(top).child(self.timeline_view(cx).flex_none());
             } else if wide {
-                let side = div()
-                    .w(px(SIDE_WIDTH))
-                    .flex_none()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .children(self.inspector(cx))
-                    .child(self.finish_card(cx));
+                let mut side = div().w(px(SIDE_WIDTH)).flex_none().flex().flex_col().gap_3();
+                if export_priority {
+                    side = side.child(self.finish_card(cx)).children(self.inspector(cx));
+                } else {
+                    side = side.children(self.inspector(cx)).child(self.finish_card(cx));
+                }
                 let top = div()
                     .w_full()
                     .flex()
@@ -2247,6 +2817,14 @@ impl Render for EditorView {
                 let inspector = self.inspector(cx);
                 let finish = self.finish_card(cx);
                 let below = match (split_below, inspector) {
+                    (true, Some(insp)) if export_priority => div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap_3()
+                        .child(div().w(px(276.)).flex_none().child(finish))
+                        .child(div().flex_1().min_w_0().child(insp)),
                     (true, Some(insp)) => div()
                         .w_full()
                         .flex()
@@ -2255,26 +2833,36 @@ impl Render for EditorView {
                         .gap_3()
                         .child(div().flex_1().min_w_0().child(insp))
                         .child(div().w(px(276.)).flex_none().child(finish)),
+                    (_, Some(insp)) if export_priority => {
+                        div().w_full().flex().flex_col().gap_3().child(finish).child(insp)
+                    }
                     (_, Some(insp)) => {
                         div().w_full().flex().flex_col().gap_3().child(insp).child(finish)
                     }
                     (_, None) => div().w_full().child(finish),
                 };
-                page = page
-                    .child(self.player_view(Some(video_height), cx))
-                    .child(self.timeline_view(cx))
-                    .child(below);
+                if export_priority {
+                    page = page
+                        .child(below)
+                        .child(self.player_view(Some(video_height), cx))
+                        .child(self.timeline_view(cx));
+                } else {
+                    page = page
+                        .child(self.player_view(Some(video_height), cx))
+                        .child(self.timeline_view(cx))
+                        .child(below);
+                }
             }
         }
-        div().relative().size_full().child(page).children(
-            (self.fullscreen && !self.timeline.pieces.is_empty()).then(|| self.full_view(cx)),
-        )
+        page.into_any_element()
     }
 }
 
 impl EditorView {
     fn header(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let length = (!self.timeline.pieces.is_empty()).then(|| {
+        let has_pieces = !self.timeline.pieces.is_empty();
+        let running = matches!(self.export, Export::Running { .. });
+        let length = has_pieces.then(|| {
             format!(
                 "{} {} \u{00b7} {}",
                 self.timeline.pieces.len(),
@@ -2282,27 +2870,58 @@ impl EditorView {
                 human_duration(self.timeline.total())
             )
         });
-        let actions = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .child(
-                button("editor-pick", "Add clip")
-                    .child(icon("plus", theme::FG_SOFT).size(px(14.)))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.picking = !this.picking;
-                        cx.notify();
-                    })),
-            )
-            .children((!self.timeline.pieces.is_empty()).then(|| {
+        let mut actions = div().flex().flex_row().items_center().gap_2();
+        if has_pieces && self.editing {
+            let can_undo = !self.undo.is_empty() && !running;
+            let can_redo = !self.redo.is_empty() && !running;
+            let mut undo_btn = button_enabled("editor-undo", "Undo", can_undo);
+            if can_undo {
+                undo_btn =
+                    undo_btn.on_click(cx.listener(|this, _, _, cx| this.step_history(false, cx)));
+            }
+            let mut redo_btn = button_enabled("editor-redo", "Redo", can_redo);
+            if can_redo {
+                redo_btn =
+                    redo_btn.on_click(cx.listener(|this, _, _, cx| this.step_history(true, cx)));
+            }
+            actions = actions.child(undo_btn).child(redo_btn);
+        }
+        actions = actions.child(
+            button("editor-pick", "Add clip")
+                .child(icon("plus", theme::FG_SOFT).size(px(14.)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.picking = !this.picking;
+                    cx.notify();
+                })),
+        );
+        if has_pieces {
+            actions = actions.child(
                 button("editor-close", "Close")
                     .child(icon("x", theme::FG_SOFT).size(px(14.)))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.confirm_close = true;
                         cx.notify();
-                    }))
-            }));
+                    })),
+            );
+            let export_label = match &self.export {
+                Export::Running { progress, .. } => {
+                    format!("Exporting {:.0}%", (progress.fraction() * 100.0).clamp(0.0, 100.0))
+                }
+                _ => "Export".to_owned(),
+            };
+            let mut export_btn = button_primary_if("header-export", export_label, !running)
+                .font_features(tabular_features())
+                .child(
+                    icon("download", if running { theme::TEXT_DIM } else { theme::PRIMARY_FG })
+                        .size(px(14.)),
+                );
+            if !running {
+                export_btn = export_btn
+                    .child(kbd("Ctrl+S"))
+                    .on_click(cx.listener(|this, _, _, cx| this.done(cx)));
+            }
+            actions = actions.child(export_btn);
+        }
         div()
             .flex_none()
             .flex()
@@ -2323,6 +2942,7 @@ impl EditorView {
                     .border_color(rgb(theme::BORDER))
                     .text_size(px(theme::TEXT_CAPTION))
                     .font_weight(FontWeight::MEDIUM)
+                    .font_features(tabular_features())
                     .text_color(rgb(theme::FG_SOFT))
                     .child(meta)
             }))
@@ -2382,7 +3002,7 @@ impl EditorView {
                         .line_height(px(22.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(theme::FG))
-                        .child("Drop a video here"),
+                        .child("Add a clip to start editing"),
                 )
                 .child(
                     div()
@@ -2390,26 +3010,45 @@ impl EditorView {
                         .line_height(px(18.))
                         .text_color(rgb(theme::MUTED_FG))
                         .child(if self.picking {
-                            "Or pick one of your clips below"
+                            "Pick one of your clips below"
+                        } else if !self.undo.is_empty() {
+                            "Drop an MP4 or MKV anywhere on this window, choose one below, or press Ctrl+Z to undo."
                         } else {
                             "Drop an MP4 or MKV anywhere on this window, or choose one below"
                         }),
                 ),
         )
         .child(
-            button_primary(
-                "editor-choose",
-                if self.picking { "Hide clips" } else { "Choose a clip" },
-            )
-            .h(px(theme::CONTROL_H_LG))
-            .px_4()
-            .child(icon("folder-open", theme::PRIMARY_FG).size(px(15.)))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                this.picking = !this.picking;
-                cx.notify();
-            })),
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    button_primary(
+                        "editor-choose",
+                        if self.picking { "Hide clips" } else { "Choose a clip" },
+                    )
+                    .h(px(theme::CONTROL_H_LG))
+                    .px_4()
+                    .child(icon("folder-open", theme::PRIMARY_FG).size(px(15.)))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.picking = !this.picking;
+                        cx.notify();
+                    })),
+                )
+                .children((!self.undo.is_empty()).then(|| {
+                    button("drop-undo", "Undo")
+                        .h(px(theme::CONTROL_H_LG))
+                        .px_4()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.step_history(false, cx);
+                        }))
+                })),
         )
         .child(
             div()
@@ -2523,19 +3162,20 @@ impl EditorView {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let path = path.clone();
                             if this.sources.is_empty() {
-                                let (ffmpeg, store, bitrate) = this
+                                let (finish, ffmpeg, store, bitrate) = this
                                     .app
                                     .upgrade()
                                     .map(|a| {
                                         let a = a.read(cx);
                                         (
+                                            Some(a.settings.editor.finish),
                                             a.settings.editor.ffmpeg_path.clone(),
                                             a.store.clone(),
                                             a.settings.audio.bitrate_kbps * 1_000,
                                         )
                                     })
-                                    .unwrap_or((None, None, this.bitrate_bps));
-                                this.open(path, false, None, ffmpeg, store, bitrate, cx);
+                                    .unwrap_or((None, None, None, this.bitrate_bps));
+                                this.open(path, false, finish, ffmpeg, store, bitrate, cx);
                             } else {
                                 this.add_clip(path, cx);
                             }
@@ -2656,6 +3296,7 @@ impl EditorView {
             .border_1()
             .border_color(rgb(theme::BORDER_SUBTLE))
             .text_size(px(theme::TEXT_CAPTION))
+            .font_features(tabular_features())
             .child(
                 div()
                     .font_weight(FontWeight::MEDIUM)
@@ -2665,97 +3306,6 @@ impl EditorView {
             .child(div().text_color(rgb(theme::TEXT_DIM)).child("/"))
             .child(div().text_color(rgb(theme::MUTED_FG)).child(clock(total)));
 
-        let tool_chip = self.editing.then(|| {
-            let select_active = self.tool == TimelineTool::Select;
-            let split_active = self.tool == TimelineTool::Split;
-            let select_btn = div()
-                .id("editor-tool-select")
-                .tab_stop(true)
-                .role(Role::RadioButton)
-                .aria_label("Select tool (V)")
-                .aria_selected(select_active)
-                .h(px(24.))
-                .px_2()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(5.))
-                .rounded(px(theme::RADIUS_SM))
-                .border_1()
-                .focus_visible(|s| s.border_color(rgb(theme::RING)))
-                .text_size(px(theme::TEXT_CAPTION))
-                .font_weight(FontWeight::MEDIUM)
-                .cursor_pointer()
-                .child("Select")
-                .child(kbd("V"))
-                .on_click(cx.listener(|this, _, _, cx| this.set_tool(TimelineTool::Select, cx)));
-            let select_btn = if select_active {
-                select_btn
-                    .bg(rgb(theme::SURFACE_RAISED))
-                    .border_color(rgb(theme::BORDER_STRONG))
-                    .text_color(rgb(theme::FG))
-            } else {
-                select_btn
-                    .border_color(transparent_black())
-                    .text_color(rgb(theme::MUTED_FG))
-                    .hover(|s| s.bg(rgb(theme::CARD)).text_color(rgb(theme::FG)))
-                    .active(|s| s.bg(rgb(theme::ACCENT)))
-            };
-
-            let split_btn = div()
-                .id("editor-tool-split")
-                .tab_stop(true)
-                .role(Role::RadioButton)
-                .aria_label("Split tool (S)")
-                .aria_selected(split_active)
-                .h(px(24.))
-                .px_2()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(5.))
-                .rounded(px(theme::RADIUS_SM))
-                .border_1()
-                .focus_visible(|s| s.border_color(rgb(theme::RING)))
-                .text_size(px(theme::TEXT_CAPTION))
-                .font_weight(FontWeight::MEDIUM)
-                .cursor_pointer()
-                .child(
-                    icon("scissors", if split_active { theme::BRAND } else { theme::MUTED_FG })
-                        .size(px(12.)),
-                )
-                .child("Split")
-                .child(kbd("S"))
-                .on_click(cx.listener(|this, _, _, cx| this.set_tool(TimelineTool::Split, cx)));
-            let split_btn = if split_active {
-                split_btn
-                    .bg(rgb(theme::BRAND_SOFT))
-                    .border_color(rgb(theme::BRAND_BORDER))
-                    .text_color(rgb(theme::BRAND))
-            } else {
-                split_btn
-                    .border_color(transparent_black())
-                    .text_color(rgb(theme::MUTED_FG))
-                    .hover(|s| s.bg(rgb(theme::CARD)).text_color(rgb(theme::FG)))
-                    .active(|s| s.bg(rgb(theme::ACCENT)))
-            };
-
-            div()
-                .h(px(theme::CONTROL_H))
-                .p(px(3.))
-                .flex()
-                .flex_none()
-                .flex_row()
-                .items_center()
-                .gap(px(2.))
-                .rounded(px(theme::RADIUS_MD))
-                .bg(rgb(theme::SURFACE_INSET))
-                .border_1()
-                .border_color(rgb(theme::BORDER))
-                .child(select_btn)
-                .child(split_btn)
-        });
-
         let left_tools = div()
             .flex_1()
             .min_w_0()
@@ -2764,38 +3314,59 @@ impl EditorView {
             .flex_wrap()
             .items_center()
             .gap_2()
-            .children(self.editing.then(|| {
-                button("editor-split", "Split")
-                    .child(icon("scissors", theme::FG_SOFT).size(px(14.)))
-                    .on_click(cx.listener(|this, _, _, cx| this.split(cx)))
-            }))
-            .children(self.editing.then(|| {
-                button("editor-add-gap", "Add gap")
-                    .aria_label("Add a 2 second black gap")
-                    .child(icon("plus", theme::FG_SOFT).size(px(14.)))
-                    .on_click(cx.listener(|this, _, _, cx| this.add_gap(cx)))
-            }))
-            .children(self.editing.then(|| {
-                button("editor-make-gap", "Make gap")
-                    .aria_label("Replace the picked range with a black gap (G)")
-                    .opacity(if self.sel.is_some() { 1.0 } else { 0.45 })
-                    .child(icon("square", theme::FG_SOFT).size(px(14.)))
-                    .on_click(cx.listener(|this, _, _, cx| this.gap_selection(cx)))
-            }))
-            .children(self.editing.then(|| {
-                button("editor-delete", "Delete")
-                    .aria_label("Delete piece")
-                    .text_color(rgb(theme::FG_SOFT))
-                    .child(icon("trash-2", theme::MUTED_FG).size(px(14.)))
-                    .hover(|s| {
-                        s.bg(rgb(theme::DANGER_SOFT))
-                            .border_color(rgb(theme::DANGER_BORDER))
-                            .text_color(rgb(theme::DANGER))
+            .children(
+                (self.editing)
+                    .then(|| {
+                        self.selected.map(|i| {
+                            div()
+                                .h(px(24.))
+                                .px_2()
+                                .flex()
+                                .items_center()
+                                .rounded(px(theme::RADIUS_SM))
+                                .bg(rgb(theme::BRAND_SOFT))
+                                .border_1()
+                                .border_color(rgb(theme::BRAND_BORDER))
+                                .text_size(px(theme::TEXT_CAPTION))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme::BRAND))
+                                .child(self.timeline.title(i))
+                        })
                     })
-                    .active(|s| s.bg(rgb(theme::DANGER_SOFT)).opacity(0.85))
-                    .on_click(cx.listener(|this, _, _, cx| this.delete_selected(cx)))
+                    .flatten(),
+            )
+            .children(self.editing.then(|| {
+                let can_in_out = self.selected.is_some();
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        button_enabled("editor-trim-in", "Trim In", can_in_out)
+                            .aria_label("Trim selected piece start to playhead (I)")
+                            .child(kbd("I"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.trim_selected_to_playhead(true, cx);
+                            })),
+                    )
+                    .child(
+                        button_enabled("editor-trim-out", "Trim Out", can_in_out)
+                            .aria_label("Trim selected piece end to playhead (O)")
+                            .child(kbd("O"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.trim_selected_to_playhead(false, cx);
+                            })),
+                    )
             }))
-            .children(tool_chip);
+            .children((self.editing && self.sel.filter(|(a, b)| a != b).is_some()).then(|| {
+                div().flex().flex_row().items_center().gap_1().child(
+                    button("editor-make-gap", "Make gap")
+                        .aria_label("Replace the picked range with a black gap (G)")
+                        .child(icon("square", theme::FG_SOFT).size(px(14.)))
+                        .on_click(cx.listener(|this, _, _, cx| this.gap_selection(cx))),
+                )
+            }));
 
         let center_transport = div()
             .flex_none()
@@ -2855,7 +3426,15 @@ impl EditorView {
             .items_center()
             .gap_1()
             .child(speaker)
-            .child(volume_slider);
+            .child(volume_slider)
+            .child(
+                div()
+                    .w(px(34.))
+                    .text_size(px(theme::TEXT_CAPTION))
+                    .font_features(tabular_features())
+                    .text_color(rgb(theme::MUTED_FG))
+                    .child(format!("{shown_volume}%")),
+            );
 
         let right_tools =
             div()
@@ -2936,13 +3515,36 @@ impl EditorView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    this.begin_scrub();
                     let bounds = this.full_bar.get();
                     let x = f32::from(ev.position.x - bounds.origin.x);
                     let t =
                         model::x_to_time(x, this.timeline.total(), f32::from(bounds.size.width));
                     this.seek(t, cx);
+                    cx.stop_propagation();
                 }),
-            );
+            )
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                let bounds = this.full_bar.get();
+                let w = f32::from(bounds.size.width).max(1.0);
+                let x = f32::from(ev.position.x - bounds.origin.x);
+                let frac = (x / w).clamp(0.0, 1.0);
+                if this.full_hover_frac.is_none_or(|prev| (prev - frac).abs() > 0.002) {
+                    this.full_hover_frac = Some(frac);
+                    cx.notify();
+                }
+                if this.scrubbing && ev.dragging() {
+                    let t = model::x_to_time(x, this.timeline.total(), w);
+                    this.seek(t, cx);
+                }
+            }))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if !*hovered && this.full_hover_frac.take().is_some() {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.release(cx)))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.release(cx)));
         for (i, piece) in self.timeline.pieces.iter().enumerate() {
             let x0 = model::time_to_x(self.timeline.start_of(i), total, width);
             let x1 = model::time_to_x(self.timeline.start_of(i) + piece.span(), total, width);
@@ -2951,6 +3553,37 @@ impl EditorView {
                     div().absolute().left(px(x0)).w(px((x1 - x0 - 1.0).max(1.0))).h_full().bg(rgb(
                         if self.selected == Some(i) { theme::BRAND } else { TINTS[i % 2] },
                     )),
+                );
+        }
+        if let Some(frac) = self.full_hover_frac
+            && total > Hns::ZERO
+        {
+            let hx = (frac * width).clamp(0.0, width);
+            let hover_t = Hns::from_ticks((total.ticks() as f64 * f64::from(frac)).round() as i64);
+            let pill_x = if hx + 64.0 > width { (hx - 58.0).max(2.0) } else { hx + 6.0 };
+            strip = strip
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(hx - 0.5))
+                        .top_0()
+                        .w(px(1.))
+                        .h_full()
+                        .bg(rgb(theme::MUTED_FG)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(pill_x))
+                        .top(px(4.))
+                        .px(px(5.))
+                        .py(px(1.))
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(rgba(theme::SCRIM))
+                        .text_size(px(theme::TEXT_MICRO))
+                        .font_features(tabular_features())
+                        .text_color(rgb(theme::FG))
+                        .child(clock(hover_t)),
                 );
         }
         let ph_x = model::time_to_x(self.player.playhead, total, width);
@@ -3004,6 +3637,61 @@ impl EditorView {
                 .text_color(rgb(theme::BRAND))
                 .child(self.timeline.title(i))
         });
+        let shown_volume = if self.muted { 0 } else { self.volume };
+        let full_speaker = div()
+            .id("editor-full-mute")
+            .tab_stop(true)
+            .role(Role::Button)
+            .aria_label(if self.muted || self.volume == 0 { "Unmute (M)" } else { "Mute (M)" })
+            .w(px(theme::CONTROL_H))
+            .h(px(theme::CONTROL_H))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .rounded(px(theme::RADIUS_MD))
+            .border_1()
+            .border_color(transparent_black())
+            .focus_visible(|s| s.border_color(rgb(theme::RING)))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(theme::ACCENT)))
+            .active(|s| s.bg(rgb(theme::SURFACE_ACTIVE)))
+            .child(icon(
+                volume_icon(self.volume, self.muted),
+                if shown_volume == 0 { theme::MUTED_FG } else { theme::FG_SOFT },
+            ))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx)));
+        let view = cx.entity().downgrade();
+        let full_vol_slider = slider(
+            "editor-full-volume-slider",
+            f32::from(shown_volume) / 100.0,
+            &self.full_volume_slider,
+            move |frac, _, cx| {
+                let pct = (frac * 100.0).round() as u8;
+                let _ = view.update(cx, |this, cx| this.set_volume(pct, cx));
+            },
+        )
+        .w(px(96.))
+        .min_w(px(72.))
+        .flex_none()
+        .role(Role::Slider)
+        .aria_label(SharedString::from(format!("Preview volume, {shown_volume}%")));
+        let full_volume_ctl = div()
+            .flex()
+            .flex_row()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .child(full_speaker)
+            .child(full_vol_slider)
+            .child(
+                div()
+                    .w(px(34.))
+                    .text_size(px(theme::TEXT_CAPTION))
+                    .font_features(tabular_features())
+                    .text_color(rgb(theme::MUTED_FG))
+                    .child(format!("{shown_volume}%")),
+            );
         let bar_row = div()
             .flex()
             .flex_row()
@@ -3024,6 +3712,7 @@ impl EditorView {
                             .items_center()
                             .gap_1()
                             .text_size(px(theme::TEXT_CAPTION))
+                            .font_features(tabular_features())
                             .child(
                                 div()
                                     .font_weight(FontWeight::MEDIUM)
@@ -3046,15 +3735,25 @@ impl EditorView {
                     .child(play)
                     .child(self.stop_button("editor-full-stop", cx)),
             )
-            .child(div().flex_1().min_w_0().flex().flex_row().items_center().justify_end().child(
-                button("editor-full-exit", "Exit fullscreen").child(kbd("Esc")).on_click(
-                    cx.listener(|this, _, window, cx| this.set_fullscreen(false, window, cx)),
-                ),
-            ));
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .child(full_volume_ctl)
+                    .child(
+                        button("editor-full-exit", "Exit fullscreen").child(kbd("Esc")).on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.set_fullscreen(false, window, cx)
+                            }),
+                        ),
+                    ),
+            );
         div()
-            .absolute()
-            .top_0()
-            .left_0()
             .size_full()
             .bg(rgb(theme::VIDEO_BG))
             .p_4()
@@ -3077,61 +3776,244 @@ impl EditorView {
             )
     }
 
-    /// The pieces on a ruler with an extract button above each, then one lane per audio track.
+    /// Single-row timeline toolbar, piece ruler & time ruler, video track, canvas audio lanes,
+    /// and horizontal zoom scrollbar.
     fn timeline_view(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let width = if self.drawn_width > 0.0 { self.drawn_width } else { FALLBACK_WIDTH };
-        // While an edge is dragged the scale and the other pieces stay put, so the edge follows the
-        // mouse and what was cut off shows as a gray area; the pieces close up on release.
+        let vw = self.viewport_width();
+        let cw = model::content_width(vw, self.zoom);
+        // While an edge is dragged the scale and the other pieces stay put, so the edge follows
+        // the mouse and trimmed parts show in a fixed ghost slot without jumping.
         let total = self.trim.as_ref().map_or_else(|| self.disp_total(), |t| t.total);
-        let xd = |d: Hns| model::time_to_x(d, total, width);
+        let xd = |d: Hns| model::disp_to_viewport_x(d, total, vw, self.zoom, self.pan_x);
         let x_of = |t: Hns| xd(self.to_disp(t));
         let (gl, gr) = self.ghost();
         let place = |i: usize| -> (f32, f32) {
-            let span = self.timeline.pieces[i].span();
-            let start = match &self.trim {
-                Some(t) if i < t.starts.len() => {
-                    let moved = if t.left && i == t.index {
-                        self.timeline.pieces[i].a - t.orig.a
-                    } else {
-                        Hns::ZERO
-                    };
-                    t.starts[i] + moved
-                }
-                _ => self.timeline.start_of(i),
-            };
-            let start = if self.trim.is_some() { start } else { self.to_disp(start) };
-            (xd(start), xd(start + span))
+            let piece = &self.timeline.pieces[i];
+            if let Some(t) = self.trim.as_ref().filter(|t| t.index == i && i < t.starts.len()) {
+                let slot = model::trim_slot_times(
+                    t.starts[i],
+                    t.orig.a,
+                    t.orig.b,
+                    t.gl,
+                    t.gr,
+                    piece.a,
+                    piece.b,
+                );
+                (xd(slot.kept_start), xd(slot.kept_end))
+            } else if let Some(t) = self.trim.as_ref().filter(|t| i < t.starts.len()) {
+                let start = t.starts[i];
+                (xd(start), xd(start + piece.span()))
+            } else {
+                let start = self.to_disp(self.timeline.start_of(i));
+                (xd(start), xd(start + piece.span()))
+            }
         };
         let tracks = self.timeline.pieces.first().map_or(0, |p| p.tracks.len());
-        // The trimmed-off parts of piece `i` (drawn at `x0..x1`) as gray room around it: x range
-        // and the source time range each one stands for, so the video and audio lanes can show
-        // what was cut. The left one runs `gl` back from the piece's start, the right `gr` on.
         let ghosts = |i: usize, x0: f32, x1: f32| -> Vec<(f32, f32, Hns, Hns)> {
             let piece = &self.timeline.pieces[i];
-            let room = xd(gl) - xd(Hns::ZERO);
-            let room_r = xd(gr) - xd(Hns::ZERO);
-            [(x0 - room, x0, piece.a - gl, piece.a), (x1, x1 + room_r, piece.b, piece.b + gr)]
-                .into_iter()
-                .filter(|(g0, g1, a, b)| g1 - g0 >= 2.0 && b > a)
-                .collect()
+            if let Some(t) = self.trim.as_ref().filter(|t| t.index == i && i < t.starts.len()) {
+                let slot = model::trim_slot_times(
+                    t.starts[i],
+                    t.orig.a,
+                    t.orig.b,
+                    t.gl,
+                    t.gr,
+                    piece.a,
+                    piece.b,
+                );
+                let gx0 = xd(slot.slot_start);
+                let gx1 = xd(slot.slot_end);
+                [(gx0, x0, t.orig.a - t.gl, piece.a), (x1, gx1, piece.b, t.orig.b + t.gr)]
+                    .into_iter()
+                    .filter(|(g0, g1, a, b)| g1 - g0 >= 2.0 && b > a)
+                    .collect()
+            } else {
+                let room = model::time_to_x(gl, total, cw);
+                let room_r = model::time_to_x(gr, total, cw);
+                [(x0 - room, x0, piece.a - gl, piece.a), (x1, x1 + room_r, piece.b, piece.b + gr)]
+                    .into_iter()
+                    .filter(|(g0, g1, a, b)| g1 - g0 >= 2.0 && b > a)
+                    .collect()
+            }
         };
 
-        // Which adjacent seams can be joined at the current zoom (hidden while dragging a trim edge).
+        let running = matches!(self.export, Export::Running { .. });
         let joinable_seams: Vec<bool> = self
             .timeline
             .pieces
             .windows(2)
-            .map(|pair| {
-                self.trim.is_none() && model::seam_joinable(&pair[0], &pair[1], total, width)
-            })
+            .map(|pair| self.trim.is_none() && model::seam_joinable(&pair[0], &pair[1], total, cw))
             .collect();
 
-        // Above the ruler: each piece's letter, its length, extract button, and seam join icons
-        // (placed here in the 32 px head row so they never overlap the 12 px trim handles below).
-        let mut head = div().relative().w_full().h(px(HEAD_HEIGHT));
+        // Single-row timeline toolbar: [Split (S)] [Delete (Del)] [+ Add clip] | [+ Gap] | Zoom [- 100% + Fit]
+        let can_split = !running
+            && self.timeline.locate(self.player.playhead).is_some_and(|(i, _)| {
+                let piece = &self.timeline.pieces[i];
+                self.timeline
+                    .can_split_at(self.player.playhead, &self.sources[piece.source].info.keyframes)
+            });
+        let can_delete = !running
+            && (self.selected_point.is_some()
+                || self.selected.is_some()
+                || self.sel.filter(|(a, b)| a != b).is_some()
+                || self.range.filter(|r| r.2 != r.3).is_some());
+        let joinable_sel = !running
+            && self.selected.is_some_and(|i| joinable_seams.get(i).copied().unwrap_or(false));
+        let keyframe_badge_text = self
+            .selected
+            .and_then(|i| self.timeline.pieces.get(i))
+            .filter(|p| !p.gap)
+            .or_else(|| self.timeline.pieces.iter().find(|p| !p.gap))
+            .and_then(|p| self.sources.get(p.source))
+            .and_then(|s| model::keyframe_interval_label(&s.info.keyframes));
+
+        let mut split_btn = button_enabled("tl-split", "Split", can_split)
+            .aria_label("Split at playhead (S)")
+            .child(
+                icon("scissors", if can_split { theme::FG_SOFT } else { theme::TEXT_DIM })
+                    .size(px(14.)),
+            )
+            .child(kbd("S"))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if this.hover_split != *hovered {
+                    this.hover_split = *hovered;
+                    cx.notify();
+                }
+            }));
+        if can_split {
+            split_btn = split_btn.on_click(cx.listener(|this, _, _, cx| this.split(cx)));
+        }
+
+        let mut del_btn = button_enabled("tl-delete", "Delete", can_delete)
+            .aria_label("Delete selected piece, point, or range (Del)")
+            .child(
+                icon("trash-2", if can_delete { theme::FG_SOFT } else { theme::TEXT_DIM })
+                    .size(px(14.)),
+            )
+            .child(kbd("Del"));
+        if can_delete {
+            del_btn = del_btn
+                .hover(|s| {
+                    s.bg(rgb(theme::DANGER_SOFT))
+                        .border_color(rgb(theme::DANGER_BORDER))
+                        .text_color(rgb(theme::DANGER))
+                })
+                .active(|s| s.bg(rgb(theme::DANGER_SOFT)).opacity(0.85))
+                .on_click(cx.listener(|this, _, _, cx| this.delete_selected(cx)));
+        }
+
+        let zoom_pct = format!("{:.0}%", self.zoom * 100.0);
+        let can_zoom_out = self.zoom > model::MIN_ZOOM + 0.01;
+        let can_zoom_in = self.zoom < model::MAX_ZOOM - 0.01;
+        let mut zoom_out_btn = button_enabled("tl-zoom-out", "", can_zoom_out)
+            .w(px(28.))
+            .px_0()
+            .aria_label("Zoom out (-)")
+            .child(
+                icon("minus", if can_zoom_out { theme::FG_SOFT } else { theme::TEXT_DIM })
+                    .size(px(13.)),
+            );
+        if can_zoom_out {
+            zoom_out_btn = zoom_out_btn
+                .on_click(cx.listener(|this, _, _, cx| this.zoom_around_playhead(1.0 / 1.4, cx)));
+        }
+        let mut zoom_in_btn = button_enabled("tl-zoom-in", "", can_zoom_in)
+            .w(px(28.))
+            .px_0()
+            .aria_label("Zoom in (+)")
+            .child(
+                icon("plus", if can_zoom_in { theme::FG_SOFT } else { theme::TEXT_DIM })
+                    .size(px(13.)),
+            );
+        if can_zoom_in {
+            zoom_in_btn = zoom_in_btn
+                .on_click(cx.listener(|this, _, _, cx| this.zoom_around_playhead(1.4, cx)));
+        }
+        let mut zoom_fit_btn = button_enabled("tl-zoom-fit", "Fit", can_zoom_out)
+            .px_2()
+            .aria_label("Fit whole timeline (0)");
+        if can_zoom_out {
+            zoom_fit_btn = zoom_fit_btn.on_click(cx.listener(|this, _, _, cx| this.zoom_fit(cx)));
+        }
+
+        let toolbar = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(split_btn)
+            .child(del_btn)
+            .child(
+                button("tl-add-clip", "Add clip")
+                    .child(icon("plus", theme::FG_SOFT).size(px(14.)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.picking = !this.picking;
+                        cx.notify();
+                    })),
+            )
+            .child(div().w(px(1.)).h(px(18.)).bg(rgb(theme::BORDER_SUBTLE)))
+            .child(
+                button("tl-add-gap", "Gap")
+                    .aria_label("Add a 2 second black gap")
+                    .child(icon("plus", theme::FG_SOFT).size(px(14.)))
+                    .on_click(cx.listener(|this, _, _, cx| this.add_gap(cx))),
+            )
+            .children(joinable_sel.then(|| {
+                button("tl-join", "Join")
+                    .aria_label("Join selected piece with next (J)")
+                    .child(kbd("J"))
+                    .on_click(cx.listener(|this, _, _, cx| this.join_selected(cx)))
+            }))
+            .child(div().flex_1())
+            .children(keyframe_badge_text.map(|msg| {
+                div()
+                    .h(px(24.))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .rounded(px(theme::RADIUS_SM))
+                    .bg(rgb(theme::SURFACE_INSET))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER_SUBTLE))
+                    .text_size(px(theme::TEXT_MICRO))
+                    .font_features(tabular_features())
+                    .text_color(rgb(theme::MUTED_FG))
+                    .child(msg)
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(zoom_out_btn)
+                    .child(
+                        div()
+                            .w(px(46.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(theme::TEXT_CAPTION))
+                            .font_features(tabular_features())
+                            .text_color(rgb(theme::FG_SOFT))
+                            .child(zoom_pct),
+                    )
+                    .child(zoom_in_btn)
+                    .child(zoom_fit_btn),
+            );
+
+        // Piece labels, duration, extract button, and seam join pills above the ruler.
+        let mut head = div().relative().w_full().h(px(HEAD_HEIGHT)).overflow_hidden();
         for (i, piece) in self.timeline.pieces.iter().enumerate() {
             let (x0, x1) = place(i);
-            let w = (x1 - x0).max(1.0);
+            if x1 < 0.0 || x0 > vw {
+                continue;
+            }
+            let cx0 = x0.max(0.0);
+            let cx1 = x1.min(vw);
+            let w = (cx1 - cx0).max(1.0);
             let join_left = i > 0 && joinable_seams.get(i - 1).copied().unwrap_or(false);
             let join_right = joinable_seams.get(i).copied().unwrap_or(false);
             let pad_l = if join_left && w >= 64.0 { 16.0 } else { 4.0 };
@@ -3190,7 +4072,7 @@ impl EditorView {
             let is_sel = self.selected == Some(i);
             let mut slot = div()
                 .absolute()
-                .left(px(x0))
+                .left(px(cx0))
                 .w(px(w))
                 .h_full()
                 .pl(px(pad_l))
@@ -3202,6 +4084,7 @@ impl EditorView {
                 .overflow_hidden()
                 .text_size(px(theme::TEXT_CAPTION))
                 .font_weight(if is_sel { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                .font_features(tabular_features())
                 .text_color(rgb(if is_sel { theme::BRAND } else { theme::MUTED_FG }));
             if label.is_empty() {
                 slot = slot.justify_center().children(extract);
@@ -3213,18 +4096,19 @@ impl EditorView {
             }
             head = head.child(slot);
         }
-        // Seam join buttons in the head row: 24x24 visible pill inside a 32x32 invisible hit
-        // target where space allows (24x32 minimum), wired to the same `join_at` path as pressing J.
         for (i, &joinable) in joinable_seams.iter().enumerate() {
             if !joinable {
                 continue;
             }
             let (l0, l1) = place(i);
             let (r0, r1) = place(i + 1);
+            let seam_x = (l1 + r0) / 2.0;
+            if seam_x < -16.0 || seam_x > vw + 16.0 {
+                continue;
+            }
             let min_side = (l1 - l0).min(r1 - r0);
             let hit_w = if min_side >= 40.0 { 32.0 } else { 24.0 };
-            let seam_x = (l1 + r0) / 2.0;
-            let left = (seam_x - hit_w / 2.0).clamp(0.0, (width - hit_w).max(0.0));
+            let left = (seam_x - hit_w / 2.0).clamp(0.0, (vw - hit_w).max(0.0));
             let aria: SharedString = format!(
                 "Join pieces {} and {} (J)",
                 self.timeline.label(i),
@@ -3271,32 +4155,154 @@ impl EditorView {
             );
         }
 
+        // Time ruler with canvas-painted ticks, tabular timestamps, and immediate click-scrub.
+        let ticks = model::ruler_ticks(total, vw, self.zoom, self.pan_x);
+        let ruler_ticks_draw = ticks.clone();
+        let mut ruler = div()
+            .id("editor-ruler")
+            .relative()
+            .w_full()
+            .h(px(RULER_HEIGHT))
+            .border_b_1()
+            .border_color(rgb(theme::BORDER_SUBTLE))
+            .bg(rgb(theme::SURFACE_INSET))
+            .rounded_t(px(theme::RADIUS_SM))
+            .overflow_hidden()
+            .cursor_col_resize()
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, (), window, _| {
+                        let ox = bounds.origin.x;
+                        let bottom = bounds.origin.y + bounds.size.height;
+                        let major_col = rgb(theme::MUTED_FG);
+                        let minor_col = rgb(theme::BORDER);
+                        for tk in &ruler_ticks_draw {
+                            if tk.x < 0.0 || tk.x > f32::from(bounds.size.width) {
+                                continue;
+                            }
+                            let h = if tk.major { 10.0 } else { 5.0 };
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(ox + px(tk.x), bottom - px(h)),
+                                    size(px(1.), px(h)),
+                                ),
+                                if tk.major { major_col } else { minor_col },
+                            ));
+                        }
+                    },
+                )
+                .absolute()
+                .size_full(),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    this.moving = None;
+                    this.begin_scrub();
+                    this.seek(this.time_at(ev.position.x), cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if this.scrubbing && ev.dragging() {
+                    this.seek(this.time_at(ev.position.x), cx);
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.release(cx)))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.release(cx)));
+        for tk in &ticks {
+            if let Some(label) = &tk.label
+                && tk.x >= 0.0
+                && tk.x < vw - 28.0
+            {
+                ruler = ruler.child(
+                    div()
+                        .absolute()
+                        .top(px(2.))
+                        .left(px(tk.x + 4.0))
+                        .text_size(px(theme::TEXT_MICRO))
+                        .font_features(tabular_features())
+                        .text_color(rgb(theme::MUTED_FG))
+                        .child(label.clone()),
+                );
+            }
+        }
+
         let bounds = self.strip.clone();
         let mut video_lane = div()
+            .id("editor-video-lane")
             .relative()
             .w_full()
             .h(px(VIDEO_LANE_HEIGHT))
-            .rounded(px(theme::RADIUS_SM))
             .bg(rgb(theme::SURFACE_INSET))
             .overflow_hidden()
-            .child(canvas(move |b, _, _| bounds.set(b), |_, (), _, _| {}).absolute().size_full());
+            .cursor_pointer()
+            .child(canvas(move |b, _, _| bounds.set(b), |_, (), _, _| {}).absolute().size_full())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    let t = this.time_at(ev.position.x);
+                    if ev.modifiers.alt {
+                        let at = this.snapped_time_at(ev.position.x);
+                        this.begin_range(at);
+                        cx.notify();
+                        cx.stop_propagation();
+                        return;
+                    }
+                    this.sel = None;
+                    if ev.modifiers.shift {
+                        this.begin_scrub();
+                        this.seek(t, cx);
+                    } else if let Some((from, _)) = this.timeline.locate(t) {
+                        this.selected = Some(from);
+                        this.selected_point = None;
+                        this.moving = Some(MoveDrag {
+                            from,
+                            click_t: t,
+                            x0: f32::from(ev.position.x),
+                            active: false,
+                            dx: 0.0,
+                            target: from,
+                        });
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                }),
+            );
+
         let mut lifted = None;
+        let mut bookmark_xs: Vec<f32> = Vec::new();
         for (i, piece) in self.timeline.pieces.iter().enumerate() {
-            let (x0, x1) = place(i);
+            let (raw_x0, raw_x1) = place(i);
             let selected = self.selected == Some(i);
-            // The piece being dragged to a new place follows the mouse.
             let drag_dx = self.moving.as_ref().filter(|m| m.active && m.from == i).map(|m| m.dx);
             let (x0, x1) = match drag_dx {
                 Some(dx) => {
-                    let w = x1 - x0;
-                    let left = (x0 + dx).clamp(0.0, (width - w).max(0.0));
+                    let w = raw_x1 - raw_x0;
+                    let left = (raw_x0 + dx).clamp(0.0, (vw - w).max(0.0));
                     (left, left + w)
                 }
-                None => (x0, x1),
+                None => (raw_x0, raw_x1),
             };
-            // Handles on the selected piece's two edges: 12 px grab targets with crisp inner edge
-            // and bold grip bars (active in Select mode only so Split mode clicks always split).
-            let show_handles = selected && self.tool == TimelineTool::Select && drag_dx.is_none();
+            if x1 < -64.0 || x0 > vw + 64.0 {
+                continue;
+            }
+            if !piece.gap
+                && let Some(src) = self.sources.get(piece.source)
+            {
+                let span = piece.span().as_secs_f64().max(0.001);
+                for mark in &src.bookmarks {
+                    if *mark >= piece.a && *mark <= piece.b {
+                        let bx = x0 + ((*mark - piece.a).as_secs_f64() / span) as f32 * (x1 - x0);
+                        if bx >= -4.0 && bx <= vw + 4.0 {
+                            bookmark_xs.push(bx);
+                        }
+                    }
+                }
+            }
+
+            let show_handles = selected && drag_dx.is_none();
             let handles: Vec<gpui::Stateful<gpui::Div>> = if show_handles {
                 [true, false]
                     .into_iter()
@@ -3305,9 +4311,9 @@ impl EditorView {
                         let starts: Vec<Hns> = (0..self.timeline.pieces.len())
                             .map(|k| self.to_disp(self.timeline.start_of(k)))
                             .collect();
+                        let (g_l, g_r) = self.ghost();
                         let total_now = self.disp_total();
-                        let per_px = f64::from(total_now.ticks() as f32)
-                            / f64::from(f32::from(self.strip.get().size.width).max(1.0));
+                        let per_px = f64::from(total_now.ticks() as f32) / f64::from(cw.max(1.0));
                         let dragging =
                             self.trim.as_ref().is_some_and(|t| t.index == i && t.left == left);
                         let side = div()
@@ -3353,15 +4359,17 @@ impl EditorView {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                    this.checkpoint();
                                     this.trim = Some(TrimDrag {
                                         index: i,
                                         left,
                                         x0: f32::from(ev.position.x),
                                         per_px,
                                         orig: piece.clone(),
+                                        gl: g_l,
+                                        gr: g_r,
                                         starts: starts.clone(),
                                         total: total_now,
+                                        before: Some(this.snapshot()),
                                     });
                                     cx.stop_propagation();
                                 }),
@@ -3371,26 +4379,8 @@ impl EditorView {
             } else {
                 Vec::new()
             };
-            // The part of the piece being cut off stays as a muted gray area until release.
-            if let Some(t) = self.trim.as_ref().filter(|t| t.index == i && i < t.starts.len()) {
-                let was = t.starts[i];
-                let (g0, g1) =
-                    if t.left { (x_of(was), x0) } else { (x1, x_of(was + t.orig.span())) };
-                video_lane = video_lane.child(
-                    div()
-                        .absolute()
-                        .left(px(g0.min(g1)))
-                        .w(px((g1 - g0).abs()))
-                        .h_full()
-                        .bg(rgb(theme::GHOST_BG))
-                        .border_1()
-                        .border_color(rgb(theme::BORDER_SUBTLE))
-                        .opacity(0.85),
-                );
-            }
-            // What was trimmed off the selected piece stays in place as a low-contrast muted gray
-            // ghost so the scale doesn't change; the handles above still trim it.
-            if selected && self.trim.is_none() {
+
+            if selected && !piece.gap {
                 let src_path = &self.sources[piece.source].path;
                 for (g0, g1, a, b) in ghosts(i, x0, x1) {
                     let tiles = thumb_tiles(&self.thumb_cache, src_path, a, b - a, g1 - g0);
@@ -3398,7 +4388,7 @@ impl EditorView {
                         div()
                             .absolute()
                             .left(px(g0))
-                            .w(px(g1 - g0))
+                            .w(px((g1 - g0).max(1.0)))
                             .h_full()
                             .overflow_hidden()
                             .bg(rgb(theme::GHOST_BG))
@@ -3412,12 +4402,13 @@ impl EditorView {
                                     .w(px(THUMB_W))
                                     .h_full()
                                     .object_fit(ObjectFit::Cover)
-                                    // Clearly dimmer and lower contrast than the kept region.
                                     .opacity(0.22)
                             })),
                     );
                 }
             }
+
+            let piece_w = (x1 - x0 - 1.0).max(1.0);
             let tiles = if piece.gap {
                 Vec::new()
             } else {
@@ -3426,21 +4417,33 @@ impl EditorView {
                     &self.sources[piece.source].path,
                     piece.a,
                     piece.span(),
-                    x1 - x0,
+                    piece_w,
                 )
             };
-            let piece_w = (x1 - x0 - 1.0).max(1.0);
-            // A gap is not a clip: dark, striped and named, with no thumbnails.
             let gap_fill = piece.gap.then(|| {
-                let stripes = (0..((piece_w / 8.0).ceil() as usize).min(300)).map(|k| {
-                    div()
-                        .absolute()
-                        .left(px(k as f32 * 8.0))
-                        .top_0()
-                        .w(px(2.))
-                        .h_full()
-                        .bg(rgb(theme::BORDER_SUBTLE))
-                });
+                let span_label = format!("Gap {:.1}s", piece.span().as_secs_f64());
+                let stripes_canvas = canvas(
+                    |_, _, _| {},
+                    move |bounds, (), window, _| {
+                        let ox = bounds.origin.x;
+                        let oy = bounds.origin.y;
+                        let w = f32::from(bounds.size.width);
+                        let col = rgb(theme::BORDER_SUBTLE);
+                        let mut x = 0.0_f32;
+                        while x < w {
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(ox + px(x), oy),
+                                    size(px(2.), bounds.size.height),
+                                ),
+                                col,
+                            ));
+                            x += 8.0;
+                        }
+                    },
+                )
+                .absolute()
+                .size_full();
                 let name = (piece_w >= 56.0).then(|| {
                     div().absolute().size_full().flex().items_center().justify_center().child(
                         div()
@@ -3450,11 +4453,12 @@ impl EditorView {
                             .bg(rgb(theme::VIDEO_BG))
                             .text_size(px(theme::TEXT_CAPTION))
                             .font_weight(FontWeight::MEDIUM)
+                            .font_features(tabular_features())
                             .text_color(rgb(theme::MUTED_FG))
-                            .child(format!("Gap {:.1}s", piece.span().as_secs_f64())),
+                            .child(span_label),
                     )
                 });
-                div().absolute().size_full().children(stripes).children(name)
+                div().absolute().size_full().child(stripes_canvas).children(name)
             });
             let piece_badge = (piece_w >= 44.0 && !piece.gap).then(|| {
                 div()
@@ -3504,15 +4508,12 @@ impl EditorView {
                 kept.border_1().border_color(rgb(theme::BRAND_BORDER))
             };
             if drag_dx.is_some() {
-                // Lifted: translucent with a shadow, and drawn over its neighbours.
                 lifted = Some(kept.opacity(0.7).shadow_md());
             } else {
                 video_lane = video_lane.child(kept);
             }
         }
         video_lane = video_lane.children(lifted);
-        // Where the dragged piece would land: a bar at the start of the piece it would go before,
-        // or the end of the last one.
         if let Some(m) = self
             .moving
             .as_ref()
@@ -3535,41 +4536,47 @@ impl EditorView {
                     .bg(rgb(theme::BRAND)),
             );
         }
-
-        // Bookmarks: a crisp amber tick on the video lane wherever a kept piece holds one.
-        for (i, piece) in self.timeline.pieces.iter().enumerate().filter(|(_, p)| !p.gap) {
-            let (x0, x1) = place(i);
-            let span = piece.span().as_secs_f64().max(0.001);
-            for mark in &self.sources[piece.source].bookmarks {
-                if *mark < piece.a || *mark > piece.b {
-                    continue;
-                }
-                let x = x0 + ((*mark - piece.a).as_secs_f64() / span) as f32 * (x1 - x0);
-                video_lane = video_lane
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left(px(x - 1.0))
-                            .w(px(2.))
-                            .h_full()
-                            .bg(rgb(theme::WARN)),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left(px(x - 3.0))
-                            .w(px(6.))
-                            .h(px(4.))
-                            .rounded(px(1.))
-                            .bg(rgb(theme::WARN)),
-                    );
-            }
+        if !bookmark_xs.is_empty() {
+            video_lane = video_lane.child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, (), window, _| {
+                        let ox = bounds.origin.x;
+                        let oy = bounds.origin.y;
+                        let col = rgb(theme::WARN);
+                        for &bx in &bookmark_xs {
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(ox + px(bx - 1.0), oy),
+                                    size(px(2.), bounds.size.height),
+                                ),
+                                col,
+                            ));
+                            window.paint_quad(fill(
+                                Bounds::new(point(ox + px(bx - 3.0), oy), size(px(6.), px(4.))),
+                                col,
+                            ));
+                        }
+                    },
+                )
+                .absolute()
+                .size_full(),
+            );
         }
 
+        // Single-canvas audio lanes (zero per-bar divs, zero per-piece speaker mute overlays).
+        struct AudioPiecePaint {
+            x0: f32,
+            w: f32,
+            gap: bool,
+            selected: bool,
+            muted: bool,
+            ghosts: Vec<(f32, f32, Vec<f32>)>,
+            bars: Vec<f32>,
+            env_pts: Vec<(f32, f32, bool, bool)>,
+            hover_insert: Option<(f32, f32)>,
+        }
         let mut lanes = Vec::new();
-        // A multi-track clip shows its own tracks; Master is rebuilt from them on export.
         let first_lane = usize::from(tracks > 1);
         let track_audible = |t: usize| -> bool {
             if tracks <= 1 {
@@ -3584,236 +4591,315 @@ impl EditorView {
         for t in first_lane..tracks {
             let lane_name = lane_source.map_or_else(|| track_name(t), |s| track_label(s, t));
             let audible = track_audible(t);
-            let mut lane = div()
+            let mut pieces_paint = Vec::new();
+            for (i, piece) in self.timeline.pieces.iter().enumerate() {
+                let (x0, x1) = place(i);
+                if x1 < -32.0 || x0 > vw + 32.0 {
+                    continue;
+                }
+                let w = (x1 - x0 - 1.0).max(1.0);
+                let is_sel = self.selected == Some(i);
+                if piece.gap {
+                    pieces_paint.push(AudioPiecePaint {
+                        x0,
+                        w,
+                        gap: true,
+                        selected: is_sel,
+                        muted: true,
+                        ghosts: Vec::new(),
+                        bars: Vec::new(),
+                        env_pts: Vec::new(),
+                        hover_insert: None,
+                    });
+                    continue;
+                }
+                let Some(edit) = piece.tracks.get(t) else { continue };
+                let source = &self.sources[piece.source];
+                let mut ghost_draws = Vec::new();
+                if is_sel {
+                    for (g0, g1, a, b) in ghosts(i, x0, x1) {
+                        let gw = g1 - g0;
+                        let cols = match source.waves.get(t) {
+                            Some(Some(peaks)) => {
+                                let span = source
+                                    .info
+                                    .audio_spans
+                                    .get(t)
+                                    .copied()
+                                    .unwrap_or((Hns::ZERO, source.info.duration));
+                                model::column_peaks(peaks, span, a, b, (gw / BAR_STEP) as usize)
+                            }
+                            _ => Vec::new(),
+                        };
+                        ghost_draws.push((g0, gw, cols));
+                    }
+                }
+                let bars = match source.waves.get(t) {
+                    Some(Some(peaks)) => {
+                        let span = source
+                            .info
+                            .audio_spans
+                            .get(t)
+                            .copied()
+                            .unwrap_or((Hns::ZERO, source.info.duration));
+                        model::column_peaks(peaks, span, piece.a, piece.b, (w / BAR_STEP) as usize)
+                    }
+                    _ => Vec::new(),
+                };
+                let line = edit.line(piece.span());
+                let has_dots = edit.has_line();
+                let mut env_pts = Vec::with_capacity(line.len());
+                for (idx, pt) in line.iter().enumerate() {
+                    let lx = model::time_to_x(pt.at, piece.span(), w);
+                    let ly = model::db_to_frac(pt.db) * LANE_HEIGHT;
+                    let is_sel_pt = has_dots
+                        && self
+                            .selected_point
+                            .is_some_and(|(sp, st, sk)| sp == i && st == t && sk + 1 == idx);
+                    //Note: edit.line() prepends/appends edge anchors; map selected index consistently:
+                    let _ = is_sel_pt;
+                    let selected_k = edit.points.iter().position(|ep| ep.at == pt.at);
+                    let sel_pt = selected_k.is_some_and(|k| {
+                        self.selected_point == Some((i, t, k))
+                            || self
+                                .hover_env
+                                .is_some_and(|h| h.piece == i && h.track == t && h.point == Some(k))
+                    });
+                    env_pts.push((lx, ly, has_dots || sel_pt, sel_pt));
+                }
+                let hover_insert = self
+                    .hover_env
+                    .filter(|h| h.piece == i && h.track == t && h.point.is_none())
+                    .map(|h| {
+                        (
+                            model::time_to_x(h.at, piece.span(), w),
+                            model::db_to_frac(h.db) * LANE_HEIGHT,
+                        )
+                    });
+                pieces_paint.push(AudioPiecePaint {
+                    x0,
+                    w,
+                    gap: false,
+                    selected: is_sel,
+                    muted: edit.mute,
+                    ghosts: ghost_draws,
+                    bars,
+                    env_pts,
+                    hover_insert,
+                });
+            }
+            let range_rect = self
+                .range
+                .filter(|r| r.0 == t && r.2 != r.3 && r.1 < self.timeline.pieces.len())
+                .map(|(_, i, a, b)| {
+                    let start = self.to_disp(self.timeline.start_of(i));
+                    let rx0 = xd(start + a.min(b));
+                    let rx1 = xd(start + a.max(b));
+                    (rx0, (rx1 - rx0).max(1.0))
+                });
+            let lanes_cell = self.lanes.clone();
+            let lane = div()
+                .id(("editor-audio-lane", t))
                 .relative()
                 .w_full()
                 .h(px(LANE_HEIGHT))
                 .rounded(px(theme::RADIUS_SM))
                 .bg(rgb(theme::SURFACE_INSET))
                 .overflow_hidden()
-                .child({
-                    let lanes = self.lanes.clone();
+                .cursor_pointer()
+                .child(
                     canvas(
                         move |b, _, _| {
-                            let mut all = lanes.borrow_mut();
+                            let mut all = lanes_cell.borrow_mut();
                             if all.len() <= t {
                                 all.resize(t + 1, Bounds::default());
                             }
                             all[t] = b;
                         },
-                        |_, (), _, _| {},
+                        move |bounds, (), window, _| {
+                            let ox = bounds.origin.x;
+                            let oy = bounds.origin.y;
+                            let lane_w = f32::from(bounds.size.width);
+                            let h_full = bounds.size.height;
+                            for p in &pieces_paint {
+                                if p.gap {
+                                    window.paint_quad(quad(
+                                        Bounds::new(
+                                            point(ox + px(p.x0), oy),
+                                            size(px(p.w), h_full),
+                                        ),
+                                        Corners::default(),
+                                        rgb(theme::VIDEO_BG),
+                                        Edges::all(px(1.)),
+                                        rgb(if p.selected {
+                                            theme::BRAND_BORDER
+                                        } else {
+                                            theme::BORDER_SUBTLE
+                                        }),
+                                        BorderStyle::Solid,
+                                    ));
+                                    continue;
+                                }
+                                for (gx, gw, gcols) in &p.ghosts {
+                                    window.paint_quad(quad(
+                                        Bounds::new(point(ox + px(*gx), oy), size(px(*gw), h_full)),
+                                        Corners::default(),
+                                        with_alpha(theme::GHOST_BG, 0.45),
+                                        Edges::all(px(1.)),
+                                        with_alpha(theme::BORDER_SUBTLE, 0.45),
+                                        BorderStyle::Solid,
+                                    ));
+                                    let n = gcols.len().max(1);
+                                    let bar_col = with_alpha(theme::TEXT_DIM, 0.45);
+                                    for (c, &peak) in gcols.iter().enumerate() {
+                                        let bx = *gx + (c as f32 + 0.5) / n as f32 * *gw;
+                                        if bx < -2.0 || bx > lane_w + 2.0 {
+                                            continue;
+                                        }
+                                        let bh = (peak.min(1.0).sqrt() * LANE_HEIGHT).max(1.0);
+                                        window.paint_quad(fill(
+                                            Bounds::new(
+                                                point(
+                                                    ox + px(bx),
+                                                    oy + px((LANE_HEIGHT - bh) / 2.0),
+                                                ),
+                                                size(px(2.), px(bh)),
+                                            ),
+                                            bar_col,
+                                        ));
+                                    }
+                                }
+                                let alpha = if p.muted { 0.35 } else { 1.0 };
+                                window.paint_quad(quad(
+                                    Bounds::new(point(ox + px(p.x0), oy), size(px(p.w), h_full)),
+                                    Corners::default(),
+                                    with_alpha(
+                                        if p.selected { theme::BRAND_SOFT } else { theme::CARD },
+                                        alpha,
+                                    ),
+                                    Edges::all(px(1.)),
+                                    with_alpha(
+                                        if p.selected {
+                                            theme::BRAND_BORDER
+                                        } else {
+                                            theme::BORDER_SUBTLE
+                                        },
+                                        alpha,
+                                    ),
+                                    BorderStyle::Solid,
+                                ));
+                                let n = p.bars.len().max(1);
+                                let wave_col = with_alpha(
+                                    if audible { theme::BRAND } else { theme::MUTED_FG },
+                                    alpha,
+                                );
+                                for (c, &peak) in p.bars.iter().enumerate() {
+                                    let bx = p.x0 + (c as f32 + 0.5) / n as f32 * p.w;
+                                    if bx < -2.0 || bx > lane_w + 2.0 {
+                                        continue;
+                                    }
+                                    let bh = (peak.min(1.0).sqrt() * LANE_HEIGHT).max(1.0);
+                                    window.paint_quad(fill(
+                                        Bounds::new(
+                                            point(ox + px(bx), oy + px((LANE_HEIGHT - bh) / 2.0)),
+                                            size(px(2.), px(bh)),
+                                        ),
+                                        wave_col,
+                                    ));
+                                }
+                                if p.env_pts.len() >= 2 {
+                                    let mut pb = PathBuilder::stroke(px(2.0));
+                                    for (idx, &(lx, ly, _, _)) in p.env_pts.iter().enumerate() {
+                                        let pt = point(ox + px(p.x0 + lx), oy + px(ly));
+                                        if idx == 0 {
+                                            pb.move_to(pt);
+                                        } else {
+                                            pb.line_to(pt);
+                                        }
+                                    }
+                                    if let Ok(path) = pb.build() {
+                                        window.paint_path(path, with_alpha(theme::FG, alpha));
+                                    }
+                                }
+                                for &(lx, ly, show_dot, highlight) in &p.env_pts {
+                                    if !show_dot {
+                                        continue;
+                                    }
+                                    let dx = p.x0 + lx;
+                                    if dx < -6.0 || dx > lane_w + 6.0 {
+                                        continue;
+                                    }
+                                    let r = if highlight { 5.0 } else { 4.0 };
+                                    window.paint_quad(quad(
+                                        Bounds::new(
+                                            point(ox + px(dx - r), oy + px(ly - r)),
+                                            size(px(r * 2.0), px(r * 2.0)),
+                                        ),
+                                        Corners::all(px(r)),
+                                        rgb(if highlight {
+                                            theme::PRIMARY_FG
+                                        } else {
+                                            theme::BRAND
+                                        }),
+                                        Edges::all(px(if highlight { 2.0 } else { 1.0 })),
+                                        rgb(if highlight { theme::BRAND } else { theme::BG }),
+                                        BorderStyle::Solid,
+                                    ));
+                                }
+                                if let Some((hx, hy)) = p.hover_insert {
+                                    let dx = p.x0 + hx;
+                                    window.paint_quad(quad(
+                                        Bounds::new(
+                                            point(ox + px(dx - 4.0), oy + px(hy - 4.0)),
+                                            size(px(8.), px(8.)),
+                                        ),
+                                        Corners::all(px(4.)),
+                                        rgb(theme::BG),
+                                        Edges::all(px(1.5)),
+                                        rgb(theme::BRAND),
+                                        BorderStyle::Solid,
+                                    ));
+                                }
+                            }
+                            if let Some((rx0, rw)) = range_rect {
+                                window.paint_quad(quad(
+                                    Bounds::new(point(ox + px(rx0), oy), size(px(rw), h_full)),
+                                    Corners::default(),
+                                    with_alpha(theme::BRAND, 0.28),
+                                    Edges::all(px(1.)),
+                                    rgb(theme::BRAND),
+                                    BorderStyle::Solid,
+                                ));
+                            }
+                        },
                     )
                     .absolute()
-                    .size_full()
-                })
+                    .size_full(),
+                )
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                         this.press_lane(t, ev, cx);
                         cx.stop_propagation();
                     }),
-                );
-            for (i, piece) in self.timeline.pieces.iter().enumerate() {
-                let (x0, x1) = place(i);
-                let w = (x1 - x0 - 1.0).max(1.0);
-                if piece.gap {
-                    // Nothing to hear or edit: a dark block as long as the gap.
-                    lane = lane.child(
-                        div()
-                            .absolute()
-                            .left(px(x0))
-                            .w(px(w))
-                            .h_full()
-                            .bg(rgb(theme::VIDEO_BG))
-                            .border_1()
-                            .border_color(rgb(if self.selected == Some(i) {
-                                theme::BRAND_BORDER
-                            } else {
-                                theme::BORDER_SUBTLE
-                            })),
-                    );
-                    continue;
-                }
-                let edit = &piece.tracks[t];
-                let source = &self.sources[piece.source];
-                if self.selected == Some(i) && self.trim.is_none() {
-                    for (g0, g1, a, b) in ghosts(i, x0, x1) {
-                        let gw = g1 - g0;
-                        let mut ghost = div()
-                            .absolute()
-                            .left(px(g0))
-                            .w(px(gw))
-                            .h_full()
-                            .overflow_hidden()
-                            .bg(rgb(theme::GHOST_BG))
-                            .border_1()
-                            .border_color(rgb(theme::BORDER_SUBTLE))
-                            .opacity(0.45);
-                        if let Some(Some(peaks)) = source.waves.get(t) {
-                            let span = source
-                                .info
-                                .audio_spans
-                                .get(t)
-                                .copied()
-                                .unwrap_or((Hns::ZERO, source.info.duration));
-                            let columns =
-                                model::column_peaks(peaks, span, a, b, (gw / BAR_STEP) as usize);
-                            let n = columns.len().max(1);
-                            ghost =
-                                ghost.children(columns.into_iter().enumerate().map(|(c, peak)| {
-                                    let h = (peak.min(1.0).sqrt() * LANE_HEIGHT).max(1.0);
-                                    div()
-                                        .absolute()
-                                        .left(px((c as f32 + 0.5) / n as f32 * gw))
-                                        .top(px((LANE_HEIGHT - h) / 2.0))
-                                        .w(px(2.))
-                                        .h(px(h))
-                                        .bg(rgb(theme::TEXT_DIM))
-                                }));
-                        }
-                        lane = lane.child(ghost);
+                )
+                .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                    if !this.scrubbing
+                        && this.drag.is_none()
+                        && this.trim.is_none()
+                        && this.moving.is_none()
+                        && !this.ranging
+                        && this.sel_anchor.is_none()
+                    {
+                        this.update_lane_hover(ev, cx);
                     }
-                }
-                let is_sel = self.selected == Some(i);
-                let mut block = div()
-                    .absolute()
-                    .left(px(x0))
-                    .w(px(w))
-                    .h_full()
-                    .overflow_hidden()
-                    .bg(rgb(if is_sel { theme::BRAND_SOFT } else { theme::CARD }))
-                    .border_1()
-                    .border_color(rgb(if is_sel {
-                        theme::BRAND_BORDER
-                    } else {
-                        theme::BORDER_SUBTLE
-                    }))
-                    .opacity(if edit.mute { 0.35 } else { 1.0 });
-                if let Some(Some(peaks)) = source.waves.get(t) {
-                    let span = source
-                        .info
-                        .audio_spans
-                        .get(t)
-                        .copied()
-                        .unwrap_or((Hns::ZERO, source.info.duration));
-                    let columns =
-                        model::column_peaks(peaks, span, piece.a, piece.b, (w / BAR_STEP) as usize);
-                    let n = columns.len().max(1);
-                    block = block.children(columns.into_iter().enumerate().map(|(c, peak)| {
-                        let h = (peak.min(1.0).sqrt() * LANE_HEIGHT).max(1.0);
-                        div()
-                            .absolute()
-                            .left(px((c as f32 + 0.5) / n as f32 * w))
-                            .top(px((LANE_HEIGHT - h) / 2.0))
-                            .w(px(2.))
-                            .h(px(h))
-                            .bg(rgb(if audible { theme::BRAND } else { theme::MUTED_FG }))
-                    }));
-                }
-                // The volume line, drawn as thin steps (no path primitive needed), with a dot on
-                // each point.
-                let line = edit.line(piece.span());
-                let px_of = |at: Hns| model::time_to_x(at, piece.span(), w);
-                let y_of = |db: f64| model::db_to_frac(db) * LANE_HEIGHT;
-                block = block.children(line.windows(2).flat_map(|seg| {
-                    let (x0, x1) = (px_of(seg[0].at), px_of(seg[1].at));
-                    let (d0, d1) = (seg[0].db, seg[1].db);
-                    // A level stretch is one bar; only a slope needs a step every 2 px.
-                    let steps =
-                        if d0 == d1 { 1 } else { ((x1 - x0) / 2.0).ceil().max(1.0) as usize };
-                    (0..steps).map(move |k| {
-                        let f = (k as f64 + 0.5) / steps as f64;
-                        let y = y_of(d0 + (d1 - d0) * f);
-                        div()
-                            .absolute()
-                            .left(px(x0 + (x1 - x0) * k as f32 / steps as f32))
-                            .top(px(y - 1.0))
-                            .w(px(((x1 - x0) / steps as f32).max(1.0) + 0.5))
-                            .h(px(2.))
-                            .bg(rgb(theme::FG))
-                    })
+                }))
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    if !*hovered && this.hover_env.is_some_and(|h| h.track == t) {
+                        this.hover_env = None;
+                        cx.notify();
+                    }
                 }));
-                if edit.has_line() {
-                    block = block.children(line.iter().map(|pt| {
-                        div()
-                            .absolute()
-                            .left(px(px_of(pt.at) - 4.0))
-                            .top(px(y_of(pt.db) - 4.0))
-                            .w(px(8.))
-                            .h(px(8.))
-                            .rounded_full()
-                            .bg(rgb(theme::BRAND))
-                            .border_1()
-                            .border_color(rgb(theme::BG))
-                    }));
-                }
-                lane = lane.child(block);
-                if w >= 40.0 {
-                    // Placed directly on the lane so muting dims the waveform without dimming the
-                    // unmute button itself.
-                    lane = lane.child(
-                        div()
-                            .id(("lane-mute", i * 16 + t))
-                            .tab_stop(true)
-                            .border_1()
-                            .border_color(rgb(if edit.mute {
-                                theme::BORDER_STRONG
-                            } else {
-                                theme::BORDER
-                            }))
-                            .focus_visible(|s| s.border_color(rgb(theme::RING)))
-                            .role(Role::Button)
-                            .aria_label(if edit.mute { "Unmute track" } else { "Mute track" })
-                            .absolute()
-                            .top(px(4.))
-                            .left(px(x0 + 4.0))
-                            .w(px(theme::CONTROL_H))
-                            .h(px(theme::CONTROL_H))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(theme::RADIUS_SM))
-                            .bg(if edit.mute {
-                                rgb(theme::SURFACE_RAISED)
-                            } else {
-                                rgba(theme::SCRIM)
-                            })
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(theme::ACCENT)).border_color(rgb(theme::BORDER_STRONG)))
-                            .active(|s| s.bg(rgb(theme::SURFACE_ACTIVE)))
-                            // The strip scrubs on press; this button must not.
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child(
-                                icon(
-                                    if edit.mute { "volume-x" } else { "volume-2" },
-                                    theme::FG_SOFT,
-                                )
-                                .size(px(14.)),
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.edit_track(i, t, cx, |e| e.mute = !e.mute);
-                            })),
-                    );
-                }
-            }
-            if let Some((_, i, a, b)) = self.range.filter(|r| r.0 == t && r.2 != r.3)
-                && i < self.timeline.pieces.len()
-            {
-                let start = self.to_disp(self.timeline.start_of(i));
-                let (x0, x1) = (xd(start + a.min(b)), xd(start + a.max(b)));
-                lane = lane.child(
-                    div()
-                        .absolute()
-                        .left(px(x0))
-                        .w(px((x1 - x0).max(1.0)))
-                        .h_full()
-                        .bg(rgb(theme::BRAND))
-                        .border_1()
-                        .border_color(rgb(theme::BRAND))
-                        .opacity(0.28),
-                );
-            }
-            let listened = audible;
             lanes.push(
                 div()
                     .flex()
@@ -3829,14 +4915,14 @@ impl EditorView {
                             .child(
                                 icon(
                                     "volume-2",
-                                    if listened { theme::BRAND } else { theme::MUTED_FG },
+                                    if audible { theme::BRAND } else { theme::MUTED_FG },
                                 )
                                 .size(px(14.)),
                             )
                             .child(
                                 div()
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(if listened {
+                                    .text_color(rgb(if audible {
                                         theme::FG
                                     } else {
                                         theme::FG_SOFT
@@ -3851,45 +4937,130 @@ impl EditorView {
             );
         }
 
-        let ph_x = x_of(self.player.playhead);
-        // A 10 px grab area around the 2 px line: press and drag it to scrub (the strip's move
-        // handler follows `scrubbing`), instead of the press reordering the piece under it.
-        let playhead_line = div()
-            .absolute()
-            .top_0()
-            .h_full()
-            .left(px(ph_x - 5.0))
-            .w(px(10.))
-            .flex()
-            .justify_center()
-            .cursor_col_resize()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                    this.moving = None;
-                    this.begin_scrub();
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            )
-            .child(div().w(px(2.)).h_full().bg(rgb(theme::FG)));
-        let playhead_cap = div()
-            .absolute()
-            .top(px(-3.))
-            .left(px(ph_x - 4.0))
-            .w(px(8.))
-            .h(px(6.))
-            .rounded(px(2.))
-            .bg(rgb(theme::FG));
+        // Keyframe snap preview vertical indicator (while hovering Split or dragging a trim edge).
+        let snap_marker = if let Some(t) = self.trim.as_ref() {
+            self.timeline.pieces.get(t.index).and_then(|piece| {
+                if piece.gap {
+                    return None;
+                }
+                let (x0, x1) = place(t.index);
+                let edge_x = if t.left { x0 } else { x1 };
+                let src = self.sources.get(piece.source)?;
+                let edge_t = if t.left { piece.a } else { piece.b };
+                let kf_t = src
+                    .info
+                    .keyframes
+                    .iter()
+                    .copied()
+                    .min_by_key(|&k| (k.ticks() - edge_t.ticks()).abs())?;
+                ((kf_t - edge_t).ticks().abs() <= Hns::from_millis(250).ticks())
+                    .then_some((edge_x, kf_t))
+            })
+        } else if self.hover_split {
+            self.timeline.locate(self.player.playhead).and_then(|(i, src_t)| {
+                let piece = &self.timeline.pieces[i];
+                if piece.gap {
+                    return None;
+                }
+                let kf_t = model::nearest_split_keyframe(
+                    piece,
+                    src_t,
+                    &self.sources.get(piece.source)?.info.keyframes,
+                )?;
+                let timeline_t = self.timeline.start_of(i) + (kf_t - piece.a);
+                Some((x_of(timeline_t), kf_t))
+            })
+        } else {
+            None
+        }
+        .filter(|(kx, _)| *kx >= 0.0 && *kx <= vw)
+        .map(|(kx, kf_t)| {
+            let pill_x = if kx + 100.0 > vw { (kx - 96.0).max(2.0) } else { kx + 6.0 };
+            div()
+                .absolute()
+                .top_0()
+                .size_full()
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .h_full()
+                        .left(px(kx - 0.5))
+                        .w(px(1.5))
+                        .bg(rgb(theme::WARN)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(RULER_HEIGHT + 4.0))
+                        .left(px(pill_x))
+                        .px(px(5.))
+                        .py(px(1.))
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(rgba(theme::SCRIM))
+                        .border_1()
+                        .border_color(rgb(theme::WARN))
+                        .text_size(px(theme::TEXT_MICRO))
+                        .font_features(tabular_features())
+                        .text_color(rgb(theme::WARN))
+                        .child(format!("KF {}", clock(kf_t))),
+                )
+        });
 
-        // The picked range: a brand tint across every lane, a draggable edge each side, and a
-        // label with its start, end and length.
-        let sel_overlay = self.sel.filter(|(a, b)| a != b).map(|(a, b)| {
+        let ph_x = x_of(self.player.playhead);
+        let ph_visible = ph_x >= -5.0 && ph_x <= vw + 5.0;
+        let playhead_line = ph_visible.then(|| {
+            div()
+                .absolute()
+                .top(px(RULER_HEIGHT))
+                .bottom_0()
+                .left(px(ph_x - 5.0))
+                .w(px(10.))
+                .flex()
+                .justify_center()
+                .cursor_col_resize()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                        this.moving = None;
+                        this.begin_scrub();
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+                .child(div().w(px(2.)).h_full().bg(rgb(theme::FG)))
+        });
+        let playhead_cap = ph_visible.then(|| {
+            div()
+                .id("editor-playhead-cap")
+                .absolute()
+                .top(px(RULER_HEIGHT - 8.0))
+                .left(px(ph_x - 5.0))
+                .w(px(10.))
+                .h(px(10.))
+                .rounded(px(2.))
+                .bg(rgb(theme::FG))
+                .cursor_col_resize()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                        this.moving = None;
+                        this.begin_scrub();
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+        });
+
+        let sel_overlay = self.sel.filter(|(a, b)| a != b).and_then(|(a, b)| {
             let (a, b) = (a.min(b), a.max(b));
             let (x0, x1) = (x_of(a), x_of(b));
-            let w = (x1 - x0).max(1.0);
+            if x1 < 0.0 || x0 > vw {
+                return None;
+            }
+            let cx0 = x0.max(0.0);
+            let w = (x1.min(vw) - cx0).max(1.0);
             let edge = |left: bool| {
-                // Dragging an edge keeps the other one fixed.
                 let fixed = if left { b } else { a };
                 div()
                     .absolute()
@@ -3910,94 +5081,41 @@ impl EditorView {
                     )
                     .child(div().w(px(2.)).h_full().bg(rgb(theme::BRAND)))
             };
-            div()
-                .absolute()
-                .top_0()
-                .h_full()
-                .left(px(x0))
-                .w(px(w))
-                .child(div().size_full().bg(rgb(theme::BRAND)).opacity(0.22))
-                .child(edge(true))
-                .child(edge(false))
-                .child(
-                    div()
-                        .absolute()
-                        .top(px(3.))
-                        .left(px(6.))
-                        .px(px(6.))
-                        .py(px(1.))
-                        .whitespace_nowrap()
-                        .rounded(px(theme::RADIUS_SM))
-                        .bg(rgba(theme::SCRIM))
-                        .border_1()
-                        .border_color(rgb(theme::BRAND_BORDER))
-                        .text_size(px(theme::TEXT_MICRO))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::FG))
-                        .child(format!(
-                            "{} \u{2013} {}  \u{00b7}  {}",
-                            clock(a),
-                            clock(b),
-                            model::secs_label(b - a)
-                        )),
-                )
-        });
-
-        // The Split tool's razor: a line at the mouse across every lane with its time and a
-        // scissors, red and faint where a click would not split (too near an edge, a gap, or
-        // nothing there).
-        let razor = self
-            .hover
-            .filter(|_| {
-                self.tool == TimelineTool::Split
-                    && self.trim.is_none()
-                    && self.sel_anchor.is_none()
-                    && self.editing
-            })
-            .map(|hx| {
-                let bx = f32::from(hx - self.strip.get().origin.x).clamp(0.0, width);
-                let t = self.time_at(hx);
-                let ok = self.can_split(t);
-                let colour = if ok { theme::BRAND } else { theme::DANGER };
-                let pill_x = if bx + 96.0 > width { bx - 90.0 } else { bx + 6.0 };
+            Some(
                 div()
                     .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full()
-                    .opacity(if ok { 1.0 } else { 0.6 })
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .h_full()
-                            .left(px(bx - 0.75))
-                            .w(px(1.5))
-                            .bg(rgb(colour)),
-                    )
+                    .top(px(RULER_HEIGHT))
+                    .bottom_0()
+                    .left(px(cx0))
+                    .w(px(w))
+                    .child(div().size_full().bg(rgb(theme::BRAND)).opacity(0.22))
+                    .child(edge(true))
+                    .child(edge(false))
                     .child(
                         div()
                             .absolute()
                             .top(px(3.))
-                            .left(px(pill_x))
-                            .px(px(5.))
+                            .left(px(6.))
+                            .px(px(6.))
                             .py(px(1.))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(4.))
                             .whitespace_nowrap()
                             .rounded(px(theme::RADIUS_SM))
                             .bg(rgba(theme::SCRIM))
                             .border_1()
-                            .border_color(rgb(colour))
+                            .border_color(rgb(theme::BRAND_BORDER))
                             .text_size(px(theme::TEXT_MICRO))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(colour))
-                            .child(icon("scissors", colour).size(px(11.)))
-                            .child(clock(t)),
-                    )
-            });
+                            .font_features(tabular_features())
+                            .text_color(rgb(theme::FG))
+                            .child(format!(
+                                "{} \u{2013} {}  \u{00b7}  {}",
+                                clock(a),
+                                clock(b),
+                                model::secs_label(b - a)
+                            )),
+                    ),
+            )
+        });
 
         let strip = div()
             .id("editor-strip")
@@ -4006,60 +5124,40 @@ impl EditorView {
             .flex()
             .flex_col()
             .gap_2()
-            .w_full();
-        let strip = if self.tool == TimelineTool::Split {
-            strip.cursor_crosshair()
-        } else {
-            strip.cursor_pointer()
-        };
-        let strip = strip
+            .w_full()
+            .child(ruler)
             .child(video_lane)
             .children(lanes)
             .children(sel_overlay)
-            .children(razor)
-            .child(playhead_line)
-            .child(playhead_cap)
-            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                if !*hovered && this.hover.take().is_some() {
-                    cx.notify();
+            .children(snap_marker)
+            .children(playhead_line)
+            .children(playhead_cap)
+            .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
+                let bounds = this.strip.get();
+                let anchor_x = f32::from(ev.position.x - bounds.origin.x);
+                let (dx, dy) = match ev.delta {
+                    ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y)),
+                    ScrollDelta::Lines(p) => (p.x * 40.0, p.y * 40.0),
+                };
+                if ev.modifiers.control {
+                    let factor = 1.12_f32.powf((dy / 40.0).clamp(-3.0, 3.0));
+                    this.set_zoom_at(model::zoom_step(this.zoom, factor), anchor_x, cx);
+                    cx.stop_propagation();
+                } else if this.zoom > model::MIN_ZOOM + 0.01 {
+                    let pan_delta = if dx.abs() > 0.1 {
+                        -dx
+                    } else if ev.modifiers.shift {
+                        -dy
+                    } else {
+                        0.0
+                    };
+                    if pan_delta.abs() > 0.1 {
+                        this.pan_by(pan_delta, cx);
+                        cx.stop_propagation();
+                    }
                 }
             }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                    let t = this.time_at(ev.position.x);
-                    if ev.modifiers.alt {
-                        // Alt+drag picks a range, over pieces and gaps alike.
-                        let at = this.snapped_time_at(ev.position.x);
-                        this.begin_range(at);
-                        cx.notify();
-                        return;
-                    }
-                    this.sel = None;
-                    if this.tool == TimelineTool::Split {
-                        this.click_split(t, cx);
-                    } else if ev.modifiers.shift {
-                        // Shift keeps the old press-and-drag scrub.
-                        this.begin_scrub();
-                        this.seek(t, cx);
-                    } else {
-                        // A click selects; moving 4 px or more turns the press into a reorder.
-                        this.seek(t, cx);
-                        this.moving = this.timeline.locate(t).map(|(from, _)| MoveDrag {
-                            from,
-                            x0: f32::from(ev.position.x),
-                            active: false,
-                            dx: 0.0,
-                            target: from,
-                        });
-                    }
-                }),
-            )
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                if this.tool == TimelineTool::Split {
-                    this.hover = Some(ev.position.x);
-                    cx.notify();
-                }
                 if this.sel_anchor.is_some() && ev.dragging() {
                     this.drag_range(ev.position.x);
                     cx.notify();
@@ -4081,21 +5179,70 @@ impl EditorView {
                     }
                     cx.notify();
                 } else if this.scrubbing && ev.dragging() {
-                    let t = this.time_at(ev.position.x);
-                    this.seek(t, cx);
+                    this.seek(this.time_at(ev.position.x), cx);
                 }
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.release(cx)))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.release(cx)));
 
-        let shortcut_hint = |key: &'static str, action: &'static str| {
-            div().flex().flex_row().items_center().gap_1().child(kbd(key)).child(
-                div()
-                    .text_size(px(theme::TEXT_CAPTION))
-                    .text_color(rgb(theme::MUTED_FG))
-                    .child(action),
-            )
-        };
+        let scrollbar = (self.zoom > model::MIN_ZOOM + 0.01 && cw > vw).then(|| {
+            let max_pan = (cw - vw).max(1.0);
+            let thumb_w = (vw * (vw / cw)).clamp(28.0, vw);
+            let travel = (vw - thumb_w).max(1.0);
+            let thumb_x = (self.pan_x / max_pan) * travel;
+            let sb_cell = self.scrollbar_bounds.clone();
+            div()
+                .id("editor-timeline-scrollbar")
+                .relative()
+                .w_full()
+                .h(px(10.))
+                .rounded_full()
+                .bg(rgb(theme::SURFACE_INSET))
+                .border_1()
+                .border_color(rgb(theme::BORDER_SUBTLE))
+                .cursor_pointer()
+                .child(
+                    canvas(move |b, _, _| sb_cell.set(b), |_, (), _, _| {}).absolute().size_full(),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        let bounds = this.scrollbar_bounds.get();
+                        let vw = f32::from(bounds.size.width).max(1.0);
+                        let cw = model::content_width(vw, this.zoom);
+                        let thumb_w = (vw * (vw / cw)).clamp(28.0, vw);
+                        let travel = (vw - thumb_w).max(1.0);
+                        let local_x = f32::from(ev.position.x - bounds.origin.x);
+                        this.pan_x = model::clamp_pan(
+                            ((local_x - thumb_w * 0.5) / travel) * (cw - vw).max(0.0),
+                            vw,
+                            this.zoom,
+                        );
+                        this.scrollbar_drag = Some((f32::from(ev.position.x), this.pan_x));
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .id("editor-timeline-scrollbar-thumb")
+                        .absolute()
+                        .top(px(1.))
+                        .left(px(thumb_x))
+                        .w(px(thumb_w))
+                        .h(px(6.))
+                        .rounded_full()
+                        .bg(rgb(theme::BORDER_STRONG))
+                        .hover(|s| s.bg(rgb(theme::BRAND)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                this.scrollbar_drag = Some((f32::from(ev.position.x), this.pan_x));
+                                cx.stop_propagation();
+                            }),
+                        ),
+                )
+        });
 
         div()
             .w_full()
@@ -4107,40 +5254,14 @@ impl EditorView {
             .bg(rgb(theme::CARD))
             .border_1()
             .border_color(rgb(theme::BORDER))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(theme::section_heading("Timeline"))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .ml_1()
-                            .child(shortcut_hint("Space", "Play"))
-                            .child(shortcut_hint("V", "Select"))
-                            .child(shortcut_hint("S", "Split"))
-                            .child(shortcut_hint("J", "Join"))
-                            .child(shortcut_hint("Alt+\u{2190}\u{2192}", "Move"))
-                            .child(shortcut_hint("Ctrl+Z", "Undo")),
-                    ),
-            )
+            .child(toolbar)
             .child(head)
             .child(strip)
+            .children(scrollbar)
             .child(
-                div()
-                    .text_size(px(theme::TEXT_CAPTION))
-                    .line_height(px(17.))
-                    .text_color(rgb(theme::MUTED_FG))
-                    .child(
-                        "Drag the playhead (or Shift+drag) to scrub \u{00b7} Drag a piece to reorder it \u{00b7} Alt+drag picks a range: Delete cuts it, G makes it a gap \u{00b7} Drag a lane and press Delete to silence a stretch \u{00b7} Click the volume line to add a point",
-                    ),
+                muted(
+                    "Ruler/lanes scrub \u{00b7} Drag video piece to reorder \u{00b7} Double-click or Alt+Click envelope to add point \u{00b7} Shift+drag silences stretch \u{00b7} Ctrl+Wheel zooms",
+                ),
             )
     }
 
@@ -4187,6 +5308,7 @@ impl EditorView {
                                     .ml_auto()
                                     .text_size(px(theme::TEXT_CAPTION))
                                     .font_weight(FontWeight::MEDIUM)
+                                    .font_features(tabular_features())
                                     .text_color(rgb(theme::FG_SOFT))
                                     .child(model::secs_label(piece.span())),
                             ),
@@ -4211,11 +5333,15 @@ impl EditorView {
                                     }),
                             )
                             .children((!piece.gap).then(|| {
-                                div().flex_none().text_color(rgb(theme::MUTED_FG)).child(format!(
-                                    "{} \u{2013} {}",
-                                    model::secs_label(piece.a),
-                                    model::secs_label(piece.b)
-                                ))
+                                div()
+                                    .flex_none()
+                                    .font_features(tabular_features())
+                                    .text_color(rgb(theme::MUTED_FG))
+                                    .child(format!(
+                                        "{} \u{2013} {}",
+                                        model::secs_label(piece.a),
+                                        model::secs_label(piece.b)
+                                    ))
                             })),
                     ),
             )
@@ -4378,9 +5504,9 @@ impl EditorView {
         )
     }
 
-    /// Export CTA, output choice, thin progress bar, and success/failure states.
+    /// Export CTA, output choice, live progress bar with cancel, and success/failure states.
     fn finish_card(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let running = matches!(self.export, Export::Running(_));
+        let running = matches!(self.export, Export::Running { .. });
         let mut done = button_primary_if(
             "editor-done",
             if running { "Exporting\u{2026}" } else { "Export" },
@@ -4484,46 +5610,85 @@ impl EditorView {
         }
         let status: Option<AnyElement> = match &self.export {
             Export::Idle => None,
-            Export::Running(label) => Some(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .p_3()
-                    .rounded(px(theme::RADIUS_MD))
-                    .bg(rgb(theme::SURFACE_INSET))
-                    .border_1()
-                    .border_color(rgb(theme::BORDER_SUBTLE))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .text_size(px(theme::TEXT_CAPTION))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(theme::FG))
-                            .child(status_dot(rgb(theme::BRAND)))
-                            .child(label.clone()),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(4.))
-                            .rounded_full()
-                            .bg(rgb(theme::MUTED))
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(relative(0.45))
-                                    .rounded_full()
-                                    .bg(rgb(theme::BRAND)),
-                            ),
-                    )
-                    .child(muted("Long clips take a moment when audio is edited."))
-                    .into_any_element(),
-            ),
+            Export::Running { label, progress } => {
+                let frac = progress.fraction().clamp(0.0, 1.0);
+                let pct = (frac * 100.0).round() as u32;
+                Some(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .p_3()
+                        .rounded(px(theme::RADIUS_MD))
+                        .bg(rgb(theme::SURFACE_INSET))
+                        .border_1()
+                        .border_color(rgb(theme::BORDER_SUBTLE))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .min_w_0()
+                                        .text_size(px(theme::TEXT_CAPTION))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(theme::FG))
+                                        .child(status_dot(rgb(theme::BRAND)))
+                                        .child(div().min_w_0().truncate().child(label.clone())),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(theme::TEXT_CAPTION))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .font_features(tabular_features())
+                                        .text_color(rgb(theme::FG_SOFT))
+                                        .child(format!("{pct}%")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(4.))
+                                .rounded_full()
+                                .bg(rgb(theme::MUTED))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(frac.max(0.02)))
+                                        .rounded_full()
+                                        .bg(rgb(theme::BRAND)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(muted("Working via ffmpeg\u{2026}"))
+                                .child(
+                                    button_danger("export-cancel", "Cancel")
+                                        .h(px(24.))
+                                        .px_2()
+                                        .text_size(px(theme::TEXT_CAPTION))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.cancel_export(cx);
+                                        })),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            }
             Export::Done { files, took } => Some(
                 div()
                     .flex()

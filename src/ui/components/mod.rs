@@ -13,6 +13,7 @@ pub mod mic_indicator;
 pub mod number_stepper;
 pub mod open_apps;
 pub mod page_bg;
+pub mod save_bar;
 pub mod screens;
 pub mod segmented;
 pub mod slider;

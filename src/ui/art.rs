@@ -609,6 +609,16 @@ fn push_unique_path(list: &mut Vec<PathBuf>, path: PathBuf) {
     }
 }
 
+/// The Steam title of the game `game` (an exe name) from the local Steam library, if installed
+/// there. Reads files only; call it off the UI thread.
+#[must_use]
+pub fn steam_title(game: &str) -> Option<String> {
+    let exe_path = zc_win::process::exe_path(&exe_query_name(game)).map(PathBuf::from);
+    find_steam_manifest(game, exe_path.as_deref(), cached_steam_path().as_deref())
+        .map(|m| m.name)
+        .filter(|n| !n.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};

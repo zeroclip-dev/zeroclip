@@ -1,8 +1,10 @@
 //! The Profiles screen: how much footage to keep, and whether to record the whole
-//! session, per game. Edits go to `app.draft`; the save bar at the bottom writes them.
+//! session, per game. Edits go to `app.draft` and are written to disk a moment after the last
+//! change, with no save button.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -14,22 +16,19 @@ use gpui::{
     div, point, px, rgb, transparent_black,
 };
 use zc_core::Hns;
+use zc_core::game_name::clean_exe_name;
 use zc_core::profile::{GameProfile, ProfileSet, clamp_window, exe_name};
 use zc_core::settings::{DvrStorage, MAX_APP_TRACKS};
 
-use super::components::button::{
-    button, button_danger, button_ghost, button_primary, button_primary_if,
-};
+use super::components::button::{button, button_danger, button_ghost, button_primary};
 use super::components::exe_icon;
 use super::components::labeled_toggle::labeled_toggle;
 use super::components::open_apps::{
     has_live_track, live_tracks, same_exe, set_audio_track, set_game_profile, track_slot_free,
 };
 use super::components::slider::{SliderState, slider};
-use super::components::status_dot::status_dot;
 use super::components::text_field::text_field;
 use super::icons::icon;
-use super::settings::Draft;
 use super::theme;
 use super::{dvr_megabytes, dvr_ring_megabytes, effective_ceiling, human_duration};
 use crate::app::ZeroClipApp;
@@ -45,8 +44,8 @@ const PAGE_MAX_W: f32 = 920.0;
 const WIDE_MIN_W: f32 = 760.0;
 /// Show the profile filter input once at least this many per-game overrides exist.
 const FILTER_THRESHOLD: usize = 4;
-/// How long the inline "Changes saved" confirmation remains visible in the save bar.
-const SAVED_NOTICE_DURATION: Duration = Duration::from_millis(2_500);
+/// How long after the last edit the profiles are written to disk.
+const AUTOSAVE_DELAY: Duration = Duration::from_millis(600);
 
 /// Buffer lengths offered by the dropdown, in seconds.
 const PRESETS: [u32; 7] = [30, 60, 120, 300, 600, 900, 1_800];
@@ -119,15 +118,19 @@ pub struct ProfilesView {
     /// Search query for filtering per-game overrides when many profiles exist.
     filter: String,
     filter_focus: FocusHandle,
-    /// Set when the user clicks Save with invalid profiles, revealing errors on untouched rows.
-    save_attempted: bool,
-    /// Timestamp of the last successful save from this screen, for transient confirmation copy.
-    saved_notice_at: Option<Instant>,
+    /// Counts edits, so only the newest one's timer saves.
+    save_gen: u64,
     /// Scroll to the bottom on the next frame after adding a new game profile.
     pending_scroll_to_new: bool,
     /// When each executable's icon was last looked for, so a game that isn't running isn't
     /// searched for on every frame.
     icon_tried: HashMap<String, Instant>,
+    /// Cached icon PNG paths confirmed present on disk.
+    icon_ready: HashSet<PathBuf>,
+    /// Executables currently being probed/captured in the background.
+    icon_in_flight: HashSet<String>,
+    /// Looked-up game titles by lower-case exe name; `None` while the lookup runs or found nothing.
+    titles: HashMap<String, Option<String>>,
 }
 
 impl ProfilesView {
@@ -153,10 +156,12 @@ impl ProfilesView {
             confirm_cancel_focus: cx.focus_handle(),
             filter: String::new(),
             filter_focus: cx.focus_handle(),
-            save_attempted: false,
-            saved_notice_at: None,
+            save_gen: 0,
             pending_scroll_to_new: false,
             icon_tried: HashMap::new(),
+            icon_ready: HashSet::new(),
+            icon_in_flight: HashSet::new(),
+            titles: HashMap::new(),
         }
     }
 
@@ -201,14 +206,66 @@ impl ProfilesView {
 
     /// Runs `f` on the app (where the draft lives) and repaints it and this screen.
     fn edit(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut ZeroClipApp)) {
-        self.saved_notice_at = None;
         self.app
             .update(cx, |app, cx| {
                 f(app);
                 cx.notify();
             })
             .ok();
+        self.save_soon(cx);
         cx.notify();
+    }
+
+    /// A readable name for `exe`: the Steam or Epic title once found, meanwhile the cleaned file
+    /// name. The lookup runs once per exe, off the UI thread, and the page repaints when it lands.
+    fn game_title(&mut self, exe: &str, cx: &mut Context<Self>) -> String {
+        let key = exe_name(exe).to_ascii_lowercase();
+        if let Some(found) = self.titles.get(&key) {
+            return found.clone().unwrap_or_else(|| clean_exe_name(exe));
+        }
+        self.titles.insert(key.clone(), None);
+        let Some(cache_file) =
+            self.app.upgrade().map(|app| app.read(cx).paths.game_names_file.clone())
+        else {
+            return clean_exe_name(exe);
+        };
+        let job = exe.to_owned();
+        cx.spawn(async move |this, cx| {
+            let title = cx
+                .background_executor()
+                .spawn(async move { crate::game_names::lookup(&cache_file, &job) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.titles.insert(key, title);
+                cx.notify();
+            });
+        })
+        .detach();
+        clean_exe_name(exe)
+    }
+
+    /// Writes the profiles once edits have stopped for [`AUTOSAVE_DELAY`], so dragging the slider
+    /// or typing a name is one write. Rows with problems are held back until they are fixed.
+    fn save_soon(&mut self, cx: &mut Context<Self>) {
+        self.save_gen += 1;
+        let gen_now = self.save_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(AUTOSAVE_DELAY).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.save_gen != gen_now {
+                    return;
+                }
+                if let Some(app) = this.app.upgrade() {
+                    app.update(cx, |app, cx| {
+                        if blocking_profile_problems(&app.draft.settings.profiles).is_empty() {
+                            app.save_profiles();
+                            cx.notify();
+                        }
+                    });
+                }
+            });
+        })
+        .detach();
     }
 
     fn open_menu(
@@ -330,63 +387,6 @@ impl ProfilesView {
             if game_idx < app.draft.settings.profiles.games.len() {
                 app.draft.settings.profiles.games.remove(game_idx);
             }
-        });
-    }
-
-    fn save_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_menu(window, cx);
-        self.confirm_remove = None;
-        let Some(app_entity) = self.app.upgrade() else { return };
-
-        let profile_errors = {
-            let app = app_entity.read(cx);
-            blocking_profile_problems(&app.draft.settings.profiles)
-        };
-        if !profile_errors.is_empty() {
-            self.save_attempted = true;
-            self.touched.fill(true);
-            cx.notify();
-            return;
-        }
-
-        let saved_ok = app_entity.update(cx, |app, cx| {
-            // Trim surrounding whitespace on valid exe names before persisting.
-            for game in &mut app.draft.settings.profiles.games {
-                let trimmed = game.exe.trim();
-                if trimmed.len() != game.exe.len() {
-                    game.exe = trimmed.to_owned();
-                }
-            }
-            app.save_settings();
-            cx.notify();
-            app.draft.problems.is_empty()
-        });
-
-        if saved_ok {
-            self.save_attempted = false;
-            let now = Instant::now();
-            self.saved_notice_at = Some(now);
-            cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(SAVED_NOTICE_DURATION).await;
-                let _ = this.update(cx, |this, cx| {
-                    if this.saved_notice_at == Some(now) {
-                        this.saved_notice_at = None;
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
-        }
-        cx.notify();
-    }
-
-    fn revert_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_menu(window, cx);
-        self.save_attempted = false;
-        self.saved_notice_at = None;
-        self.reset_row_state();
-        self.edit(cx, |app| {
-            app.draft = Draft::from_settings(&app.settings);
         });
     }
 }
@@ -532,19 +532,6 @@ fn filter_game_indices(games: &[GameProfile], query: &str) -> Vec<usize> {
         .filter(|(_, g)| g.exe.to_ascii_lowercase().contains(&needle))
         .map(|(idx, _)| idx)
         .collect()
-}
-
-/// Human-readable unsaved-changes label for the save bar.
-fn dirty_summary(dirty: bool, profiles_changed: bool, other_changed: bool) -> Option<&'static str> {
-    if !dirty {
-        return None;
-    }
-    match (profiles_changed, other_changed) {
-        (true, true) => Some("Unsaved profile and Settings changes"),
-        (true, false) => Some("Unsaved changes"),
-        (false, true) => Some("Unsaved changes in Settings"),
-        (false, false) => Some("Unsaved changes"),
-    }
 }
 
 /// Whether the currently active game matches row `i` (0 = default fallback, 1.. = game override).
@@ -1398,21 +1385,11 @@ impl Render for ProfilesView {
             dvr_enabled,
             dvr_storage,
             ceiling_mib,
-            dirty,
-            profiles_changed,
-            other_changed,
-            draft_problems,
             icons_dir,
             active_game,
         ) = {
             let app = app_entity.read(cx);
             let d = &app.draft;
-            let profiles_changed = d.settings.profiles != app.settings.profiles
-                || d.settings.audio.app_tracks != app.settings.audio.app_tracks;
-            let mut baseline = app.settings.clone();
-            baseline.profiles = d.settings.profiles.clone();
-            baseline.audio.app_tracks = d.settings.audio.app_tracks.clone();
-            let other_changed = d.is_dirty(&baseline);
             (
                 d.settings.profiles.clone(),
                 d.settings.audio.app_tracks.clone(),
@@ -1421,10 +1398,6 @@ impl Render for ProfilesView {
                 d.settings.dvr.enabled,
                 d.settings.dvr.storage,
                 effective_ceiling(d.settings.dvr.ram_ceiling_mib).mib,
-                d.is_dirty(&app.settings),
-                profiles_changed,
-                other_changed,
-                d.problems.clone(),
                 app.paths.icons_dir.clone(),
                 app.status.game.clone(),
             )
@@ -1633,20 +1606,6 @@ impl Render for ProfilesView {
                     .child(add_btn),
             );
 
-        // Show profile validation errors in the save bar once Save is attempted, plus any
-        // non-empty draft problems from Settings/validation.
-        let mut bar_problems = draft_problems;
-        if self.save_attempted {
-            for problem in &profile_problems {
-                if !bar_problems.contains(problem) {
-                    bar_problems.push(problem.clone());
-                }
-            }
-        }
-        let saved_recently =
-            !dirty && self.saved_notice_at.is_some_and(|t| t.elapsed() < SAVED_NOTICE_DURATION);
-        let summary = dirty_summary(dirty, profiles_changed, other_changed);
-
         let section_row = |inner: AnyElement, pt: f32, pb: f32| {
             div()
                 .w_full()
@@ -1679,9 +1638,6 @@ impl Render for ProfilesView {
                         cx.stop_propagation();
                         this.cancel_remove(window, cx);
                     }
-                } else if k.modifiers.control && k.key == "s" && dirty {
-                    cx.stop_propagation();
-                    this.save_changes(window, cx);
                 }
             }))
             .child(page_header)
@@ -1699,15 +1655,10 @@ impl Render for ProfilesView {
                     .flex_col()
                     .children(scroll_items),
             )
-            .child(save_bar(
-                dirty,
-                summary,
-                saved_recently,
-                profile_problems.len(),
-                bar_problems,
-                pad_x,
-                cx,
-            ))
+            .children(
+                (!profile_problems.is_empty() && self.touched.iter().any(|&t| t))
+                    .then(|| problems_banner(profile_problems, pad_x)),
+            )
             .children(open_dropdown)
             .into_any_element()
     }
@@ -1737,24 +1688,44 @@ impl ProfilesView {
         let active_now = is_active_profile(profiles, active_game, i);
 
         let exe_icon_file =
-            (i > 0).then(|| exe_icon::cached(icons_dir, &profile.exe)).flatten().filter(|file| {
-                // ponytail: looks again every few seconds while the row shows, not on game
-                // start. Add that when the app watches for games.
+            (i > 0).then(|| exe_icon::cached(icons_dir, &profile.exe)).flatten().and_then(|file| {
+                if self.icon_ready.contains(&file) {
+                    return Some(file);
+                }
+                let exe_key = profile.exe.clone();
                 let due = self
                     .icon_tried
-                    .get(&profile.exe)
+                    .get(&exe_key)
                     .is_none_or(|t| t.elapsed() > Duration::from_secs(3));
-                let present = file.is_file();
-                if !present && due {
-                    self.icon_tried.insert(profile.exe.clone(), Instant::now());
-                    return exe_icon::capture(icons_dir, &profile.exe);
+                if due && !self.icon_in_flight.contains(&exe_key) {
+                    self.icon_in_flight.insert(exe_key.clone());
+                    self.icon_tried.insert(exe_key.clone(), Instant::now());
+                    let dir = icons_dir.to_path_buf();
+                    let ready_path = file.clone();
+                    cx.spawn(async move |this, cx| {
+                        let exe_for_bg = exe_key.clone();
+                        let ok = cx
+                            .background_executor()
+                            .spawn(async move {
+                                ready_path.is_file() || exe_icon::capture(&dir, &exe_for_bg)
+                            })
+                            .await;
+                        let _ = this.update(cx, |this, cx| {
+                            this.icon_in_flight.remove(&exe_key);
+                            if ok {
+                                this.icon_ready.insert(file);
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
                 }
-                present
+                None
             });
 
         let validation =
             if i == 0 { ExeValidation::Valid } else { validate_game_exe(profiles, i - 1) };
-        let row_touched = i > 0 && (self.touched[i - 1] || self.save_attempted);
+        let row_touched = i > 0 && self.touched[i - 1];
         let show_blocking_error = match validation {
             ExeValidation::Empty => row_touched,
             ExeValidation::InvalidChars | ExeValidation::Duplicate { .. } => true,
@@ -1948,6 +1919,7 @@ impl ProfilesView {
                 }))
                 .into_any_element();
 
+            let title_text = (!empty).then(|| self.game_title(&profile.exe, cx));
             let helper: AnyElement = match validation {
                 ExeValidation::Empty if show_blocking_error => div()
                     .text_size(px(theme::TEXT_CAPTION))
@@ -1977,10 +1949,13 @@ impl ProfilesView {
                     .text_color(rgb(theme::WARN))
                     .child("Windows executables usually end in .exe.")
                     .into_any_element(),
-                ExeValidation::Valid | ExeValidation::Empty => {
-                    theme::caption("Matched by executable file name (paste a path or file name)")
-                        .into_any_element()
-                }
+                ExeValidation::Valid | ExeValidation::Empty => theme::caption(match title_text {
+                    Some(name) => format!("{name} \u{b7} matched by executable file name"),
+                    None => {
+                        "Matched by executable file name (paste a path or file name)".to_owned()
+                    }
+                })
+                .into_any_element(),
             };
 
             (title, helper)
@@ -2451,123 +2426,15 @@ impl ProfilesView {
     }
 }
 
-/// Save and Revert, enabled while the draft differs from what's saved, plus validation problems.
-fn save_bar(
-    dirty: bool,
-    summary: Option<&'static str>,
-    saved_recently: bool,
-    profile_error_count: usize,
-    problems: Vec<String>,
-    pad_x: f32,
-    cx: &mut Context<ProfilesView>,
-) -> impl IntoElement {
-    let save: AnyElement = if dirty {
-        on_activate_key(
-            button_primary_if("save", "Save changes", true)
-                .on_click(cx.listener(|this, _, window, cx| this.save_changes(window, cx))),
-            cx.listener(|this, _, window, cx| this.save_changes(window, cx)),
-        )
-        .into_any_element()
-    } else {
-        button_primary_if("save", "Save changes", false).tab_stop(false).into_any_element()
-    };
-
-    let revert: AnyElement = if dirty {
-        on_activate_key(
-            button("revert", "Revert")
-                .on_click(cx.listener(|this, _, window, cx| this.revert_changes(window, cx))),
-            cx.listener(|this, _, window, cx| this.revert_changes(window, cx)),
-        )
-        .into_any_element()
-    } else {
-        div()
-            .id("revert")
-            .tab_stop(false)
-            .role(Role::Button)
-            .aria_label("Revert")
-            .h(px(theme::CONTROL_H))
-            .px_3()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(theme::RADIUS_MD))
-            .bg(rgb(theme::MUTED))
-            .border_1()
-            .border_color(rgb(theme::BORDER_SUBTLE))
-            .text_size(px(theme::TEXT_BODY))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(theme::TEXT_DIM))
-            .cursor_default()
-            .child("Revert")
-            .into_any_element()
-    };
-
-    let status_note: Option<AnyElement> =
-        if dirty && profile_error_count > 0 && !problems.is_empty() {
-            let label = if profile_error_count == 1 {
-                "1 issue to fix before saving".to_owned()
-            } else {
-                format!("{profile_error_count} issues to fix before saving")
-            };
-            Some(
-                div()
-                    .ml_2()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(status_dot(rgb(theme::DANGER)))
-                    .child(
-                        div()
-                            .text_size(px(theme::TEXT_CAPTION))
-                            .text_color(rgb(theme::DANGER))
-                            .child(label),
-                    )
-                    .into_any_element(),
-            )
-        } else if let Some(text) = summary {
-            Some(
-                div()
-                    .ml_2()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(status_dot(rgb(theme::BRAND)))
-                    .child(theme::caption(text))
-                    .into_any_element(),
-            )
-        } else if saved_recently {
-            Some(
-                div()
-                    .ml_2()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(icon("check", theme::BRAND))
-                    .child(
-                        div()
-                            .text_size(px(theme::TEXT_CAPTION))
-                            .text_color(rgb(theme::FG_SOFT))
-                            .child("Changes saved"),
-                    )
-                    .into_any_element(),
-            )
-        } else {
-            None
-        };
-
+/// Why some profiles are not being saved yet. Fixing them saves everything.
+fn problems_banner(problems: Vec<String>, pad_x: f32) -> impl IntoElement {
     div()
-        .flex()
-        .flex_col()
-        .gap_2()
         .px(px(pad_x))
         .py_3()
         .bg(rgb(theme::BG))
         .border_t_1()
         .border_color(rgb(theme::BORDER_SUBTLE))
-        .children((!problems.is_empty()).then(|| {
+        .child(
             div()
                 .w_full()
                 .max_w(px(PAGE_MAX_W))
@@ -2581,27 +2448,19 @@ fn save_bar(
                 .flex()
                 .flex_col()
                 .gap_1()
+                .child(
+                    div()
+                        .text_size(px(theme::TEXT_CAPTION))
+                        .text_color(rgb(theme::DANGER))
+                        .child("Not saved until fixed:"),
+                )
                 .children(problems.into_iter().map(|p| {
                     div()
                         .text_size(px(theme::TEXT_CAPTION))
                         .line_height(px(17.))
                         .text_color(rgb(theme::DANGER))
                         .child(p)
-                }))
-        }))
-        .child(
-            div()
-                .w_full()
-                .max_w(px(PAGE_MAX_W))
-                .mx_auto()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .child(save)
-                .child(revert)
-                .children(status_note),
+                })),
         )
 }
 
@@ -2715,14 +2574,6 @@ mod tests {
         assert!(!is_active_profile(&profiles, Some(r"C:\Games\CS2.EXE"), 0));
         assert!(is_active_profile(&profiles, Some(r"C:\Games\CS2.EXE"), 1));
         assert!(!is_active_profile(&profiles, Some(r"C:\Games\CS2.EXE"), 2));
-    }
-
-    #[test]
-    fn dirty_summary_distinguishes_profile_and_settings_changes() {
-        assert_eq!(dirty_summary(false, false, false), None);
-        assert_eq!(dirty_summary(true, true, false), Some("Unsaved changes"));
-        assert_eq!(dirty_summary(true, false, true), Some("Unsaved changes in Settings"));
-        assert_eq!(dirty_summary(true, true, true), Some("Unsaved profile and Settings changes"));
     }
 
     #[test]

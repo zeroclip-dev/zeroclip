@@ -437,11 +437,14 @@ impl<A: Copy> ChordMatcher<A> {
         Some(HotkeyEvent::Pressed(self.bindings[i].action))
     }
 
-    /// Forgets every held key, e.g. after the input thread restarts. Holds that
-    /// were active are *not* reported as released; the engine handles that.
-    pub fn reset(&mut self) {
+    /// Forgets every held key, e.g. after a focus change, when key-ups may have been
+    /// lost. Returns whether a [`Trigger::Hold`] binding was active: its `Released` is
+    /// not reported here, so the caller must act on it.
+    pub fn reset(&mut self) -> bool {
         self.held = [0; 4];
+        let was_active = self.active.iter().any(|&a| a);
         self.active.fill(false);
+        was_active
     }
 }
 
@@ -567,6 +570,16 @@ mod tests {
         assert_eq!(m.on_key(Key::MOUSE5, true), Some(HotkeyEvent::Pressed(Act::Ptt)));
         assert_eq!(m.on_key(Key::SHIFT, false), None, "releasing Shift doesn't end the hold");
         assert_eq!(m.on_key(Key::MOUSE5, false), Some(HotkeyEvent::Released(Act::Ptt)));
+    }
+
+    #[test]
+    fn reset_forgets_a_stuck_modifier_and_reports_active_holds() {
+        let mut m = matcher();
+        m.on_key(Key::ALT, true);
+        assert!(!m.reset());
+        assert_eq!(m.on_key(Key::f(10), true), None, "Alt was forgotten");
+        m.on_key(Key::MOUSE5, true);
+        assert!(m.reset(), "a push-to-talk hold was active");
     }
 
     #[test]

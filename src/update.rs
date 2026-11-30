@@ -171,7 +171,12 @@ fn sibling(exe: &Path, suffix: &str) -> PathBuf {
 
 /// Runs the system `curl.exe` (by full path, never via `PATH`) and returns stdout. `out` writes
 /// the body to a file instead.
-fn curl(url: &str, out: Option<&Path>, max_secs: u32, max_bytes: u64) -> anyhow::Result<Vec<u8>> {
+pub(crate) fn curl(
+    url: &str,
+    out: Option<&Path>,
+    max_secs: u32,
+    max_bytes: u64,
+) -> anyhow::Result<Vec<u8>> {
     use std::os::windows::process::CommandExt as _;
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
     let exe = Path::new(&root).join("System32").join("curl.exe");

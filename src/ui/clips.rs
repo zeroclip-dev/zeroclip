@@ -490,10 +490,27 @@ pub fn make_plain_in_place(ffmpeg_path: Option<&Path>, clip: &Path) -> Result<()
     // A leftover of an earlier, killed run: ours to clear.
     let _ = std::fs::remove_file(&tmp);
     remux_plain(ffmpeg_path, clip, &tmp)?;
-    std::fs::rename(&tmp, clip).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("couldn't replace {}: {e}", clip.display())
-    })
+    // Thumbnail ffmpeg or Windows indexing may briefly hold the file open right after ClipSaved.
+    const RETRIES: usize = 6;
+    const DELAY: std::time::Duration = std::time::Duration::from_millis(50);
+    let mut attempt = 0;
+    loop {
+        match std::fs::rename(&tmp, clip) {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if attempt < RETRIES
+                    && (e.kind() == std::io::ErrorKind::PermissionDenied
+                        || e.raw_os_error() == Some(32)) =>
+            {
+                attempt += 1;
+                std::thread::sleep(DELAY);
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("couldn't replace {}: {e}", clip.display()));
+            }
+        }
+    }
 }
 
 /// Writes the thumbnail for `clip` to `thumb`. Returns whether the file now exists.
@@ -699,6 +716,8 @@ impl ClipsView {
         let group_name = format!("clip-card-{idx}");
         let play_path = file.path.clone();
         let play_path_key = file.path.clone();
+        let card_path = file.path.clone();
+        let card_nav = screenshot_nav.clone();
 
         let picture = thumb_box(thumb, pic_w, pic_h);
         let media = div()
@@ -835,6 +854,29 @@ impl ClipsView {
                     })
                     .active(|s| s.bg(rgb(theme::ACCENT)))
             })
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                let k = &ev.keystroke;
+                if k.key == "f2"
+                    && !k.modifiers.control
+                    && !k.modifiers.alt
+                    && !k.modifiers.platform
+                    && !k.modifiers.shift
+                {
+                    cx.stop_propagation();
+                    this.begin_rename(card_path.clone(), window, cx);
+                } else if matches!(k.key.as_str(), "enter" | "space") {
+                    cx.stop_propagation();
+                    this.selected = Some(card_path.clone());
+                    if is_video {
+                        let path = card_path.clone();
+                        let _ = this.app.update(cx, |app, cx| app.play_clip(path, cx));
+                    } else if let Some((shots, shot_idx)) = &card_nav {
+                        let list = (**shots).clone();
+                        let idx = *shot_idx;
+                        let _ = this.app.update(cx, |app, cx| app.view_screenshot(list, idx, cx));
+                    }
+                }
+            }))
             .child(media)
             .child(
                 div()
@@ -863,6 +905,7 @@ impl ClipsView {
                                 div()
                                     .text_size(px(theme::TEXT_MICRO))
                                     .line_height(px(15.))
+                                    .font_features(super::tabular_features())
                                     .text_color(rgb(theme::MUTED_FG))
                                     .truncate()
                                     .child(meta),
@@ -885,6 +928,8 @@ impl ClipsView {
         let is_video = Kind::Videos.accepts(&file.name);
         let selected = self.selected.as_deref() == Some(file.path.as_path());
         let title = display_name(&file.name);
+        let row_path = file.path.clone();
+        let row_nav = screenshot_nav.clone();
         let edit = is_video.then(|| {
             [("clip-watch", "Watch", true), ("clip-edit", "Edit", false)].map(
                 |(id, label, watch)| {
@@ -997,16 +1042,41 @@ impl ClipsView {
             .when(!selected, |d| {
                 d.hover(|s| s.bg(rgb(theme::SURFACE_RAISED))).active(|s| s.bg(rgb(theme::ACCENT)))
             })
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                let k = &ev.keystroke;
+                if k.key == "f2"
+                    && !k.modifiers.control
+                    && !k.modifiers.alt
+                    && !k.modifiers.platform
+                    && !k.modifiers.shift
+                {
+                    cx.stop_propagation();
+                    this.begin_rename(row_path.clone(), window, cx);
+                } else if matches!(k.key.as_str(), "enter" | "space") {
+                    cx.stop_propagation();
+                    this.selected = Some(row_path.clone());
+                    if is_video {
+                        let path = row_path.clone();
+                        let _ = this.app.update(cx, |app, cx| app.play_clip(path, cx));
+                    } else if let Some((shots, shot_idx)) = &row_nav {
+                        let list = (**shots).clone();
+                        let idx = *shot_idx;
+                        let _ = this.app.update(cx, |app, cx| app.view_screenshot(list, idx, cx));
+                    }
+                }
+            }))
             .child(div().w(px(3.)).flex_none().when(selected, |d| d.bg(rgb(theme::BRAND))))
             .child(
                 table_row(
                     name_col,
                     div()
                         .text_size(px(theme::TEXT_CAPTION))
+                        .font_features(super::tabular_features())
                         .text_color(rgb(theme::MUTED_FG))
                         .child(format!("{:.1} MB", file.size_bytes as f64 / 1_000_000.0)),
                     div()
                         .text_size(px(theme::TEXT_CAPTION))
+                        .font_features(super::tabular_features())
                         .text_color(rgb(theme::MUTED_FG))
                         .child(file.modified.map_or_else(|| "\u{2014}".to_owned(), age)),
                     Some(actions),
@@ -1478,6 +1548,20 @@ impl Render for ClipsView {
             .gap_3()
             .p(px(PAGE_PAD))
             .overflow_hidden()
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                let k = &ev.keystroke;
+                if k.key == "f2"
+                    && this.renaming.is_none()
+                    && !k.modifiers.control
+                    && !k.modifiers.alt
+                    && !k.modifiers.platform
+                    && !k.modifiers.shift
+                    && let Some(path) = this.selected.clone()
+                {
+                    cx.stop_propagation();
+                    this.begin_rename(path, window, cx);
+                }
+            }))
             .child(toolbar)
             .child(filters)
             .child(storage_row)

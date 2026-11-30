@@ -1,5 +1,5 @@
 ; ZeroClip installer (Inno Setup 6). Built by .github/workflows/release.yml:
-;   iscc /DAppVersion=0.1.5 /DStage=..\stage /DOutDir=..\dist installer\zeroclip.iss
+;   iscc /DAppVersion=0.1.6 /DStage=..\stage /DOutDir=..\dist installer\zeroclip.iss
 ; Stage holds zeroclip.exe, LICENSE and README.md, the same as the zip. ffmpeg is not bundled (GPL);
 ; the app downloads it on request (Settings > Editor).
 ;

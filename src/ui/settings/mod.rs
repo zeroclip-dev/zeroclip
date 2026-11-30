@@ -23,14 +23,14 @@ use zc_core::settings::{
 use zc_video::capture::MonitorInfo;
 
 use super::components::{
-    button::{button, button_primary_if},
+    button::button,
     hotkey_field::{
         HotkeyFieldEvent, HotkeyFieldProps, ModifierFlags, RawCapture, handle_listening_key,
         hotkey_field,
     },
     number_stepper::{Stepper, number_stepper},
+    save_bar::{SAVED_NOTICE_DURATION, SaveBarProps, save_bar},
     segmented::segmented,
-    status_dot::status_dot,
     text_field::text_field,
     toggle::toggle,
 };
@@ -40,11 +40,12 @@ use super::{dvr_megabytes, dvr_ring_megabytes, effective_ceiling, human_duration
 use crate::app::ZeroClipApp;
 use crate::update::UpdateState;
 use simple::{
-    MAX_MINUTES, MIN_MINUTES, QUALITIES, buffer_bitrate_bps, current_quality, free_space,
-    minutes_from_buffer_secs, quality_line, storage_line,
+    MAX_MINUTES, MIN_MINUTES, QUALITIES, buffer_bitrate_bps, current_quality,
+    minutes_from_buffer_secs, probe_free_space, quality_line, storage_line,
 };
 
 const MIC_POLL: Duration = Duration::from_secs(2);
+const FREE_SPACE_TTL: Duration = Duration::from_secs(5);
 /// Brief grace window after committing a hotkey before resuming global Raw Input matching, so the
 /// concurrent `WM_INPUT` event for that exact key press cannot fire the old/bound action.
 const HOTKEY_RESUME_GRACE: Duration = Duration::from_millis(150);
@@ -339,6 +340,16 @@ pub struct SettingsView {
     subscriptions: Vec<Subscription>,
     /// A repaint is already scheduled for the microphone re-list.
     polling: bool,
+    /// True while `zc_audio::list_microphones()` is running on a background thread.
+    mic_refresh_in_flight: bool,
+    /// Path currently being probed for `seek_penalty` in the background.
+    ring_probe_in_flight: Option<String>,
+    /// Cached free bytes on the Simple-view output drive: `(dir, sampled_at, free_bytes)`.
+    free_space_cache: Option<(PathBuf, Instant, Option<u64>)>,
+    /// Output dir currently being probed for free space in the background.
+    free_space_in_flight: Option<PathBuf>,
+    /// Timestamp of the last successful save from this screen, for transient confirmation copy.
+    saved_notice_at: Option<Instant>,
     /// Active section in Advanced view.
     section: SettingsSection,
 }
@@ -357,12 +368,18 @@ impl SettingsView {
             suspend_gen: 0,
             subscriptions: Vec::new(),
             polling: false,
+            mic_refresh_in_flight: false,
+            ring_probe_in_flight: None,
+            free_space_cache: None,
+            free_space_in_flight: None,
+            saved_notice_at: None,
             section: SettingsSection::default(),
         }
     }
 
     /// Changes the draft and repaints.
-    fn edit(&self, cx: &mut Context<Self>, f: impl FnOnce(&mut Draft)) {
+    fn edit(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Draft)) {
+        self.saved_notice_at = None;
         if let Some(app) = self.app.upgrade() {
             app.update(cx, |app, cx| {
                 f(&mut app.draft);
@@ -370,6 +387,141 @@ impl SettingsView {
             });
         }
         cx.notify();
+    }
+
+    fn save_changes(&mut self, cx: &mut Context<Self>) {
+        self.stop_listening(false, cx);
+        let Some(app_entity) = self.app.upgrade() else {
+            return;
+        };
+        let saved_ok = app_entity.update(cx, |app, cx| {
+            app.save_settings();
+            cx.notify();
+            app.draft.problems.is_empty()
+        });
+        if saved_ok {
+            let now = Instant::now();
+            self.saved_notice_at = Some(now);
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(SAVED_NOTICE_DURATION).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.saved_notice_at == Some(now) {
+                        this.saved_notice_at = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    fn revert_changes(&mut self, cx: &mut Context<Self>) {
+        self.stop_listening(false, cx);
+        self.saved_notice_at = None;
+        if let Some(app) = self.app.upgrade() {
+            app.update(cx, |app, cx| {
+                let prev_mics = app.draft.mics.clone();
+                let prev_mics_listed = app.draft.mics_listed;
+                let prev_monitors = app.draft.monitors.clone();
+                let prev_ring_drive = app.draft.ring_drive.clone();
+                let mut next = Draft::from_settings(&app.settings);
+                next.mics = prev_mics;
+                next.mics_listed = prev_mics_listed;
+                next.monitors = prev_monitors;
+                next.ring_drive = prev_ring_drive;
+                app.draft = next;
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
+    fn refresh_mics_async(&mut self, cx: &mut Context<Self>) {
+        if self.mic_refresh_in_flight {
+            return;
+        }
+        self.mic_refresh_in_flight = true;
+        cx.spawn(async move |this, cx| {
+            let mics = cx.background_executor().spawn(async { zc_audio::list_microphones() }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.mic_refresh_in_flight = false;
+                if let Some(app) = this.app.upgrade() {
+                    app.update(cx, |app, cx| {
+                        app.draft.mics = mics;
+                        app.draft.mics_listed = Instant::now();
+                        cx.notify();
+                    });
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn probe_ring_drive_async(&mut self, dir: String, cx: &mut Context<Self>) {
+        if self.ring_probe_in_flight.as_deref() == Some(dir.as_str()) {
+            return;
+        }
+        self.ring_probe_in_flight = Some(dir.clone());
+        let probe_dir = dir.clone();
+        cx.spawn(async move |this, cx| {
+            let hdd = cx
+                .background_executor()
+                .spawn(async move {
+                    zc_win::drive::seek_penalty(std::path::Path::new(&probe_dir))
+                        .ok()
+                        .flatten()
+                        .unwrap_or(false)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.ring_probe_in_flight.as_deref() == Some(dir.as_str()) {
+                    this.ring_probe_in_flight = None;
+                }
+                if let Some(app) = this.app.upgrade() {
+                    app.update(cx, |app, cx| {
+                        app.draft.ring_drive = Some((dir, hdd));
+                        cx.notify();
+                    });
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn cached_free_space(&mut self, dir: &std::path::Path, cx: &mut Context<Self>) -> Option<u64> {
+        let fresh = self
+            .free_space_cache
+            .as_ref()
+            .filter(|(p, at, _)| p == dir && at.elapsed() < FREE_SPACE_TTL);
+        if let Some((_, _, bytes)) = fresh {
+            return *bytes;
+        }
+        if self.free_space_in_flight.as_deref() != Some(dir) {
+            let target = dir.to_path_buf();
+            self.free_space_in_flight = Some(target.clone());
+            cx.spawn(async move |this, cx| {
+                let probe_path = target.clone();
+                let bytes = cx
+                    .background_executor()
+                    .spawn(async move { probe_free_space(&probe_path) })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.free_space_in_flight.as_deref() == Some(target.as_path()) {
+                        this.free_space_in_flight = None;
+                    }
+                    this.free_space_cache = Some((target, Instant::now(), bytes));
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        self.free_space_cache
+            .as_ref()
+            .and_then(|(p, _, bytes)| (p == dir).then_some(*bytes))
+            .flatten()
     }
 
     fn set_engine_hotkeys_suspended(&mut self, suspended: bool, cx: &mut Context<Self>) {
@@ -822,95 +974,6 @@ fn nav_item(
         }))
 }
 
-/// Save and Revert, and every problem with the draft. Shared by both views.
-fn save_bar(d: &Draft, dirty: bool, wide: bool, cx: &mut Context<SettingsView>) -> gpui::Div {
-    let mut save = button_primary_if("save", "Save changes", dirty);
-    let revert: AnyElement = if dirty {
-        save = save.on_click(cx.listener(|this, _, _, cx| {
-            this.stop_listening(false, cx);
-            if let Some(app) = this.app.upgrade() {
-                app.update(cx, |app, cx| {
-                    app.save_settings();
-                    cx.notify();
-                });
-            }
-            cx.notify();
-        }));
-        button("revert", "Revert")
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.stop_listening(false, cx);
-                if let Some(app) = this.app.upgrade() {
-                    app.update(cx, |app, cx| {
-                        app.draft = Draft::from_settings(&app.settings);
-                        cx.notify();
-                    });
-                }
-                cx.notify();
-            }))
-            .into_any_element()
-    } else {
-        div()
-            .id("revert")
-            .role(Role::Button)
-            .aria_label("Revert")
-            .h(px(theme::CONTROL_H))
-            .px_3()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(theme::RADIUS_MD))
-            .bg(rgb(theme::MUTED))
-            .border_1()
-            .border_color(rgb(theme::BORDER_SUBTLE))
-            .text_size(px(theme::TEXT_BODY))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(theme::TEXT_DIM))
-            .cursor_default()
-            .child("Revert")
-            .into_any_element()
-    };
-
-    div()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .px(px(if wide { 24. } else { 16. }))
-        .py_3()
-        .bg(rgb(theme::BG))
-        .border_t_1()
-        .border_color(rgb(theme::BORDER_SUBTLE))
-        .children((!d.problems.is_empty()).then(|| {
-            div()
-                .px_3()
-                .py_2()
-                .rounded(px(theme::RADIUS_MD))
-                .bg(rgb(theme::DANGER_SOFT))
-                .border_1()
-                .border_color(rgb(theme::DANGER_BORDER))
-                .flex()
-                .flex_col()
-                .gap_1()
-                .children(d.problems.iter().map(|p| {
-                    div()
-                        .text_size(px(theme::TEXT_CAPTION))
-                        .text_color(rgb(theme::DANGER))
-                        .child(p.clone())
-                }))
-        }))
-        .child(div().flex().flex_row().items_center().gap_2().child(save).child(revert).children(
-            dirty.then(|| {
-                div()
-                    .ml_2()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(status_dot(rgb(theme::BRAND)))
-                    .child(theme::caption("Unsaved changes"))
-            }),
-        ))
-}
-
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(app) = self.app.upgrade() else { return div() };
@@ -951,30 +1014,33 @@ impl Render for SettingsView {
             })
             .detach();
         }
-        let default_dir = app.read(cx).paths.default_output_dir.display().to_string();
-        app.update(cx, |app, _| {
-            let d = &mut app.draft;
-            if d.mics_listed.elapsed() >= MIC_POLL {
-                d.mics = zc_audio::list_microphones();
-                d.mics_listed = Instant::now();
-            }
-            if d.settings.dvr.storage == DvrStorage::Disk {
-                let dir = ring_dir_text(d, &default_dir);
-                if d.ring_drive.as_ref().is_none_or(|(probed, _)| *probed != dir) {
-                    let hdd = zc_win::drive::seek_penalty(std::path::Path::new(&dir))
-                        .ok()
-                        .flatten()
-                        .unwrap_or(false);
-                    d.ring_drive = Some((dir, hdd));
-                }
-            }
-        });
-        let (d, saved, update_state) = {
+        let (default_dir, output_dir, mics_stale, ring_probe_dir, d, saved, update_state) = {
             let a = app.read(cx);
-            (a.draft.clone(), a.settings.clone(), a.update.clone())
+            let default_dir = a.paths.default_output_dir.display().to_string();
+            let d = &a.draft;
+            let mics_stale = d.mics_listed.elapsed() >= MIC_POLL;
+            let ring_probe_dir = (d.settings.dvr.storage == DvrStorage::Disk)
+                .then(|| ring_dir_text(d, &default_dir))
+                .filter(|dir| d.ring_drive.as_ref().is_none_or(|(probed, _)| probed != dir));
+            (
+                default_dir,
+                a.output_dir(),
+                mics_stale,
+                ring_probe_dir,
+                d.clone(),
+                a.settings.clone(),
+                a.update.clone(),
+            )
         };
+        if mics_stale {
+            self.refresh_mics_async(cx);
+        }
+        if let Some(dir) = ring_probe_dir {
+            self.probe_ring_drive_async(dir, cx);
+        }
         let dirty = d.is_dirty(&saved);
         let wide = is_two_column(f32::from(window.viewport_size().width));
+        let pad_x = if wide { 24. } else { 16. };
         let path_w = if wide { 300. } else { 230. };
         let (video, audio, dvr) = (&d.settings.video, &d.settings.audio, &d.settings.dvr);
 
@@ -1056,7 +1122,22 @@ impl Render for SettingsView {
         );
 
         let header = page_header(saved.ui_mode, wide, cx);
-        let bar = save_bar(&d, dirty, wide, cx);
+        let saved_recently =
+            !dirty && self.saved_notice_at.is_some_and(|t| t.elapsed() < SAVED_NOTICE_DURATION);
+        let issue_count = if dirty { d.problems.len() } else { 0 };
+        let bar = save_bar(
+            SaveBarProps {
+                dirty,
+                summary: dirty.then_some("Unsaved changes".into()),
+                saved_recently,
+                issue_count,
+                problems: d.problems.clone(),
+                pad_x,
+                max_width: None,
+            },
+            cx.listener(|this, _, _, cx| this.save_changes(cx)),
+            cx.listener(|this, _, _, cx| this.revert_changes(cx)),
+        );
 
         if saved.ui_mode == UiMode::Simple {
             let minutes = minutes_from_buffer_secs(d.settings.profiles.default.buffer_secs);
@@ -1064,7 +1145,8 @@ impl Render for SettingsView {
                 d.settings.video.max_bitrate_kbps,
                 d.settings.audio.bitrate_kbps,
             );
-            let line = storage_line(minutes, bitrate, free_space(&app.read(cx).output_dir()));
+            let free = self.cached_free_space(&output_dir, cx);
+            let line = storage_line(minutes, bitrate, free);
 
             // The number sits inside the sentence, so the heading reads "Clip the last 20 minutes".
             let number = number_stepper(
@@ -1214,6 +1296,13 @@ impl Render for SettingsView {
                 .size_full()
                 .flex()
                 .flex_col()
+                .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                    let k = &ev.keystroke;
+                    if k.modifiers.control && k.key == "s" && dirty {
+                        cx.stop_propagation();
+                        this.save_changes(cx);
+                    }
+                }))
                 .child(header)
                 .child(
                     div()
@@ -1256,8 +1345,23 @@ impl Render for SettingsView {
                 let codecs = [None, Some(Codec::Av1), Some(Codec::Hevc), Some(Codec::H264)];
                 let refresh: AnyElement = if screen_on {
                     button("monitor-refresh", "Refresh")
-                        .on_click(bind!(cx, |d, _e: &gpui::ClickEvent| {
-                            d.monitors = zc_video::capture::list_monitors();
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            cx.spawn(async move |this, cx| {
+                                let monitors = cx
+                                    .background_executor()
+                                    .spawn(async { zc_video::capture::list_monitors() })
+                                    .await;
+                                let _ = this.update(cx, |this, cx| {
+                                    if let Some(app) = this.app.upgrade() {
+                                        app.update(cx, |app, cx| {
+                                            app.draft.monitors = monitors;
+                                            cx.notify();
+                                        });
+                                    }
+                                    cx.notify();
+                                });
+                            })
+                            .detach();
                         }))
                         .into_any_element()
                 } else {
@@ -1288,7 +1392,7 @@ impl Render for SettingsView {
                         if screen_on {
                             "Captures everything visible on the chosen display."
                         } else {
-                            "Records only games with a profile. Add games on the Profiles tab."
+                            "Captures fullscreen games using your Default profile, plus any games configured on the Profiles tab."
                         },
                         segmented(
                             "capture",
@@ -1901,7 +2005,20 @@ impl Render for SettingsView {
                 .into_any_element()
         };
 
-        div().size_full().flex().flex_col().child(header).child(body).child(bar)
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                let k = &ev.keystroke;
+                if k.modifiers.control && k.key == "s" && dirty {
+                    cx.stop_propagation();
+                    this.save_changes(cx);
+                }
+            }))
+            .child(header)
+            .child(body)
+            .child(bar)
     }
 }
 
