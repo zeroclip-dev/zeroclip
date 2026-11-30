@@ -882,6 +882,18 @@ impl Timeline {
         at
     }
 
+    /// Whether piece `i`'s start and end are cut straight from the neighbouring piece (a split
+    /// seam): same clip, source times meeting. The drawn gray "trimmed-off" room is skipped on such
+    /// a side, or it would show as a gap between the two halves.
+    pub fn seams(&self, i: usize) -> (bool, bool) {
+        let meets = |x: &Piece, y: &Piece| !x.gap && !y.gap && x.source == y.source && x.b == y.a;
+        let p = &self.pieces[i];
+        (
+            i > 0 && meets(&self.pieces[i - 1], p),
+            self.pieces.get(i + 1).is_some_and(|n| meets(p, n)),
+        )
+    }
+
     /// Whether a split at timeline time `t` would work: on a clip (not a gap), at least
     /// [`MIN_PIECE`] from both of its edges, with a keyframe leaving both halves valid.
     pub fn can_split_at(&self, t: Hns, keyframes: &[Hns]) -> bool {
@@ -1247,6 +1259,19 @@ mod tests {
         assert_eq!((t.pieces[1].a, t.pieces[1].b), (secs(6), secs(20)));
         // Nothing is lost or repeated.
         assert_eq!(t.total(), secs(20));
+    }
+
+    #[test]
+    fn split_leaves_no_gap_between_the_halves() {
+        let mut t = one(20);
+        t.split(Hns::from_millis(5_300), &keyframes()).unwrap();
+        let (a, b) = (&t.pieces[0], &t.pieces[1]);
+        assert_eq!(t.start_of(0) + a.span(), t.start_of(1), "A.end == B.start");
+        assert_eq!(b.a, a.b, "B.source_in == A.source_in + (split - A.start)");
+        assert_eq!(t.seams(0), (false, true));
+        assert_eq!(t.seams(1), (true, false));
+        t.delete(0);
+        assert_eq!(t.seams(0), (false, false), "no seam once the neighbour is gone");
     }
 
     #[test]
