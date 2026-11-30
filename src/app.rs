@@ -139,6 +139,12 @@ impl ZeroClipApp {
         flight: Arc<crate::logging::FlightRecorder>,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<Self> {
+        // An edit made in the last moment before quitting is still waiting on the autosave timer.
+        cx.on_app_quit(|app, _| {
+            app.save_profiles();
+            std::future::ready(())
+        })
+        .detach();
         // The engine (and the repair thread) wake the UI by sending on `wake_tx`; the task below
         // drains events and repaints. Otherwise the UI sleeps.
         let (wake_tx, wake_rx) = async_channel::unbounded::<()>();
@@ -508,9 +514,16 @@ impl ZeroClipApp {
 
     /// Writes `settings` to disk, then applies them to the engine and the draft.
     fn apply_settings(&mut self, settings: Settings) {
+        if self.commit_settings(settings) {
+            self.notify(NoticeLevel::Info, "Settings saved.");
+        }
+    }
+
+    /// [`Self::apply_settings`] without the "saved" notice. False when the write failed.
+    fn commit_settings(&mut self, settings: Settings) -> bool {
         if let Err(e) = crate::settings_store::save(&self.paths.settings_file, &settings) {
             self.notify(NoticeLevel::Error, format!("Couldn't save settings: {e:#}"));
-            return;
+            return false;
         }
         if settings.app.start_with_windows != self.settings.app.start_with_windows
             && let Err(error) = set_start_with_windows(settings.app.start_with_windows)
@@ -524,7 +537,26 @@ impl ZeroClipApp {
         self.settings = settings.clone();
         self.clips.invalidate(); // the output folder may have changed
         self.send(Command::ApplySettings(Box::new(settings)));
-        self.notify(NoticeLevel::Info, "Settings saved.");
+        true
+    }
+
+    /// Persists the Profiles screen's edits (profiles and per-app audio tracks) at once and
+    /// silently, like a Windows settings page. Other unsaved Settings edits stay in the draft
+    /// and are not written. Does nothing when the profiles have problems; the screen shows them.
+    pub fn save_profiles(&mut self) {
+        let mut settings = self.settings.clone();
+        settings.profiles = self.draft.settings.profiles.clone();
+        settings.audio.app_tracks = self.draft.settings.audio.app_tracks.clone();
+        for game in &mut settings.profiles.games {
+            game.exe = game.exe.trim().to_owned();
+        }
+        if settings == self.settings || !settings.problems().is_empty() {
+            return;
+        }
+        let draft = self.draft.clone();
+        if self.commit_settings(settings) {
+            self.draft = draft;
+        }
     }
 
     /// Switches between Simple and Advanced and saves the choice like any other setting. The
