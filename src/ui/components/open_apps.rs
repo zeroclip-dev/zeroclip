@@ -3,6 +3,7 @@
 
 use std::path::Path;
 
+use zc_core::auto_clip::AutoClips;
 use zc_core::profile::{GameProfile, ProfileSet, exe_name};
 use zc_core::settings::{AppTrack, MAX_APP_TRACKS};
 use zc_win::process::{OpenApp, list_open_apps};
@@ -60,6 +61,7 @@ pub fn set_game_profile(profiles: &mut ProfileSet, exe: &str, on: bool) {
             exe: name.to_owned(),
             buffer_secs,
             session_recording: false,
+            auto_clips: AutoClips::default(),
         });
     }
 }

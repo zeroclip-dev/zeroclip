@@ -547,6 +547,8 @@ impl ZeroClipApp {
         let mut settings = self.settings.clone();
         settings.profiles = self.draft.settings.profiles.clone();
         settings.audio.app_tracks = self.draft.settings.audio.app_tracks.clone();
+        // The secret written into CS2's config file, kept with the profile that set it up.
+        settings.auto_clips.cs2_token = self.draft.settings.auto_clips.cs2_token.clone();
         for game in &mut settings.profiles.games {
             game.exe = game.exe.trim().to_owned();
         }
@@ -751,6 +753,23 @@ impl ZeroClipApp {
         ui::overlay::show(cx, kind);
     }
 
+    /// Tells the player a clip was saved. An auto clip names its event, and follows the auto clip
+    /// settings: the toast can be turned off, and the sound plays on its own then.
+    fn announce_clip(&mut self, length: zc_core::Hns, auto: Option<&str>, cx: &mut gpui::App) {
+        let Some(id) = auto else {
+            self.show_toast(ui::overlay::ToastKind::ClipSaved { length, event: None }, cx);
+            return;
+        };
+        let event = zc_core::auto_clip::event_name(id).map(str::to_owned);
+        if self.settings.auto_clips.toast {
+            self.show_toast(ui::overlay::ToastKind::ClipSaved { length, event }, cx);
+        } else if self.settings.auto_clips.sound {
+            // ponytail: the toast carries the one chime there is, so "Play a sound" only plays it
+            // alone. A sound of its own waits for a second chime.
+            zc_win::chime::play(zc_win::chime::Chime::ClipSaved);
+        }
+    }
+
     /// Rewrites a just-saved clip as a plain MP4 in the background, so any player can seek in it.
     /// Returns `true` when background remux was scheduled (and will invalidate `self.clips` on
     /// completion), or `false` for non-MP4 files so the caller can invalidate immediately.
@@ -813,13 +832,13 @@ impl ZeroClipApp {
                     self.saving_since = Some(Instant::now());
                     self.show_toast(ToastKind::Saving, cx);
                 }
-                EngineEvent::ClipSaved { path, duration, game } => {
+                EngineEvent::ClipSaved { path, duration, game, auto } => {
                     self.saving_since = None;
                     self.tag_game(&path, game.as_deref());
                     if !self.finish_clip(path.clone(), cx) {
                         self.clips.invalidate();
                     }
-                    self.show_toast(ToastKind::ClipSaved { length: duration }, cx);
+                    self.announce_clip(duration, auto.as_deref(), cx);
                     self.notify(
                         NoticeLevel::Info,
                         format!("Saved a {duration} clip: {}", path.display()),

@@ -18,6 +18,7 @@ use gpui::{
     transparent_black,
 };
 use zc_core::Hns;
+use zc_core::auto_clip::{AutoClips, AutoGame};
 use zc_core::display::format_size;
 use zc_core::game_name::clean_exe_name;
 use zc_core::profile::{GameProfile, ProfileSet, clamp_window, exe_name};
@@ -542,6 +543,7 @@ fn validate_new_exe(profiles: &ProfileSet, raw: &str) -> Result<String, String> 
         exe: exe.clone(),
         buffer_secs: profiles.default.buffer_secs,
         session_recording: false,
+        auto_clips: AutoClips::default(),
     });
     match validate_game_exe(&probe, probe.games.len() - 1) {
         ExeValidation::Duplicate { .. } => Err("That game is already in your list.".to_owned()),
@@ -1974,12 +1976,22 @@ mod tests {
     use super::*;
 
     fn profile(exe: &str) -> GameProfile {
-        GameProfile { exe: exe.to_owned(), buffer_secs: 60, session_recording: false }
+        GameProfile {
+            exe: exe.to_owned(),
+            buffer_secs: 60,
+            session_recording: false,
+            auto_clips: AutoClips::default(),
+        }
     }
 
     fn set_with(exes: &[&str]) -> ProfileSet {
         ProfileSet {
-            default: GameProfile { exe: "*".into(), buffer_secs: 60, session_recording: false },
+            default: GameProfile {
+                exe: "*".into(),
+                buffer_secs: 60,
+                session_recording: false,
+                auto_clips: AutoClips::default(),
+            },
             games: exes.iter().map(|e| profile(e)).collect(),
         }
     }

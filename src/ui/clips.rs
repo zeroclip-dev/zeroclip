@@ -581,7 +581,11 @@ pub fn display_name(file_name: &str) -> String {
         .strip_prefix("ZeroClip clip ")
         .or_else(|| stem.strip_prefix("ZeroClip "))
         .unwrap_or(stem);
-    zc_core::display::friendly_stamp(short)
+    // An auto clip is saved as "Auto - Ace <time>", and reads "Auto \u{b7} Ace" here.
+    match short.strip_prefix("Auto - ") {
+        Some(rest) => zc_core::display::friendly_stamp(&format!("Auto \u{b7} {rest}")),
+        None => zc_core::display::friendly_stamp(short),
+    }
 }
 
 /// The small picture for a clip card or list row. `source` is the image file, if there is one yet.
@@ -1672,6 +1676,15 @@ fn open_folder(dir: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_auto_clip_title_names_its_event() {
+        assert_eq!(
+            display_name("ZeroClip Auto - Multi-kill 2026-11-30 02-37-48.mp4"),
+            "Auto \u{b7} Multi-kill Nov 30, 02:37"
+        );
+        assert_eq!(display_name("ZeroClip clip 2026-11-30 02-37-48.mp4"), "Nov 30, 02:37");
+    }
 
     fn file(name: &str) -> ClipFile {
         ClipFile {

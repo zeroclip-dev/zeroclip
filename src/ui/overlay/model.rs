@@ -18,8 +18,9 @@ pub const FADE: Duration = Duration::from_millis(200);
 pub enum ToastKind {
     /// The save hotkey was pressed; the clip is being written.
     Saving,
-    /// A DVR clip was written; `length` is the real length of that clip.
-    ClipSaved { length: Hns },
+    /// A DVR clip was written; `length` is the real length of that clip. `event` names the
+    /// in-game event that made it an auto clip.
+    ClipSaved { length: Hns, event: Option<String> },
     /// A manual or session recording started.
     RecordingStarted,
     /// A manual or session recording finished; `length` is how long it ran.
@@ -54,7 +55,11 @@ fn clean_game_name(name: &str) -> &str {
 pub fn toast_text(kind: &ToastKind) -> ToastText {
     match kind {
         ToastKind::Saving => ToastText { title: "Saving clip…".into(), detail: None },
-        ToastKind::ClipSaved { length } => ToastText {
+        ToastKind::ClipSaved { length, event: Some(event) } => ToastText {
+            title: format!("Auto \u{b7} {event}"),
+            detail: Some(format!("{} saved to Clips", human_duration(*length))),
+        },
+        ToastKind::ClipSaved { length, event: None } => ToastText {
             title: format!("Clipped last {}", human_duration(*length)),
             detail: Some("Saved to Clips".into()),
         },
@@ -108,10 +113,21 @@ mod tests {
 
     #[test]
     fn clip_text_names_the_real_length() {
-        let text = toast_text(&ToastKind::ClipSaved { length: Hns::from_secs(20 * 60) });
+        let text =
+            toast_text(&ToastKind::ClipSaved { length: Hns::from_secs(20 * 60), event: None });
         assert_eq!(text.title, "Clipped last 20 min");
-        let short = toast_text(&ToastKind::ClipSaved { length: Hns::from_secs(45) });
+        let short = toast_text(&ToastKind::ClipSaved { length: Hns::from_secs(45), event: None });
         assert_eq!(short.title, "Clipped last 45 s");
+    }
+
+    #[test]
+    fn an_auto_clip_toast_names_the_event() {
+        let text = toast_text(&ToastKind::ClipSaved {
+            length: Hns::from_secs(20),
+            event: Some("Ace".into()),
+        });
+        assert_eq!(text.title, "Auto \u{b7} Ace");
+        assert_eq!(text.detail.as_deref(), Some("20 s saved to Clips"));
     }
 
     #[test]
@@ -154,7 +170,7 @@ mod tests {
     fn border_matches_semantic_state() {
         assert_eq!(border(&ToastKind::Saving), theme::BRAND_BORDER);
         assert_eq!(
-            border(&ToastKind::ClipSaved { length: Hns::from_secs(30) }),
+            border(&ToastKind::ClipSaved { length: Hns::from_secs(30), event: None }),
             theme::BRAND_BORDER
         );
         assert_eq!(border(&ToastKind::RecordingStarted), theme::DANGER_BORDER);
