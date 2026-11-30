@@ -148,8 +148,10 @@ pub fn local_username(round: &Round) -> Option<&str> {
 /// so `offset = plant_offset + (44 - clock)`.
 ///
 /// r6-dissect does not do this conversion: it exposes the raw clock (`TimeInSeconds`) only,
-/// and never tells pre- from post-plant kills apart. The prep/action constants are the
-/// ZeroClip owner's rule, and are unchecked against a real replay.
+/// and never tells pre- from post-plant kills apart. The 45 s prep / 180 s action lengths are
+/// Siege's standard round timing; not yet checked against a real replay.
+// ponytail: a kill during prep (clock counting down from 45) is mistaken for a late
+// action-phase kill; track the phase from the clock jump if that turns out to matter.
 pub fn event_offset_secs(clock_secs: u32, plant_clock: Option<u32>) -> u32 {
     let action = |clock: u32| PREP_SECS + ACTION_SECS.saturating_sub(clock);
     match plant_clock {
