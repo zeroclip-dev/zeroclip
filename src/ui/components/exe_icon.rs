@@ -3,10 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
-use gpui::{IntoElement, ObjectFit, ParentElement, Styled, StyledImage, div, img, px, rgb};
+use gpui::{IntoElement, ObjectFit, ParentElement, Styled, StyledImage, div, img, px};
 use zc_core::profile::exe_name;
-
-use crate::ui::theme;
 
 /// Where the icon of `exe` is (or will be) cached, or `None` for a name that isn't a plain file
 /// name.
@@ -80,23 +78,6 @@ fn find_uncached(dir: &Path, game: &str) -> Option<PathBuf> {
         }
     }
     None
-}
-
-/// The icon at `file` inside a crisp 24 px rounded frame.
-pub fn view(file: PathBuf) -> impl IntoElement {
-    div()
-        .size(px(24.0))
-        .flex_none()
-        .p(px(2.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(theme::RADIUS_SM))
-        .bg(rgb(theme::SURFACE_RAISED))
-        .border_1()
-        .border_color(rgb(theme::BORDER_SUBTLE))
-        .overflow_hidden()
-        .child(img(file).size_full().object_fit(ObjectFit::Contain))
 }
 
 /// Compact 16 px icon for inline chips and pills.
