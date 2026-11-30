@@ -10,6 +10,8 @@ use crate::ui::theme;
 
 /// Time at full opacity, after the fade-in and before the fade-out.
 pub const HOLD: Duration = Duration::from_millis(2_600);
+/// Time at full opacity for a share result.
+pub const SHARE_HOLD: Duration = Duration::from_millis(6_000);
 /// Fade-in and fade-out each. Hold + two fades is about 3 s on screen.
 pub const FADE: Duration = Duration::from_millis(200);
 
@@ -31,6 +33,28 @@ pub enum ToastKind {
     Bookmarked { at: Hns },
     /// A tracked game session is active with its DVR buffer window.
     GameReady { game: String, window: Hns },
+    /// A clip is uploading for a share link; `name` is the file name.
+    Sharing { name: String },
+    /// The share link was copied to the clipboard.
+    ShareCopied { url: String },
+    /// The share upload failed; `reason` says why.
+    ShareFailed { reason: String },
+}
+
+impl ToastKind {
+    /// Share toasts answer a click, so they show even with the toast setting off.
+    pub fn is_share(&self) -> bool {
+        matches!(self, Self::Sharing { .. } | Self::ShareCopied { .. } | Self::ShareFailed { .. })
+    }
+
+    /// How long the card stays at full opacity. Share results outlast the usual toast so the
+    /// link can be read.
+    pub fn hold(&self) -> Duration {
+        match self {
+            Self::ShareCopied { .. } | Self::ShareFailed { .. } => SHARE_HOLD,
+            _ => HOLD,
+        }
+    }
 }
 
 /// The two lines on a card. `detail` is optional.
@@ -79,15 +103,28 @@ pub fn toast_text(kind: &ToastKind) -> ToastText {
             title: format!("Clipping {}", clean_game_name(game)),
             detail: Some(format!("Last {} buffered", human_duration(*window))),
         },
+        ToastKind::Sharing { name } => ToastText {
+            title: "Uploading clip".into(),
+            detail: Some(format!("{name} · link lasts 3 days")),
+        },
+        ToastKind::ShareCopied { url } => {
+            ToastText { title: "Link copied".into(), detail: Some(url.clone()) }
+        }
+        ToastKind::ShareFailed { reason } => {
+            ToastText { title: "Couldn't share".into(), detail: Some(reason.clone()) }
+        }
     }
 }
 
 /// The colour of the status dot. Red marks recording, as it does in the top bar.
 pub fn accent(kind: &ToastKind) -> u32 {
     match kind {
-        ToastKind::Saving | ToastKind::ClipSaved { .. } | ToastKind::GameReady { .. } => {
-            theme::BRAND
-        }
+        ToastKind::Saving
+        | ToastKind::ClipSaved { .. }
+        | ToastKind::GameReady { .. }
+        | ToastKind::Sharing { .. }
+        | ToastKind::ShareCopied { .. } => theme::BRAND,
+        ToastKind::ShareFailed { .. } => theme::DANGER,
         ToastKind::RecordingStarted => theme::DANGER,
         ToastKind::RecordingStopped { .. } => theme::MUTED_FG,
         ToastKind::ScreenshotTaken => theme::FG,
@@ -98,9 +135,12 @@ pub fn accent(kind: &ToastKind) -> u32 {
 /// The 1 px hairline border around the floating toast card, subtly tinted for active states.
 pub fn border(kind: &ToastKind) -> u32 {
     match kind {
-        ToastKind::Saving | ToastKind::ClipSaved { .. } | ToastKind::GameReady { .. } => {
-            theme::BRAND_BORDER
-        }
+        ToastKind::Saving
+        | ToastKind::ClipSaved { .. }
+        | ToastKind::GameReady { .. }
+        | ToastKind::Sharing { .. }
+        | ToastKind::ShareCopied { .. } => theme::BRAND_BORDER,
+        ToastKind::ShareFailed { .. } => theme::DANGER_BORDER,
         ToastKind::RecordingStarted => theme::DANGER_BORDER,
         ToastKind::Bookmarked { .. } => theme::WARN_BORDER,
         ToastKind::RecordingStopped { .. } | ToastKind::ScreenshotTaken => theme::BORDER_STRONG,
@@ -138,6 +178,17 @@ mod tests {
         assert_eq!(stopped.title, "Recording stopped");
         assert_eq!(stopped.detail.as_deref(), Some("1 min 30 s recorded"));
         assert_eq!(toast_text(&ToastKind::ScreenshotTaken).title, "Screenshot saved");
+    }
+
+    #[test]
+    fn share_toasts_say_what_happened() {
+        let up = toast_text(&ToastKind::Sharing { name: "a.mp4".into() });
+        assert_eq!(up.title, "Uploading clip");
+        assert_eq!(up.detail.as_deref(), Some("a.mp4 · link lasts 3 days"));
+        let done = ToastKind::ShareCopied { url: "https://x/y".into() };
+        assert_eq!(toast_text(&done).detail.as_deref(), Some("https://x/y"));
+        assert!(done.is_share() && done.hold() == SHARE_HOLD);
+        assert!(!ToastKind::Saving.is_share());
     }
 
     #[test]

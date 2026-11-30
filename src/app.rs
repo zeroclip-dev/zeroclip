@@ -732,8 +732,8 @@ impl ZeroClipApp {
     }
 
     /// Puts a toast on screen, replacing the one that is up. Off when the setting is off.
-    fn show_toast(&mut self, kind: ui::overlay::ToastKind, cx: &mut gpui::App) {
-        if !self.settings.overlay_toasts {
+    pub(crate) fn show_toast(&mut self, kind: ui::overlay::ToastKind, cx: &mut gpui::App) {
+        if !self.settings.overlay_toasts && !kind.is_share() {
             return;
         }
         use zc_win::chime::Chime;
@@ -745,7 +745,10 @@ impl ZeroClipApp {
             ui::overlay::ToastKind::RecordingStopped { .. } => Some(Chime::RecordingStopped),
             ui::overlay::ToastKind::ScreenshotTaken => Some(Chime::Screenshot),
             ui::overlay::ToastKind::Bookmarked { .. } => None,
-            ui::overlay::ToastKind::GameReady { .. } => None,
+            ui::overlay::ToastKind::GameReady { .. }
+            | ui::overlay::ToastKind::Sharing { .. }
+            | ui::overlay::ToastKind::ShareCopied { .. }
+            | ui::overlay::ToastKind::ShareFailed { .. } => None,
         };
         if let Some(chime) = chime {
             zc_win::chime::play(chime);

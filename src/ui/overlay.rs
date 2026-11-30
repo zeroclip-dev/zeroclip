@@ -12,8 +12,8 @@ mod model;
 use gpui::App;
 
 pub use alert::{AlertLevel, Coalescer, split as split_alert};
+use model::FADE;
 pub use model::ToastKind;
-use model::{FADE, HOLD};
 
 use crate::ui::theme;
 
@@ -23,6 +23,7 @@ pub fn show(cx: &App, kind: ToastKind) {
     let accent = model::accent(&kind);
     let border = model::border(&kind);
     let text = model::toast_text(&kind);
+    let hold = kind.hold();
     // No fade when the user has turned animations off.
     let animate = !cx.reduce_motion() && zc_win::overlay::system_animations_enabled();
     let toast = zc_win::toast::Toast {
@@ -33,7 +34,7 @@ pub fn show(cx: &App, kind: ToastKind) {
         border,
         text: theme::FG,
         muted: theme::MUTED_FG,
-        hold: HOLD,
+        hold,
         fade: if animate { FADE } else { std::time::Duration::ZERO },
         alert: false,
     };
