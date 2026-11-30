@@ -136,12 +136,9 @@ impl HomeView {
                         .border_1()
                         .border_color(transparent_black())
                         .opacity(0.)
+                        // Hovering the button also hovers the tile group, so this shows it;
+                        // `more_button` already sets the button's own hover style (GPUI allows one).
                         .group_hover(group.clone(), |s| s.opacity(1.))
-                        .hover(|s| {
-                            s.opacity(1.)
-                                .bg(rgb(theme::SURFACE_RAISED))
-                                .border_color(rgb(theme::BORDER_STRONG))
-                        })
                         .active(|s| s.opacity(1.).bg(rgb(theme::SURFACE_ACTIVE)))
                         .focus_visible(|s| {
                             s.opacity(1.)
