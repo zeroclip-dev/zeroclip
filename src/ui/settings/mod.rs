@@ -40,7 +40,7 @@ use super::{dvr_megabytes, dvr_ring_megabytes, effective_ceiling, human_duration
 use crate::app::ZeroClipApp;
 use crate::update::UpdateState;
 use simple::{
-    MAX_MINUTES, MIN_MINUTES, QUALITIES, buffer_bitrate_bps, current_quality,
+    MAX_MINUTES, MIN_MINUTES, QUALITIES, bitrate_reference, buffer_bitrate_bps, current_quality,
     minutes_from_buffer_secs, probe_free_space, quality_line, storage_line,
 };
 
@@ -1200,9 +1200,10 @@ impl Render for SettingsView {
             let quality_hint = quality_ix.map_or_else(
                 || {
                     format!(
-                        "Custom: {} fps, up to {} Mbps. Pick a preset to replace it, or edit in Advanced.",
+                        "Custom: {} fps, up to {} Mbps: {}. Pick a preset to replace it, or edit in Advanced.",
                         v.fps,
-                        v.max_bitrate_kbps / 1_000
+                        v.max_bitrate_kbps / 1_000,
+                        bitrate_reference(v.max_bitrate_kbps)
                     )
                 },
                 |i| quality_line(&QUALITIES[i]),
@@ -1483,7 +1484,10 @@ impl Render for SettingsView {
                     ),
                     setting_row(
                         "Maximum bitrate (VBR)",
-                        "Peak bitrate for fast motion and high detail.",
+                        format!(
+                            "Peak bitrate for fast motion and high detail: {}.",
+                            bitrate_reference(video.max_bitrate_kbps)
+                        ),
                         number_stepper(
                             "maxbr",
                             f64::from(video.max_bitrate_kbps),
