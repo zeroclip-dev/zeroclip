@@ -23,7 +23,7 @@ use zc_core::settings::{
 use zc_video::capture::MonitorInfo;
 
 use super::components::{
-    button::button,
+    button::{button, button_ghost},
     hotkey_field::{
         HotkeyFieldEvent, HotkeyFieldProps, ModifierFlags, RawCapture, handle_listening_key,
         hotkey_field,
@@ -1815,14 +1815,32 @@ impl Render for SettingsView {
                                 on,
                                 bind!(cx, |d, v: &bool| d.settings.auto_clips.toast = *v),
                             ),
-                            toggle_row(
-                                "auto-sound",
-                                "Play a sound",
-                                "",
-                                a.sound,
-                                on,
-                                bind!(cx, |d, v: &bool| d.settings.auto_clips.sound = *v),
-                            ),
+                            {
+                                let set = bind!(cx, |d, v: &bool| d.settings.auto_clips.sound = *v);
+                                let sound = a.sound;
+                                setting_row(
+                                    "Play a sound",
+                                    "A three-note chime, different from the one for a manual clip.",
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_3()
+                                        .child(button_ghost("auto-sound-test", "Preview").on_click(
+                                            |_, _, _| {
+                                                zc_win::chime::play(zc_win::chime::Chime::AutoClip)
+                                            },
+                                        ))
+                                        .child({
+                                            let mut sw = toggle("auto-sound", sound, on)
+                                                .aria_label("Play a sound");
+                                            if on {
+                                                sw = sw
+                                                    .on_click(move |_, w, cx| set(&!sound, w, cx));
+                                            }
+                                            sw
+                                        }),
+                                )
+                            },
                         ],
                     ),
                 ]

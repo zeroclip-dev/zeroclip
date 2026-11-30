@@ -21,6 +21,8 @@ pub enum Chime {
     RecordingStopped,
     /// A screenshot was taken: one short high note.
     Screenshot,
+    /// An auto clip was saved: three quick rising notes, so it is told apart from a manual clip.
+    AutoClip,
 }
 
 const RATE: u32 = 22_050;
@@ -32,6 +34,7 @@ fn notes(chime: Chime) -> &'static [(f32, u32)] {
         Chime::RecordingStarted => &[(660.0, 80), (880.0, 140)],
         Chime::RecordingStopped => &[(880.0, 80), (660.0, 140)],
         Chime::Screenshot => &[(1568.0, 70)],
+        Chime::AutoClip => &[(659.0, 60), (880.0, 60), (1319.0, 150)],
     }
 }
 
@@ -69,10 +72,16 @@ fn wav(notes: &[(f32, u32)]) -> Vec<u8> {
 
 /// Plays `chime` without waiting for it. A failure is ignored: a missing chime is harmless.
 pub fn play(chime: Chime) {
-    static SOUNDS: OnceLock<[Vec<u8>; 4]> = OnceLock::new();
+    static SOUNDS: OnceLock<[Vec<u8>; 5]> = OnceLock::new();
     let sounds = SOUNDS.get_or_init(|| {
-        [Chime::ClipSaved, Chime::RecordingStarted, Chime::RecordingStopped, Chime::Screenshot]
-            .map(|c| wav(notes(c)))
+        [
+            Chime::ClipSaved,
+            Chime::RecordingStarted,
+            Chime::RecordingStopped,
+            Chime::Screenshot,
+            Chime::AutoClip,
+        ]
+        .map(|c| wav(notes(c)))
     });
     let bytes = &sounds[chime as usize];
     // SAFETY: with SND_MEMORY the first argument points to a WAV image. `bytes` is in a static,

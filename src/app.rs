@@ -754,19 +754,19 @@ impl ZeroClipApp {
     }
 
     /// Tells the player a clip was saved. An auto clip names its event, and follows the auto clip
-    /// settings: the toast can be turned off, and the sound plays on its own then.
+    /// settings: the toast and the sound are each their own switch.
     fn announce_clip(&mut self, length: zc_core::Hns, auto: Option<&str>, cx: &mut gpui::App) {
         let Some(id) = auto else {
             self.show_toast(ui::overlay::ToastKind::ClipSaved { length, event: None }, cx);
             return;
         };
         let event = zc_core::auto_clip::event_name(id).map(str::to_owned);
-        if self.settings.auto_clips.toast {
-            self.show_toast(ui::overlay::ToastKind::ClipSaved { length, event }, cx);
-        } else if self.settings.auto_clips.sound {
-            // ponytail: the toast carries the one chime there is, so "Play a sound" only plays it
-            // alone. A sound of its own waits for a second chime.
-            zc_win::chime::play(zc_win::chime::Chime::ClipSaved);
+        if self.settings.auto_clips.toast && self.settings.overlay_toasts {
+            ui::overlay::show(cx, ui::overlay::ToastKind::ClipSaved { length, event });
+        }
+        // Its own chime, so an auto clip sounds different from a manual one, toast or not.
+        if self.settings.auto_clips.sound {
+            zc_win::chime::play(zc_win::chime::Chime::AutoClip);
         }
     }
 
