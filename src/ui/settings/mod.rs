@@ -17,8 +17,8 @@ use zc_core::control::Command;
 use zc_core::hotkey::{Chord, Key};
 use zc_core::media::{Codec, ContainerFormat};
 use zc_core::settings::{
-    AAC_BITRATES_KBPS, CaptureMode, DvrStorage, MIX_GAIN_DB, MicMode, OutputResolution, Settings,
-    StorageLayout, UiMode,
+    AAC_BITRATES_KBPS, AutoClipSettings, CaptureMode, DvrStorage, MIX_GAIN_DB, MicMode,
+    OutputResolution, Settings, StorageLayout, UiMode,
 };
 use zc_video::capture::MonitorInfo;
 
@@ -66,19 +66,21 @@ enum SettingsSection {
     #[default]
     Capture,
     Audio,
+    AutoClips,
     Hotkeys,
     Storage,
     Advanced,
 }
 
 impl SettingsSection {
-    const ALL: [Self; 5] =
-        [Self::Capture, Self::Audio, Self::Hotkeys, Self::Storage, Self::Advanced];
+    const ALL: [Self; 6] =
+        [Self::Capture, Self::Audio, Self::AutoClips, Self::Hotkeys, Self::Storage, Self::Advanced];
 
     fn id(self) -> &'static str {
         match self {
             Self::Capture => "nav-capture",
             Self::Audio => "nav-audio",
+            Self::AutoClips => "nav-auto-clips",
             Self::Hotkeys => "nav-hotkeys",
             Self::Storage => "nav-storage",
             Self::Advanced => "nav-advanced",
@@ -89,6 +91,7 @@ impl SettingsSection {
         match self {
             Self::Capture => "Capture",
             Self::Audio => "Audio",
+            Self::AutoClips => "Auto clips",
             Self::Hotkeys => "Hotkeys",
             Self::Storage => "Storage",
             Self::Advanced => "Advanced",
@@ -99,6 +102,7 @@ impl SettingsSection {
         match self {
             Self::Capture => "film",
             Self::Audio => "headphones",
+            Self::AutoClips => "gamepad-2",
             Self::Hotkeys => "sliders-horizontal",
             Self::Storage => "folder-open",
             Self::Advanced => "settings",
@@ -1713,6 +1717,113 @@ impl Render for SettingsView {
                         "Master track (track 1)",
                         "The live mix that media players and Discord play by default.",
                         mix_rows,
+                    ),
+                ]
+            }
+
+            SettingsSection::AutoClips => {
+                let a = &d.settings.auto_clips;
+                let on = a.enabled;
+                let labels = |choices: &[u32], zero: &str, clocks: bool| -> Vec<SharedString> {
+                    choices
+                        .iter()
+                        .map(|&c| match c {
+                            0 => zero.to_owned().into(),
+                            c if clocks => crate::ui::clock(c).into(),
+                            c => format!("{c} sec").into(),
+                        })
+                        .collect()
+                };
+                let at = |choices: &[u32], now: u32| choices.iter().position(|&c| c == now);
+                vec![
+                    section_block(
+                        "Auto clips",
+                        "For all supported games. Choose the events for each game in Game profiles.",
+                        vec![toggle_row(
+                            "auto-master",
+                            "Save clips by themselves",
+                            "When a kill, an ace or another event happens, ZeroClip saves it from the replay buffer.",
+                            on,
+                            true,
+                            bind!(cx, |d, v: &bool| d.settings.auto_clips.enabled = *v),
+                        )],
+                    ),
+                    section_block(
+                        "Save length",
+                        format!(
+                            "Each auto clip is about {} long.",
+                            crate::ui::clock(a.before_secs + a.after_secs)
+                        ),
+                        vec![
+                            setting_row(
+                                "Before the event",
+                                "",
+                                segmented(
+                                    "auto-before",
+                                    labels(&AutoClipSettings::BEFORE_CHOICES, "None", true),
+                                    at(&AutoClipSettings::BEFORE_CHOICES, a.before_secs),
+                                    on,
+                                    bind!(cx, |d, i: &usize| {
+                                        d.settings.auto_clips.before_secs =
+                                            AutoClipSettings::BEFORE_CHOICES[*i]
+                                    }),
+                                ),
+                            ),
+                            setting_row(
+                                "After the event",
+                                "",
+                                segmented(
+                                    "auto-after",
+                                    labels(&AutoClipSettings::AFTER_CHOICES, "None", true),
+                                    at(&AutoClipSettings::AFTER_CHOICES, a.after_secs),
+                                    on,
+                                    bind!(cx, |d, i: &usize| {
+                                        d.settings.auto_clips.after_secs =
+                                            AutoClipSettings::AFTER_CHOICES[*i]
+                                    }),
+                                ),
+                            ),
+                        ],
+                    ),
+                    section_block(
+                        "Close events",
+                        "So a streak isn't five clips. Events this close together are saved as one longer clip.",
+                        vec![setting_row(
+                            "Join events within",
+                            "",
+                            segmented(
+                                "auto-join",
+                                labels(&AutoClipSettings::JOIN_CHOICES, "Off", false),
+                                at(&AutoClipSettings::JOIN_CHOICES, a.join_secs),
+                                on,
+                                bind!(cx, |d, i: &usize| {
+                                    d.settings.auto_clips.join_secs =
+                                        AutoClipSettings::JOIN_CHOICES[*i]
+                                }),
+                            ),
+                        )],
+                    ),
+                    section_block(
+                        "When a clip saves",
+                        "What ZeroClip does after an auto clip is saved.",
+                        vec![
+                            toggle_row(
+                                "auto-toast",
+                                "Show a toast",
+                                "Says which event saved it, for example \u{201c}Ace\u{201d}.",
+                                a.toast,
+                                on,
+                                bind!(cx, |d, v: &bool| d.settings.auto_clips.toast = *v),
+                            ),
+                            toggle_row(
+                                "auto-sound",
+                                "Play a sound",
+                                "",
+                                a.sound,
+                                on,
+                                bind!(cx, |d, v: &bool| d.settings.auto_clips.sound = *v),
+                            ),
+                        ],
                     ),
                 ]
             }
