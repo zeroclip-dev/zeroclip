@@ -24,6 +24,7 @@ use super::components::{
     text_field::text_field,
 };
 use zc_core::display::format_size;
+use zc_core::game_name::clean_exe_name;
 
 use super::{icons, theme};
 use crate::app::{NoticeLevel, ZeroClipApp};
@@ -277,6 +278,12 @@ fn game_chip_counts(
         by_key.entry(key).or_insert((label, 0)).1 += 1;
     }
     (filtered.len(), by_key.into_values().collect())
+}
+
+/// What a group or chip key is called on screen: a game's exe tag becomes its friendly name.
+/// Grouping and filtering keep the raw key.
+fn group_label(key: &str) -> String {
+    if key == OTHER { OTHER.to_owned() } else { clean_exe_name(key) }
 }
 
 /// Chooses the leading icon for a game filter chip: folder icon for [`OTHER`], cached exe icon
@@ -621,18 +628,12 @@ fn group_heading(title: &str, count: usize, first: bool) -> gpui::Div {
                 .line_height(px(18.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(theme::FG_SOFT))
-                .child(title.to_owned()),
+                .child(group_label(title)),
         )
         .child(
             div()
-                .px(px(7.))
-                .py(px(1.))
-                .rounded_full()
-                .bg(rgb(theme::SURFACE_RAISED))
-                .border_1()
-                .border_color(rgb(theme::BORDER_SUBTLE))
-                .text_size(px(theme::TEXT_MICRO))
-                .font_weight(FontWeight::MEDIUM)
+                .text_size(px(theme::TEXT_CAPTION))
+                .font_features(super::tabular_features())
                 .text_color(rgb(theme::MUTED_FG))
                 .child(count.to_string()),
         )
@@ -1131,7 +1132,7 @@ impl Render for ClipsView {
 
         let clips = &entity.read(cx).clips;
         let base_shown = filter_files(&clips.files, self.kind, &self.query, None);
-        let (all_chip_count, game_counts) = game_chip_counts(&clips.files, &base_shown, &dir);
+        let (_, game_counts) = game_chip_counts(&clips.files, &base_shown, &dir);
         let shown: Vec<&ClipFile> = match self.game.as_deref() {
             Some(selected_game) => {
                 base_shown.into_iter().filter(|f| clip_group(f, &dir) == selected_game).collect()
@@ -1167,19 +1168,7 @@ impl Render for ClipsView {
                     .items_center()
                     .gap_2()
                     .child(theme::page_title("Clips"))
-                    .child(
-                        div()
-                            .px(px(8.))
-                            .py(px(2.))
-                            .rounded_full()
-                            .bg(rgb(theme::SURFACE_RAISED))
-                            .border_1()
-                            .border_color(rgb(theme::BORDER_SUBTLE))
-                            .text_size(px(theme::TEXT_CAPTION))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(theme::MUTED_FG))
-                            .child(count_text),
-                    ),
+                    .child(theme::caption(count_text).text_color(rgb(theme::MUTED_FG))),
             )
             .child(div().flex_1().min_w(px(8.)))
             .child(text_field(
@@ -1217,29 +1206,23 @@ impl Render for ClipsView {
 
         // Filter row: kind filter + wrapping game filter chips with icons and clip counts.
         let game_chips = (!game_counts.is_empty()).then(|| {
-            let all_chip = filter_chip(
-                "clips-game-all",
-                "All",
-                all_chip_count,
-                None,
-                self.game.is_none(),
-                cx.listener(|this, _, _, cx| {
-                    this.game = None;
-                    cx.notify();
-                }),
-            );
             let per_game = game_counts.iter().enumerate().map(|(i, (game_name, count))| {
                 let selected = self.game.as_deref() == Some(game_name.as_str());
                 let leading = game_chip_icon(game_name, &icons_dir);
                 let target = game_name.clone();
                 filter_chip(
                     ("clips-game", i),
-                    game_name.clone(),
+                    group_label(game_name),
                     *count,
                     Some(leading),
                     selected,
                     cx.listener(move |this, _, _, cx| {
-                        this.game = Some(target.clone());
+                        // A second click on the selected chip clears the filter.
+                        this.game = if this.game.as_ref() == Some(&target) {
+                            None
+                        } else {
+                            Some(target.clone())
+                        };
                         cx.notify();
                     }),
                 )
@@ -1247,21 +1230,20 @@ impl Render for ClipsView {
             div()
                 .id("clips-game-chips")
                 .flex()
+                .flex_1()
+                .min_w_0()
                 .flex_row()
-                .flex_wrap()
                 .items_center()
                 .gap(px(6.))
-                .child(all_chip)
+                .overflow_x_scroll()
                 .children(per_game)
         });
 
         let filters = div()
             .flex()
             .flex_row()
-            .flex_wrap()
             .items_center()
-            .gap_x_3()
-            .gap_y_2()
+            .gap_3()
             .child(segmented(
                 "clips-kind",
                 Kind::ALL.iter().map(|k| SharedString::from(k.label())).collect(),
@@ -1274,20 +1256,16 @@ impl Render for ClipsView {
             ))
             .children(game_chips);
 
-        // Storage location row: current folder path + refresh, folder picker, open in Explorer.
+        // Storage location: a quiet single row at the foot of the page.
         let storage_row = div()
             .flex()
             .flex_row()
-            .flex_wrap()
             .items_center()
             .gap_2()
-            .px_3()
-            .py(px(6.))
-            .rounded(px(theme::RADIUS_MD))
-            .bg(rgb(theme::SURFACE_INSET))
-            .border_1()
+            .pt_2()
+            .border_t_1()
             .border_color(rgb(theme::BORDER_SUBTLE))
-            .child(icons::icon("folder-open", theme::MUTED_FG))
+            .child(icons::icon("folder-open", theme::TEXT_DIM))
             .child(
                 div()
                     .flex_1()
@@ -1309,7 +1287,7 @@ impl Render for ClipsView {
                             cx.notify();
                         }),
                     ))
-                    .child(button("clips-change", "Change folder").h(px(28.)).on_click(
+                    .child(button_ghost("clips-change", "Change folder").h(px(28.)).on_click(
                         cx.listener(|this, _, _, cx| {
                             let _ = this.app.update(cx, |app, cx| {
                                 app.choose_output_dir(cx);
@@ -1334,9 +1312,11 @@ impl Render for ClipsView {
             );
 
         // Compute responsive card width so cards fit cleanly at 760x500 and wide monitors alike.
-        let avail_w = (f32::from(window.viewport_size().width) - 2.0 * PAGE_PAD - 12.0).max(320.0);
+        let avail_w = (f32::from(window.viewport_size().width) - 2.0 * PAGE_PAD).max(320.0);
         let cols = (((avail_w + CARD_GAP) / (CARD_MIN_W + CARD_GAP)) as usize).clamp(2, 5);
-        let card_w = ((avail_w - CARD_GAP * (cols - 1) as f32) / cols as f32).floor();
+        // Not floored: the cards share the whole width. The hair off keeps float rounding from
+        // wrapping the last card of a row.
+        let card_w = (avail_w - CARD_GAP * (cols - 1) as f32) / cols as f32 - 0.01;
 
         let body = if clips.files.is_empty() {
             let open_dir = dir.clone();
@@ -1566,7 +1546,6 @@ impl Render for ClipsView {
             }))
             .child(toolbar)
             .child(filters)
-            .child(storage_row)
             .children(list_error.map(|error| {
                 div()
                     .px_3()
@@ -1581,6 +1560,7 @@ impl Render for ClipsView {
             }))
             .children(rename_bar)
             .child(body)
+            .child(storage_row)
             .into_any_element()
     }
 }
