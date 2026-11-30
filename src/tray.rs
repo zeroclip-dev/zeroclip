@@ -8,6 +8,7 @@
 //! Menu and icon events arrive on the main thread too. Their handlers only queue a
 //! [`TrayCommand`] and call the wake callback, so the UI handles them on its own schedule.
 
+use std::cell::Cell;
 use std::sync::{Arc, mpsc};
 
 use anyhow::Context as _;
@@ -28,7 +29,12 @@ pub enum TrayCommand {
 /// The tray icon, its menu, and the queue of commands from them.
 pub struct Tray {
     /// Kept alive: dropping the icon removes it from the notification area.
-    _icon: TrayIcon,
+    icon: TrayIcon,
+    plain: Icon,
+    /// The app icon with a red dot; `None` if resource 2 didn't load (the plain icon stays).
+    recording: Option<Icon>,
+    /// The last state passed to [`Tray::set_recording`], so the shell is only told on a change.
+    is_recording: Cell<bool>,
     pub commands: mpsc::Receiver<TrayCommand>,
 }
 
@@ -81,14 +87,42 @@ pub fn create(wake: Arc<dyn Fn() + Send + Sync>) -> anyhow::Result<Tray> {
         }
     }));
 
+    let plain = app_icon()?;
+    // Resource 2: the same icon with a red dot, shown while capturing.
+    let recording = match Icon::from_resource(2, None) {
+        Ok(icon) => Some(icon),
+        Err(error) => {
+            tracing::warn!(%error, "the recording tray icon couldn't load");
+            None
+        }
+    };
     let icon = TrayIconBuilder::new()
         .with_tooltip("ZeroClip")
-        .with_icon(app_icon()?)
+        .with_icon(plain.clone())
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
         .build()
         .context("building the tray icon")?;
-    Ok(Tray { _icon: icon, commands: rx })
+    Ok(Tray { icon, plain, recording, is_recording: Cell::new(false), commands: rx })
+}
+
+impl Tray {
+    /// Shows the red-dot icon while ZeroClip is capturing, the plain icon otherwise. Cheap to
+    /// call on every status update: the shell is only touched when the state changes.
+    pub fn set_recording(&self, on: bool) {
+        if self.is_recording.get() == on {
+            return;
+        }
+        self.is_recording.set(on);
+        let icon = if on { self.recording.as_ref() } else { None }.unwrap_or(&self.plain);
+        if let Err(error) = self.icon.set_icon(Some(icon.clone())) {
+            tracing::warn!(%error, "couldn't update the tray icon");
+        }
+        let tooltip = if on { "ZeroClip · capturing" } else { "ZeroClip" };
+        if let Err(error) = self.icon.set_tooltip(Some(tooltip)) {
+            tracing::warn!(%error, "couldn't update the tray tooltip");
+        }
+    }
 }
 
 /// The app icon embedded by `build.rs` (resource 1), so the tray matches the window and the exe.
