@@ -10,8 +10,9 @@
 //!   (unless the mic is off)
 //! - Phase 3: `seek_penalty` → `zc_win::drive::seek_penalty`, the drive probe
 //!   that sets DVR dump pacing; `lock_memory` → `zc_win::memory::lock`, which pins the DVR rings
-//! - Per-app audio: each enabled app track → `zc_audio::AppAudioSource`, on track
-//!   `3 + i` for the i-th enabled app, found by its executable's process tree
+//! - Per-app audio: each enabled app track → `zc_audio::AppAudioSource`, on audio slot
+//!   `3 + i` for its index `i` in the app list (disabled entries keep their slot, so toggling
+//!   one app never moves another), found by its executable's process tree
 //!
 //! Ports are built at startup, and audio ports are rebuilt live via [`audio_ports`] whenever
 //! audio settings change (game audio, mic, app tracks, compressor, device, or mix gains);
@@ -28,6 +29,19 @@ use zc_core::ports::{AudioSource, SourceError};
 use zc_core::settings::{AppTrack, MicMode, Settings};
 use zc_engine::{AudioPorts, Ports};
 
+/// The enabled app tracks with their audio slots. A track's slot is `3 + its index in the list`,
+/// enabled or not: toggling one app must not shift the others onto different slots, or a buffer
+/// kept across a rebuild would label old audio with the wrong app. `TrackId::audio` rejects a
+/// slot past the limit, so a bad index drops the track instead of panicking.
+fn app_slots(tracks: &[AppTrack]) -> Vec<(TrackId, &AppTrack)> {
+    tracks
+        .iter()
+        .enumerate()
+        .filter(|(_, app)| app.enabled)
+        .filter_map(|(i, app)| Some((u8::try_from(3 + i).ok().and_then(TrackId::audio)?, app)))
+        .collect()
+}
+
 /// Builds the audio sources and shared Master mix bus for the current settings.
 ///
 /// The enabled sources share one Master mix bus: the game is input 0 when it is on, the
@@ -38,15 +52,7 @@ pub fn audio_ports(settings: &Settings) -> AudioPorts {
     let game_input = audio.game_audio.then_some(0);
     let mic_input = mic_on.then(|| usize::from(audio.game_audio));
     let app_base = usize::from(audio.game_audio) + usize::from(mic_on);
-    // The i-th enabled app track records on audio slot 3 + i; `TrackId::audio` rejects a slot
-    // past the limit, so a bad index drops the track instead of panicking.
-    let apps: Vec<(TrackId, &AppTrack)> = audio
-        .app_tracks
-        .iter()
-        .filter(|app| app.enabled)
-        .enumerate()
-        .filter_map(|(i, app)| Some((u8::try_from(3 + i).ok().and_then(TrackId::audio)?, app)))
-        .collect();
+    let apps = app_slots(&audio.app_tracks);
     let inputs = app_base + apps.len();
     let bus = (inputs > 0).then(|| {
         let mut bus = MixBus::new(inputs, 2);
@@ -115,4 +121,25 @@ pub fn ports(settings: &Settings) -> Ports {
 /// Pins a DVR ring in RAM with `zc_win::memory::lock`. Dropping the guard unpins it.
 fn pin_memory(region: &[u8]) -> Result<Box<dyn Send>, SourceError> {
     Ok(Box::new(zc_win::memory::lock(region)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn track(label: &str, enabled: bool) -> AppTrack {
+        AppTrack { label: label.into(), exe: format!("{label}.exe"), enabled }
+    }
+
+    #[test]
+    fn disabling_an_app_does_not_move_the_others() {
+        let slot = |tracks: &[AppTrack], label: &str| {
+            app_slots(tracks).into_iter().find(|(_, a)| a.label == label).map(|(t, _)| t)
+        };
+        let all = [track("A", true), track("B", true), track("C", true)];
+        let off = [track("A", false), track("B", true), track("C", true)];
+        assert_eq!(slot(&all, "C"), TrackId::audio(5));
+        assert_eq!(slot(&off, "C"), slot(&all, "C"));
+        assert_eq!(slot(&off, "A"), None);
+    }
 }
