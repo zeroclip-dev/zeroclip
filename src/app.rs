@@ -792,7 +792,12 @@ impl ZeroClipApp {
         let mut raw_keys = Vec::new();
         for event in events {
             match event {
-                EngineEvent::Status(status) => self.status = status,
+                EngineEvent::Status(status) => {
+                    if let Some(tray) = &self.tray {
+                        tray.set_recording(status.capturing || status.recording);
+                    }
+                    self.status = status;
+                }
                 EngineEvent::FocusPrompt { current, candidate } => {
                     self.focus_prompt = Some(ui::focus_prompt::FocusPrompt { current, candidate });
                     // ponytail: egui flashed the taskbar here; GPUI has no equivalent yet.
