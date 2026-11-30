@@ -93,7 +93,7 @@ pub fn shell(
             switch_tab(app, target, window, cx);
         }))
         .when(!fullscreen_media, |d| {
-            d.child(top_bar(app, cx))
+            d.child(top_bar(app, window, cx))
                 .children(focus_prompt::banner(app, cx))
                 .children(focus_prompt::game_closed_banner(app, cx))
                 .children(rescue::banner(app, cx))
@@ -104,7 +104,15 @@ pub fn shell(
         .children(clip_menu::layer(app, window, cx))
 }
 
-fn top_bar(app: &ZeroClipApp, cx: &mut Context<ZeroClipApp>) -> impl IntoElement {
+/// Below this window width the nav tabs drop their labels, so the bar keeps room to drag.
+const COMPACT_NAV_BELOW: f32 = 960.;
+
+fn top_bar(
+    app: &ZeroClipApp,
+    window: &gpui::Window,
+    cx: &mut Context<ZeroClipApp>,
+) -> impl IntoElement {
+    let compact = f32::from(window.viewport_size().width) < COMPACT_NAV_BELOW;
     let status = &app.status;
     let (dot_color, text_color, pill_bg, pill_border, text) = if status.recording {
         (
@@ -137,7 +145,7 @@ fn top_bar(app: &ZeroClipApp, cx: &mut Context<ZeroClipApp>) -> impl IntoElement
         .items_center()
         .gap_1()
         .children(Tab::ALL.into_iter().map(|tab| {
-            tab_button(tab.icon(), tab.label(), app.tab == tab)
+            tab_button(tab.icon(), tab.label(), app.tab == tab, compact)
                 .on_click(cx.listener(move |app, _, window, cx| switch_tab(app, tab, window, cx)))
         }));
     let status_pill = div()
@@ -185,7 +193,7 @@ fn top_bar(app: &ZeroClipApp, cx: &mut Context<ZeroClipApp>) -> impl IntoElement
         )
         .child(tabs)
         // The empty stretch is what you grab to move the window.
-        .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
+        .child(div().flex_1().min_w(px(48.)).h_full().window_control_area(WindowControlArea::Drag))
         .child(status_pill)
         .child(window_button("win-min", "minus", "Minimize", WindowControlArea::Min, false))
         .child(window_button("win-max", "square", "Maximize", WindowControlArea::Max, false))
