@@ -17,6 +17,7 @@ use zc_core::dvr::{DvrClip, DvrConfig, DvrError};
 use zc_core::focus_prompt::{
     self, AUTO_TRACK_DEBOUNCE, DEBOUNCE, FocusAction, Focused, is_shell_or_overlay, pair_key,
 };
+use zc_core::game_exit::{self, ExitChoice, ExitPrompt, ExitStep, OnExit};
 use zc_core::hotkey::{Binding, ChordMatcher, HotkeyEvent, Trigger};
 use zc_core::media::{PacketRef, TrackId, TrackInfo, TrackKind};
 use zc_core::ports::{
@@ -192,6 +193,8 @@ impl Engine {
             focus_prompt: None,
             prompted: HashSet::new(),
             pause_grace: PauseGrace::default(),
+            exit_prompt: None,
+            exit_saving: false,
         };
         let thread =
             thread::Builder::new().name("zc-engine".into()).spawn(move || actor.run(&rx))?;
@@ -367,6 +370,11 @@ struct Actor {
     prompted: HashSet<(String, String)>,
     /// 2-second grace debounce before pausing capture when focus leaves the tracked game.
     pause_grace: PauseGrace,
+    /// The tracked game quit normally and the user is being asked whether to save its buffer.
+    /// The game stays tracked (its profile keeps the buffer's window) until this ends.
+    exit_prompt: Option<ExitPrompt>,
+    /// The answer was Save and the clip is being written; its end clears the buffer.
+    exit_saving: bool,
 }
 
 /// How long capture stays alive after focus leaves the tracked game before tearing down the
@@ -840,13 +848,21 @@ impl Actor {
             if self.pause_grace.poll(now) {
                 self.on_pause_grace_elapsed();
             }
-            // Wake for the next tick, or for a debounce / pause grace if one comes first.
+            // An unanswered game-closed question gives up. Not while its save is being written.
+            if !self.exit_saving && self.exit_prompt.as_ref().is_some_and(|p| now >= p.due()) {
+                self.step_exit(None);
+            }
+            // Wake for the next tick, or for a debounce / pause grace / unanswered question if
+            // one comes first.
             let mut wake = next_tick;
             if let Some(pending) = &self.focus_pending {
                 wake = wake.min(pending.due);
             }
             if let Some(due) = self.pause_grace.due() {
                 wake = wake.min(due);
+            }
+            if let (false, Some(prompt)) = (self.exit_saving, self.exit_prompt.as_ref()) {
+                wake = wake.min(prompt.due());
             }
             let msg = match rx.recv_timeout(wake.saturating_duration_since(now)) {
                 Ok(msg) => msg,
@@ -1181,22 +1197,81 @@ impl Actor {
             return;
         };
         tracing::info!(pid, exit_code, "the tracked game exited");
+        let has_footage = self.settings.dvr.enabled
+            && self.video_track.is_some()
+            && self.recorder.buffered() > Hns::ZERO;
         // 0 is a clean quit. Task Manager's End task (Details tab) and `taskkill` report 1, and a
         // crash reports its NTSTATUS, such as 0xC0000005 for an access violation. So anything but
         // 0 is unexpected.
-        if exit_code != 0 {
-            // One dump at a time. The game stays tracked while the rescue waits, so its
-            // profile keeps the buffer at the game's window; `on_clip_written` comes back for it.
-            if self.saving.is_some() {
-                tracing::info!(pid, "crash rescue waits for the dump being written");
-                self.rescue_waiting = Some(WaitingRescue { pid, game, exit_code });
+        match game_exit::on_exit(exit_code, has_footage) {
+            OnExit::Rescue => {
+                // One dump at a time. The game stays tracked while the rescue waits, so its
+                // profile keeps the buffer at the game's window; `on_clip_written` comes back
+                // for it.
+                if self.saving.is_some() {
+                    tracing::info!(pid, "crash rescue waits for the dump being written");
+                    self.rescue_waiting = Some(WaitingRescue { pid, game, exit_code });
+                    return;
+                }
+                // Before anything below: the default profile can shrink the buffer and drop the
+                // footage the rescue exists to save.
+                self.rescue(&game, exit_code);
+            }
+            OnExit::Ask => {
+                self.ask_to_save(pid, game);
                 return;
             }
-            // Before anything below: the default profile can shrink the buffer and drop the
-            // footage the rescue exists to save.
-            self.rescue(&game, exit_code);
+            OnExit::Release => {}
         }
         self.release_game();
+    }
+
+    /// The game quit normally and its footage is still buffered: ask whether to save it. The
+    /// buffer keeps the old game until the answer, a timeout or another game's focus ends the
+    /// question ([`finish_exit`](Self::finish_exit)), so the next clip never holds it.
+    fn ask_to_save(&mut self, pid: u32, game: String) {
+        // The game's window is gone: stop the encoder and its session recording now, keep the
+        // buffer. `release_game` does the rest once the question ends.
+        self.stop_session();
+        self.stop_dead_game_capture(&game);
+        let duration = self.recorder.buffered().min(self.status.buffer_window);
+        self.exit_prompt = Some(ExitPrompt::new(pid, game.clone(), Instant::now()));
+        self.exit_saving = false;
+        self.publish_status();
+        self.emit(EngineEvent::GameClosed { game, duration });
+    }
+
+    /// The user's answer to the game-closed prompt.
+    fn on_exit_choice(&mut self, choice: ExitChoice) {
+        if !self.exit_saving {
+            self.step_exit(Some(choice));
+        }
+    }
+
+    /// Carries out the open question's next step. Save starts the clip and waits for its end;
+    /// Discard ends the question now.
+    fn step_exit(&mut self, answer: Option<ExitChoice>) {
+        let Some(prompt) = self.exit_prompt.as_ref() else { return };
+        match prompt.step(answer, Instant::now()) {
+            ExitStep::Wait => {}
+            // The normal save path: its `ClipSaved` is tagged with the still-tracked game. A
+            // busy dump slot has said so and leaves the question open for another try.
+            ExitStep::Save => self.exit_saving = self.save_clip(),
+            ExitStep::Discard => self.finish_exit(),
+        }
+    }
+
+    /// Ends the question: the old game's buffer is cleared and the game is let go, so the next
+    /// clip starts fresh. If another game was tracked meanwhile, that game owns the buffer now
+    /// and is left alone.
+    fn finish_exit(&mut self) {
+        self.exit_saving = false;
+        let Some(prompt) = self.exit_prompt.take() else { return };
+        if self.tracked.as_ref().is_some_and(|t| t.pid == prompt.pid) {
+            tracing::info!(game = prompt.game, "game closed; starting a fresh buffer");
+            self.recorder.clear();
+            self.release_game();
+        }
     }
 
     /// Runs a rescue that waited for the dump slot, then lets go of its game, unless another
@@ -1268,16 +1343,8 @@ impl Actor {
         if let Some(audio) = self.ports.game_audio.as_mut() {
             audio.set_target_process(None);
         }
-        // Game mode captures the game's window, which is gone now: stop instead of leaving the
-        // encoder running on a dead target. The buffer stays for clips.
-        let gone = self.tracked.as_ref().map(|t| t.exe.as_str());
-        if self
-            .game_capture
-            .as_ref()
-            .is_some_and(|c| gone.is_some_and(|g| g.eq_ignore_ascii_case(&c.exe)))
-        {
-            self.game_capture = None;
-            self.stop_capture();
+        if let Some(gone) = self.tracked.as_ref().map(|t| t.exe.clone()) {
+            self.stop_dead_game_capture(&gone);
         }
         self.tracked = None;
         // A prompt about the game that just exited has nothing left to switch away from.
@@ -1287,6 +1354,15 @@ impl Actor {
         let default = self.settings.profiles.default.clone();
         self.apply_profile(&default, "*", false);
         self.publish_status();
+    }
+
+    /// Game mode captures the game's window, which is gone now: stop instead of leaving the
+    /// encoder running on a dead target. The buffer stays for clips.
+    fn stop_dead_game_capture(&mut self, gone: &str) {
+        if self.game_capture.as_ref().is_some_and(|c| gone.eq_ignore_ascii_case(&c.exe)) {
+            self.game_capture = None;
+            self.stop_capture();
+        }
     }
 
     /// Moves `exe` to the front of the recent games, dropping an older entry for it, and keeps
@@ -1774,8 +1850,17 @@ impl Actor {
 
     fn on_command(&mut self, command: Command) {
         match command {
-            Command::SaveClip => self.save_clip(),
+            // While the game-closed question is open, the hotkey is the same as answering Save,
+            // so the clip is followed by a fresh buffer. Otherwise it would save and leave the
+            // old game's footage behind.
+            Command::SaveClip if self.exit_prompt.is_some() => {
+                self.on_exit_choice(ExitChoice::Save);
+            }
+            Command::SaveClip => {
+                self.save_clip();
+            }
             Command::FocusChoice(choice) => self.on_focus_choice(choice),
+            Command::GameClosedChoice(choice) => self.on_exit_choice(choice),
             Command::SetHotkeysSuspended(suspended) => {
                 self.hotkeys_suspended = suspended;
                 if suspended && self.ptt_held {
@@ -2061,25 +2146,26 @@ impl Actor {
     /// Saves the DVR's last `buffer_window` to a new clip file. The actor only checks the state
     /// and starts the IO thread. The snapshot and the disk write happen there, and the result
     /// comes back as `Msg::ClipWritten`.
-    fn save_clip(&mut self) {
+    /// Returns whether the clip thread started.
+    fn save_clip(&mut self) -> bool {
         if !self.settings.dvr.enabled {
             self.emit(EngineEvent::Warning("The DVR buffer is off (Settings, DVR buffer).".into()));
-            return;
+            return false;
         }
         // A press during a save is refused, not queued: two copies of the window at once would
         // double the RAM a dump takes.
         if self.saving.is_some() {
             self.emit(EngineEvent::Warning("Still saving the previous clip.".into()));
-            return;
+            return false;
         }
         // The buffer outlives a pause, so the track comes from the last encoder, not the
         // running one.
         let Some(video) = self.video_track.clone() else {
             self.emit(EngineEvent::Warning("Nothing to save yet: capture hasn't started.".into()));
-            return;
+            return false;
         };
         self.emit(EngineEvent::ClipSaving);
-        self.spawn_clip("clip", self.status.buffer_window, video);
+        self.spawn_clip("clip", self.status.buffer_window, video)
     }
 
     /// Starts the clip IO thread, which snapshots the last `window` of the DVR and writes it to a
@@ -2202,7 +2288,13 @@ impl Actor {
         let flushed = std::mem::take(&mut self.flushing);
         match dump {
             Dump::Rescue { game, exit_code } => self.on_rescue_written(game, exit_code, result),
-            Dump::Clip { game } => self.on_dump_written(flushed, game, result),
+            Dump::Clip { game } => {
+                self.on_dump_written(flushed, game, result);
+                // The save the user chose for a closed game is written (or failed): start fresh.
+                if self.exit_saving {
+                    self.finish_exit();
+                }
+            }
         }
         // The rescue first: a flush moving on below ends in RESUMING, which clears the buffer.
         // The flush then waits behind the rescue's write, and starts at its end.
@@ -2306,6 +2398,15 @@ impl Actor {
                 // F9/F10/F1 into a hotkey, so forget held keys. Release a held push-to-talk first.
                 if self.hotkeys.reset() {
                     self.on_command(Command::PushToTalk(false));
+                }
+                // Another profiled game (or a relaunch) ends the closed game's question as a
+                // discard before it is tracked: its buffer must not carry the old footage.
+                if !self.exit_saving
+                    && pid != std::process::id()
+                    && self.exit_prompt.as_ref().is_some_and(|p| p.pid != pid)
+                    && self.settings.profiles.find(&exe).is_some()
+                {
+                    self.finish_exit();
                 }
                 let name = exe_name(&exe);
                 let ours = pid == std::process::id();
@@ -3764,6 +3865,108 @@ mod tests {
                 let _ = thread.join();
             }
         }
+    }
+
+    /// Game mode with a synthetic encoder: cs2 takes focus and fills the buffer, then quits
+    /// normally. Returns once the engine asks whether to save. Capture stops at the exit, so the
+    /// buffer holds still until the answer.
+    fn quit_cs2_with_footage(dir: &Path) -> (EngineHandle, SyntheticInput) {
+        let mut settings = Settings::default();
+        settings.profiles.games.iter_mut().for_each(|game| game.session_recording = false);
+        settings.recording.output_dir = Some(dir.to_path_buf());
+        let input = SyntheticInput::default();
+        let ports = Ports {
+            video: Some(Box::new(SyntheticVideoSource::new().realtime(true))),
+            input: Some(Box::new(input.clone())),
+            ..Ports::default()
+        };
+        let config = EngineConfig { settings, default_output_dir: dir.to_path_buf() };
+        let engine = Engine::spawn(config, ports, Arc::new(|()| {})).expect("spawn");
+        wait_for(&engine, |e| matches!(e, EngineEvent::Status(_)));
+        input.inject(OsEvent::Foreground {
+            pid: 42,
+            hwnd: 100,
+            exe: CS2.into(),
+            fullscreen: false,
+        });
+        wait_for(
+            &engine,
+            |e| matches!(e, EngineEvent::Status(s) if s.buffered >= zc_core::Hns::from_secs(1)),
+        );
+        input.inject(OsEvent::ProcessExited { pid: 42, exit_code: 0 });
+        let EngineEvent::GameClosed { game, duration } =
+            wait_for(&engine, |e| matches!(e, EngineEvent::GameClosed { .. }))
+        else {
+            unreachable!()
+        };
+        assert_eq!(game, "cs2.exe");
+        assert!(duration >= zc_core::Hns::from_secs(1));
+        (engine, input)
+    }
+
+    /// Waits for the status that shows the old game let go and an empty buffer.
+    fn wait_for_fresh_buffer(engine: &EngineHandle) {
+        wait_for(
+            engine,
+            |e| matches!(e, EngineEvent::Status(s) if s.game.is_none() && s.buffered == Hns::ZERO),
+        );
+    }
+
+    #[test]
+    fn closing_a_game_and_discarding_starts_a_fresh_buffer() {
+        let dir = std::env::temp_dir().join(format!("zeroclip-exit-d-{}", std::process::id()));
+        let (engine, _input) = quit_cs2_with_footage(&dir);
+        engine.send(Command::GameClosedChoice(ExitChoice::Discard)).unwrap();
+        wait_for_fresh_buffer(&engine);
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn closing_a_game_and_saving_writes_a_clip_then_starts_a_fresh_buffer() {
+        let dir = std::env::temp_dir().join(format!("zeroclip-exit-s-{}", std::process::id()));
+        let (engine, _input) = quit_cs2_with_footage(&dir);
+        engine.send(Command::GameClosedChoice(ExitChoice::Save)).unwrap();
+        let EngineEvent::ClipSaved { path, .. } =
+            wait_for(&engine, |e| matches!(e, EngineEvent::ClipSaved { .. }))
+        else {
+            unreachable!()
+        };
+        assert!(path.exists());
+        wait_for_fresh_buffer(&engine);
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_save_hotkey_while_asked_answers_save() {
+        let dir = std::env::temp_dir().join(format!("zeroclip-exit-h-{}", std::process::id()));
+        let (engine, _input) = quit_cs2_with_footage(&dir);
+        engine.send(Command::SaveClip).unwrap();
+        wait_for(&engine, |e| matches!(e, EngineEvent::ClipSaved { .. }));
+        wait_for_fresh_buffer(&engine);
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_game_closing_with_nothing_buffered_is_not_asked_about() {
+        let (engine, input) = spawn_with_input(screen_settings());
+        input.inject(OsEvent::Foreground {
+            pid: 42,
+            hwnd: 100,
+            exe: CS2.into(),
+            fullscreen: false,
+        });
+        wait_for(&engine, |e| matches!(e, EngineEvent::ProfileApplied { .. }));
+        input.inject(OsEvent::ProcessExited { pid: 42, exit_code: 0 });
+        // No video source here, so the buffer is empty: the game is let go without a question.
+        let seen = wait_for(&engine, |e| {
+            matches!(e, EngineEvent::GameClosed { .. })
+                || matches!(e, EngineEvent::Status(s) if s.game.is_none())
+        });
+        assert!(matches!(seen, EngineEvent::Status(_)), "{seen:?}");
+        engine.shutdown();
     }
 
     #[test]

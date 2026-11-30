@@ -5,6 +5,7 @@
 
 use std::path::PathBuf;
 
+use crate::game_exit::ExitChoice;
 use crate::hotkey::Key;
 use crate::media::Codec;
 use crate::settings::Settings;
@@ -29,6 +30,8 @@ pub enum Command {
     /// The user answered the focus prompt. Clip desktop is not a choice here: the UI
     /// sends `ApplySettings` with capture mode Screen.
     FocusChoice(FocusChoice),
+    /// The user answered the game-closed prompt ([`EngineEvent::GameClosed`]).
+    GameClosedChoice(ExitChoice),
     /// Suspend global hotkey dispatch while the UI is capturing a new hotkey binding.
     SetHotkeysSuspended(bool),
     /// Stop all sources and exit the engine thread.
@@ -111,6 +114,15 @@ pub enum EngineEvent {
         current: String,
         /// The app that has focus and kept it for the debounce.
         candidate: String,
+    },
+    /// The tracked game quit normally with footage in the buffer. Ask whether to save it; no
+    /// answer for [`ANSWER_TIMEOUT`](crate::game_exit::ANSWER_TIMEOUT) discards it. Answer with
+    /// [`Command::GameClosedChoice`].
+    GameClosed {
+        /// Executable of the game that closed.
+        game: String,
+        /// How much footage the buffer holds.
+        duration: Hns,
     },
     /// A raw key or mouse-button transition, sent only while hotkeys are suspended
     /// ([`Command::SetHotkeysSuspended`]) so a hotkey field can bind the true virtual-key code

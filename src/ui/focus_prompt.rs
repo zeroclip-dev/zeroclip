@@ -5,12 +5,14 @@ use gpui::{
     Context, FontWeight, IntoElement, ParentElement, StatefulInteractiveElement as _, Styled, div,
     px, rgb,
 };
+use zc_core::Hns;
 use zc_core::control::FocusChoice;
 use zc_core::focus_prompt::is_shell_or_overlay;
+use zc_core::game_exit::ExitChoice;
 
 use super::components::banner::banner as strip;
 use super::components::button::{button, button_ghost, button_primary};
-use super::{icons, theme};
+use super::{human_duration, icons, theme};
 use crate::app::ZeroClipApp;
 
 /// A focus prompt on screen: the game being clipped, and the app that has focus (file names).
@@ -18,6 +20,87 @@ use crate::app::ZeroClipApp;
 pub struct FocusPrompt {
     pub current: String,
     pub candidate: String,
+}
+
+/// The game-closed prompt on screen: the game that quit and how much footage its buffer holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GameClosedPrompt {
+    /// The exe file name, as the engine tracked it.
+    pub game: String,
+    pub duration: Hns,
+}
+
+/// A game's exe file name without `.exe`, for people and for the clip's game tag.
+pub fn display_name(exe: &str) -> &str {
+    exe.strip_suffix(".exe").or_else(|| exe.strip_suffix(".EXE")).unwrap_or(exe)
+}
+
+/// Drops the game-closed prompt once the engine moved on (timeout, another game, or the hotkey
+/// saved): the tracked game is no longer the one that closed.
+pub fn clear_game_closed(app: &mut ZeroClipApp) {
+    let moved_on = app
+        .game_closed
+        .as_ref()
+        .is_some_and(|p| app.status.tracked_game.as_deref() != Some(p.game.as_str()));
+    if moved_on {
+        app.game_closed = None;
+    }
+}
+
+/// The game-closed banner: Save the buffer as a clip of that game, or Discard it. Same strip as
+/// the focus prompt, and no keyboard focus either.
+pub fn game_closed_banner(
+    app: &ZeroClipApp,
+    cx: &mut Context<ZeroClipApp>,
+) -> Option<impl IntoElement> {
+    let prompt = app.game_closed.as_ref()?;
+    Some(
+        strip()
+            .px_4()
+            .py_2()
+            .gap_3()
+            .border_color(rgb(theme::WARN_BORDER))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(220.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(icons::icon("gamepad-2", theme::WARN))
+                    .child(
+                        div()
+                            .text_size(px(theme::TEXT_BODY))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme::FG))
+                            .child(format!(
+                                "{} closed. Save the last {}?",
+                                display_name(&prompt.game),
+                                human_duration(prompt.duration)
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(button_primary("gc-save", "Save clip").on_click(cx.listener(
+                        |app, _, _, cx| {
+                            app.answer_game_closed(ExitChoice::Save);
+                            cx.notify();
+                        },
+                    )))
+                    .child(button_ghost("gc-discard", "Discard").on_click(cx.listener(
+                        |app, _, _, cx| {
+                            app.answer_game_closed(ExitChoice::Discard);
+                            cx.notify();
+                        },
+                    ))),
+            ),
+    )
 }
 
 /// Drops the prompt once its candidate is no longer the focused app. The engine's status names

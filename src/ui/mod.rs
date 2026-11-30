@@ -94,6 +94,7 @@ pub fn shell(
         .when(!fullscreen_media, |d| {
             d.child(top_bar(app, cx))
                 .children(focus_prompt::banner(app, cx))
+                .children(focus_prompt::game_closed_banner(app, cx))
                 .children(rescue::banner(app, cx))
                 .children(update_banner::banner(app, cx))
         })
