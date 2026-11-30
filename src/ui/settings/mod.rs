@@ -886,8 +886,8 @@ fn view_switch(mode: UiMode, cx: &mut Context<SettingsView>) -> gpui::Div {
 /// Top header bar shared by both Simple and Advanced views.
 fn page_header(mode: UiMode, wide: bool, cx: &mut Context<SettingsView>) -> gpui::Div {
     let subtitle = match mode {
-        UiMode::Simple => "Quick setup for buffer length, quality, and shortcuts.",
-        UiMode::Advanced => "Configure capture, audio, hotkeys, storage, and app preferences.",
+        UiMode::Simple => "Quick setup for buffer length, quality and shortcuts",
+        UiMode::Advanced => "Capture, audio, hotkeys and storage",
     };
     div()
         .px(px(if wide { 24. } else { 16. }))
@@ -1335,7 +1335,7 @@ impl Render for SettingsView {
         let content_sections: Vec<AnyElement> = match self.section {
             SettingsSection::Capture => {
                 let screen_on = video.capture_mode == CaptureMode::Screen;
-                let mut monitor_opts = labels(["Primary display (default)"]);
+                let mut monitor_opts = labels(["Primary display"]);
                 monitor_opts.extend(d.monitors.iter().map(|m| SharedString::from(m.name.clone())));
                 let monitor_sel = match video.monitor {
                     None => Some(0),
@@ -1396,7 +1396,7 @@ impl Render for SettingsView {
                         },
                         segmented(
                             "capture",
-                            labels(["Game only (default)", "Entire screen"]),
+                            labels(["Game only", "Entire screen"]),
                             Some(usize::from(screen_on)),
                             true,
                             bind!(cx, |d, i: &usize| d.settings.video.capture_mode =
@@ -1433,7 +1433,7 @@ impl Render for SettingsView {
                     "Hardware encoder used by your GPU.",
                     segmented(
                         "codec",
-                        labels(["Auto (best)", "AV1", "HEVC", "H.264"]),
+                        labels(["Auto", "AV1", "HEVC", "H.264"]),
                         codecs.iter().position(|c| *c == video.codec),
                         true,
                         bind!(cx, |d, i: &usize| d.settings.video.codec =

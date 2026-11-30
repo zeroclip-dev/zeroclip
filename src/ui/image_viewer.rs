@@ -13,6 +13,8 @@ use gpui::{
     div, img, px, rgb,
 };
 
+use zc_core::display::{civil_from_days, format_size, month_abbr};
+
 use super::clips::{ClipFile, age};
 use super::components::{button::button, card::kbd};
 use super::icons::icon;
@@ -148,42 +150,13 @@ pub(crate) fn step_index(current: usize, len: usize, delta: isize) -> Option<usi
     Some((clamped + delta).rem_euclid(span) as usize)
 }
 
-/// Converts days since `1970-01-01` to `(year, month, day)` in the proleptic Gregorian calendar
-/// (Howard Hinnant's `civil_from_days`).
-fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
-    let z = days_since_epoch + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    (year, m as u32, d as u32)
-}
-
 /// Formats a `SystemTime` as a short UTC calendar date such as `"Nov 25, 2026"`.
 fn format_utc_date(when: SystemTime) -> Option<String> {
-    const MONTHS: [&str; 12] =
-        ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     let secs = when.duration_since(UNIX_EPOCH).ok()?.as_secs();
     let days = (secs / 86_400) as i64;
     let (year, month, day) = civil_from_days(days);
-    let mon = MONTHS.get(month.saturating_sub(1) as usize)?;
+    let mon = month_abbr(month);
     Some(format!("{mon} {day}, {year}"))
-}
-
-/// Formats file byte size for screenshots (KB under 1 MB, MB above).
-fn format_size(bytes: u64) -> String {
-    if bytes >= 1_000_000 {
-        format!("{:.1} MB", bytes as f64 / 1_000_000.0)
-    } else if bytes >= 1_000 {
-        format!("{} KB", bytes / 1_000)
-    } else {
-        "< 1 KB".to_owned()
-    }
 }
 
 /// Metadata subtitle for the viewer header: calendar date, relative age, and file size.
@@ -595,13 +568,5 @@ mod tests {
         // 2026-11-25 00:00:00 UTC = 20782 days after epoch.
         let nov = UNIX_EPOCH + Duration::from_secs(20_782 * 86_400);
         assert_eq!(format_utc_date(nov).as_deref(), Some("Nov 25, 2026"));
-    }
-
-    #[test]
-    fn format_size_picks_appropriate_unit() {
-        assert_eq!(format_size(0), "< 1 KB");
-        assert_eq!(format_size(999), "< 1 KB");
-        assert_eq!(format_size(420_500), "420 KB");
-        assert_eq!(format_size(1_450_000), "1.4 MB");
     }
 }

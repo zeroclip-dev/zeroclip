@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -23,6 +23,8 @@ use super::components::{
     segmented::segmented,
     text_field::text_field,
 };
+use zc_core::display::format_size;
+
 use super::{icons, theme};
 use crate::app::{NoticeLevel, ZeroClipApp};
 
@@ -231,7 +233,7 @@ fn sort_group(files: &mut [&ClipFile], order: SortOrder) {
     match order {
         SortOrder::Newest => files.sort_by_key(|f| std::cmp::Reverse(f.modified)),
         SortOrder::Largest => files.sort_by_key(|f| std::cmp::Reverse(f.size_bytes)),
-        SortOrder::Name => files.sort_by_key(|f| display_name(&f.name).to_lowercase()),
+        SortOrder::Name => files.sort_by_key(|f| f.name.to_lowercase()),
     }
 }
 
@@ -575,7 +577,7 @@ pub fn display_name(file_name: &str) -> String {
         .strip_prefix("ZeroClip clip ")
         .or_else(|| stem.strip_prefix("ZeroClip "))
         .unwrap_or(stem);
-    short.to_owned()
+    zc_core::display::friendly_stamp(short)
 }
 
 /// The small picture for a clip card or list row. `source` is the image file, if there is one yet.
@@ -707,8 +709,8 @@ impl ClipsView {
         let selected = self.selected.as_deref() == Some(file.path.as_path());
         let title = display_name(&file.name);
         let meta = format!(
-            "{:.1} MB \u{b7} {}",
-            file.size_bytes as f64 / 1_000_000.0,
+            "{} \u{b7} {}",
+            format_size(file.size_bytes),
             file.modified.map_or_else(|| "\u{2014}".to_owned(), age),
         );
         let pic_w = (card_w - CARD_CHROME).max(120.0);
@@ -1073,7 +1075,7 @@ impl ClipsView {
                         .text_size(px(theme::TEXT_CAPTION))
                         .font_features(super::tabular_features())
                         .text_color(rgb(theme::MUTED_FG))
-                        .child(format!("{:.1} MB", file.size_bytes as f64 / 1_000_000.0)),
+                        .child(format_size(file.size_bytes)),
                     div()
                         .text_size(px(theme::TEXT_CAPTION))
                         .font_features(super::tabular_features())
@@ -1652,13 +1654,8 @@ fn table_row(
 }
 
 pub fn age(when: SystemTime) -> String {
-    let secs = SystemTime::now().duration_since(when).map_or(0, |d| d.as_secs());
-    match secs {
-        0..60 => "just now".to_owned(),
-        60..3_600 => format!("{} min ago", secs / 60),
-        3_600..86_400 => format!("{} h ago", secs / 3_600),
-        _ => format!("{} days ago", secs / 86_400),
-    }
+    let secs = |t: SystemTime| t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    zc_core::display::relative_time(secs(SystemTime::now()), secs(when))
 }
 
 fn open_folder(dir: &Path) -> std::io::Result<()> {
