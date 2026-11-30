@@ -177,7 +177,7 @@ pub fn layer(
             false,
             |app, path, _, cx| app.open_in_editor(path, false, cx),
         ));
-        items.push(item("menu-share", None, "Share link", false, |_app, path, _, cx| {
+        items.push(item("menu-share", Some("link"), "Share link", false, |_app, path, _, cx| {
             let name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -239,7 +239,7 @@ pub fn layer(
             }
         },
     ));
-    items.push(item("menu-rename", None, "Rename", false, |app, path, window, cx| {
+    items.push(item("menu-rename", Some("pen"), "Rename", false, |app, path, window, cx| {
         // The rename bar lives on the Clips screen.
         app.tab = crate::app::Tab::Clips;
         app.screens.clips().clone().update(cx, |clips, cx| clips.begin_rename(path, window, cx));

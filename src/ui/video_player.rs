@@ -24,7 +24,7 @@ use zc_core::settings::PlayerSettings;
 use zc_editor::ffmpeg::{Ffmpeg, FfmpegError};
 
 use super::components::{
-    button::{button, button_primary},
+    button::{button, button_icon, button_primary_icon},
     card::kbd,
     segmented::segmented,
     slider::{SliderState, slider},
@@ -790,7 +790,7 @@ fn fraction_to_volume(frac: f32) -> u8 {
     (frac.clamp(0.0, 1.0) * 100.0).round() as u8
 }
 
-/// Picks the Lucide speaker icon name for the current volume and mute state.
+/// Picks the Reicon speaker icon name for the current volume and mute state.
 fn volume_icon(percent: u8, muted: bool) -> &'static str {
     let eff = effective_volume_percent(percent, muted);
     if eff == 0 {
@@ -1084,12 +1084,11 @@ impl Render for VideoPlayerView {
                         .items_center()
                         .gap_2()
                         .children(path.map(|path| {
-                            button_primary("player-edit", "Edit clip")
+                            button_primary_icon("player-edit", "scissors", "Edit clip")
                                 .h(px(theme::CONTROL_H))
                                 .px_3()
                                 .flex_none()
                                 .whitespace_nowrap()
-                                .child(icon("scissors", theme::PRIMARY_FG).size(px(14.)))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.pause(cx);
                                     let path = path.clone();
@@ -1099,12 +1098,11 @@ impl Render for VideoPlayerView {
                                 }))
                         }))
                         .child(
-                            button("player-close", "Close")
+                            button_icon("player-close", "x", "Close")
                                 .h(px(theme::CONTROL_H))
                                 .px_3()
                                 .flex_none()
                                 .whitespace_nowrap()
-                                .child(icon("x", theme::FG_SOFT).size(px(14.)))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.pause(cx);
                                     let _ = this.app.update(cx, |app, cx| {

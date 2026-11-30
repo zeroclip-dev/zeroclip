@@ -23,7 +23,7 @@ use zc_core::settings::{
 use zc_video::capture::MonitorInfo;
 
 use super::components::{
-    button::{button, button_ghost},
+    button::{button_ghost_icon, button_icon},
     hotkey_field::{
         HotkeyFieldEvent, HotkeyFieldProps, ModifierFlags, RawCapture, handle_listening_key,
         hotkey_field,
@@ -807,7 +807,7 @@ fn update_now_row(state: &UpdateState, cx: &mut Context<SettingsView>) -> AnyEle
         UpdateState::None => "Check now",
     };
     let idle = !matches!(state, UpdateState::Checking | UpdateState::Downloading(_));
-    let mut b = button("update-now", label);
+    let mut b = button_icon("update-now", "refresh", label);
     if idle {
         b = b.on_click(cx.listener(|this, _, _, cx| {
             if let Some(app) = this.app.upgrade() {
@@ -1073,11 +1073,13 @@ impl Render for SettingsView {
             field(0, "f-out", "Output folder", &d.output_dir, &default_dir, path_w, |d, v| {
                 d.output_dir = v.to_owned()
             });
-        let browse = button("f-out-browse", "Browse").on_click(cx.listener(|_, _, _, cx| {
-            crate::app::pick_folder(cx, |this: &mut Self, dir, cx| {
-                this.edit(cx, |d| d.output_dir = dir.display().to_string());
-            });
-        }));
+        let browse = button_icon("f-out-browse", "folder-open", "Browse").on_click(cx.listener(
+            |_, _, _, cx| {
+                crate::app::pick_folder(cx, |this: &mut Self, dir, cx| {
+                    this.edit(cx, |d| d.output_dir = dir.display().to_string());
+                });
+            },
+        ));
         let f_out = div().flex().flex_row().items_center().gap_2().child(f_out).child(browse);
         let (dup_warnings, dup_flags) = duplicate_hotkeys(&d);
         let hotkey_view = cx.entity();
@@ -1349,7 +1351,7 @@ impl Render for SettingsView {
                 let monitor_lost = video.monitor.filter(|_| monitor_sel.is_none());
                 let codecs = [None, Some(Codec::Av1), Some(Codec::Hevc), Some(Codec::H264)];
                 let refresh: AnyElement = if screen_on {
-                    button("monitor-refresh", "Refresh")
+                    button_icon("monitor-refresh", "refresh", "Refresh")
                         .on_click(cx.listener(|_, _, _, cx| {
                             cx.spawn(async move |this, cx| {
                                 let monitors = cx
@@ -1829,11 +1831,20 @@ impl Render for SettingsView {
                                         .flex()
                                         .items_center()
                                         .gap_3()
-                                        .child(button_ghost("auto-sound-test", "Preview").on_click(
-                                            |_, _, _| {
-                                                zc_win::chime::play(zc_win::chime::Chime::AutoClip)
-                                            },
-                                        ))
+                                        .child(
+                                            button_ghost_icon(
+                                                "auto-sound-test",
+                                                "volume-2",
+                                                "Preview",
+                                            )
+                                            .on_click(
+                                                |_, _, _| {
+                                                    zc_win::chime::play(
+                                                        zc_win::chime::Chime::AutoClip,
+                                                    )
+                                                },
+                                            ),
+                                        )
                                         .child({
                                             let mut sw = toggle("auto-sound", sound, on)
                                                 .aria_label("Play a sound");
@@ -2037,7 +2048,7 @@ impl Render for SettingsView {
                         setting_row(
                             "ffmpeg download",
                             "ZeroClip doesn't ship ffmpeg. This fetches the pinned GPL build from its upstream publisher, beside ZeroClip.",
-                            button("ffmpeg-download", "Download ffmpeg")
+                            button_icon("ffmpeg-download", "download", "Download ffmpeg")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(app) = this.app.upgrade() {
                                         app.update(cx, |app, cx| app.download_ffmpeg(cx));

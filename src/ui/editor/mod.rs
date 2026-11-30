@@ -46,7 +46,10 @@ use super::clips::{
     ClipFile, GRID_GAP, Thumbs, age, card_picture, clip_card, display_name, grid_card_width,
 };
 use super::components::{
-    button::{button, button_danger, button_ghost, button_primary, button_primary_if},
+    button::{
+        button, button_danger, button_ghost, button_ghost_icon, button_icon, button_primary_icon,
+        button_primary_if,
+    },
     card::kbd,
     labeled_toggle::labeled_toggle,
     number_stepper::{Stepper, number_stepper},
@@ -2864,19 +2867,16 @@ impl EditorView {
             actions = actions.child(undo_btn).child(redo_btn);
         }
         actions = actions.child(
-            button("editor-pick", "Add clip")
-                .child(icon("plus", theme::FG_SOFT).size(px(14.)))
+            button_icon("editor-pick", "plus", "Add clip")
                 .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))),
         );
         if has_pieces {
-            actions = actions.child(
-                button("editor-close", "Close")
-                    .child(icon("x", theme::FG_SOFT).size(px(14.)))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.confirm_close = true;
-                        cx.notify();
-                    })),
-            );
+            actions = actions.child(button_icon("editor-close", "x", "Close").on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.confirm_close = true;
+                    cx.notify();
+                }),
+            ));
             let export_label = match &self.export {
                 Export::Running { progress, .. } => {
                     format!("Exporting {:.0}%", (progress.fraction() * 100.0).clamp(0.0, 100.0))
@@ -2952,8 +2952,7 @@ impl EditorView {
                 .child(muted("Saved clips will show up here"))
                 .child(
                     div().pt_2().child(
-                        button_primary("editor-empty-add", "Add clip")
-                            .child(icon("plus", theme::PRIMARY_FG).size(px(14.)))
+                        button_primary_icon("editor-empty-add", "plus", "Add clip")
                             .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))),
                     ),
                 );
@@ -3318,25 +3317,28 @@ impl EditorView {
                     .child(format!("{shown_volume}%")),
             );
 
-        let right_tools =
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .justify_end()
-                .gap_2()
-                .child(timecode)
-                .child(volume_ctl)
-                .child(button_ghost("editor-fullscreen", "Fullscreen").child(kbd("F")).on_click(
-                    cx.listener(|this, _, window, cx| this.set_fullscreen(true, window, cx)),
-                ))
-                .children((!self.editing).then(|| {
-                    button_primary("editor-edit", "Edit")
-                        .on_click(cx.listener(|this, _, _, cx| this.start_editing(cx)))
-                }));
+        let right_tools = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_end()
+            .gap_2()
+            .child(timecode)
+            .child(volume_ctl)
+            .child(
+                button_ghost_icon("editor-fullscreen", "fullscreen", "Fullscreen")
+                    .child(kbd("F"))
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.set_fullscreen(true, window, cx)),
+                    ),
+            )
+            .children((!self.editing).then(|| {
+                button_primary_icon("editor-edit", "pen", "Edit")
+                    .on_click(cx.listener(|this, _, _, cx| this.start_editing(cx)))
+            }));
 
         let controls = div()
             .flex_none()
@@ -3628,11 +3630,11 @@ impl EditorView {
                     .gap_2()
                     .child(full_volume_ctl)
                     .child(
-                        button("editor-full-exit", "Exit fullscreen").child(kbd("Esc")).on_click(
-                            cx.listener(|this, _, window, cx| {
+                        button_icon("editor-full-exit", "exit-fullscreen", "Exit fullscreen")
+                            .child(kbd("Esc"))
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.set_fullscreen(false, window, cx)
-                            }),
-                        ),
+                            })),
                     ),
             );
         div()
@@ -3829,9 +3831,8 @@ impl EditorView {
             .child(del_btn)
             .child(div().w(px(1.)).h(px(18.)).bg(rgb(theme::BORDER_SUBTLE)))
             .child(
-                button("tl-add-gap", "Gap")
+                button_icon("tl-add-gap", "plus", "Gap")
                     .aria_label("Add a 2 second black gap")
-                    .child(icon("plus", theme::FG_SOFT).size(px(14.)))
                     .on_click(cx.listener(|this, _, _, cx| this.add_gap(cx))),
             )
             .children(joinable_sel.then(|| {
@@ -5217,7 +5218,7 @@ impl EditorView {
                     .flex_row()
                     .gap_2()
                     .child(
-                        button("piece-left", "Move left")
+                        button_icon("piece-left", "chevron-left", "Move left")
                             .aria_label("Move piece left")
                             .flex_1()
                             .min_w_0()
@@ -5228,7 +5229,7 @@ impl EditorView {
                             .on_click(cx.listener(|this, _, _, cx| this.shift_selected(-1, cx))),
                     )
                     .child(
-                        button("piece-right", "Move right")
+                        button_icon("piece-right", "chevron-right", "Move right")
                             .aria_label("Move piece right")
                             .flex_1()
                             .min_w_0()
@@ -5399,12 +5400,12 @@ impl EditorView {
                             .child("How should this export?"),
                     )
                     .child(
-                        button_primary("choose-save", "Save as a new file").w_full().on_click(
+                        button_primary_icon("choose-save", "save", "Save as a new file").w_full().on_click(
                             cx.listener(|this, _, _, cx| this.choose(FinishChoice::SaveAs, cx)),
                         ),
                     )
                     .child(
-                        button("choose-extract", "Extract pieces, keep editing")
+                        button_icon("choose-extract", "scissors", "Extract pieces, keep editing")
                             .w_full()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.choose(FinishChoice::Extract, cx)
@@ -5547,10 +5548,9 @@ impl EditorView {
                             ))),
                     )
                     .child(
-                        button("editor-show", "Show in folder")
+                        button_icon("editor-show", "folder-open", "Show in folder")
                             .w_full()
                             .text_size(px(theme::TEXT_CAPTION))
-                            .child(icon("folder-open", theme::FG_SOFT).size(px(14.)))
                             .on_click({
                                 let file = files.first().cloned();
                                 cx.listener(move |_, _, _, _| {

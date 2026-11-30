@@ -7,7 +7,7 @@ use gpui::{
 };
 
 use super::components::banner::banner as strip;
-use super::components::button::{button_ghost, button_primary};
+use super::components::button::{button_ghost, button_primary_icon};
 use super::theme;
 use crate::app::ZeroClipApp;
 use crate::update::UpdateState;
@@ -23,7 +23,7 @@ pub fn banner(app: &ZeroClipApp, cx: &mut Context<ZeroClipApp>) -> Option<impl I
                 .flex_row()
                 .gap_2()
                 .child(
-                    button_primary("update-go", "Update")
+                    button_primary_icon("update-go", "download", "Update")
                         .on_click(cx.listener(|app, _, _, cx| app.start_update(cx))),
                 )
                 .child(button_ghost("update-later", "Later").on_click(cx.listener(
@@ -39,7 +39,7 @@ pub fn banner(app: &ZeroClipApp, cx: &mut Context<ZeroClipApp>) -> Option<impl I
         UpdateState::Ready { release, .. } => (
             format!("v{} is ready", release.version),
             div().flex().flex_row().child(
-                button_primary("update-restart", "Restart to update")
+                button_primary_icon("update-restart", "refresh", "Restart to update")
                     .on_click(cx.listener(|app, _, _, cx| app.install_update(cx))),
             ),
         ),

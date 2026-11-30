@@ -20,7 +20,9 @@ use zc_core::settings::{DvrStorage, MicMode};
 use super::art::{ArtCache, ArtRequest, clean_game_stem};
 use super::clip_menu::{more_button, on_right_click};
 use super::clips::{ClipFile, Kind, Thumbs, age, display_name};
-use super::components::button::{button, button_danger, button_ghost, button_hero};
+use super::components::button::{
+    button, button_danger, button_ghost_icon, button_hero_icon, button_icon,
+};
 use super::components::card::{card, kbd};
 use super::components::game_banner::{GameBannerProps, game_banner};
 use super::components::page_bg::page_background;
@@ -398,110 +400,111 @@ impl Render for HomeView {
         let record_button = if app.status.recording {
             button_danger("home-record", "Stop recording")
         } else {
-            button("home-record", "Start recording")
+            button_icon("home-record", "record", "Start recording")
         }
         .on_click(cx.listener(|this, _, _, cx| send(&this.app, cx, Command::ToggleRecording)));
 
-        let hero =
-            div()
-                .flex()
-                .flex_col()
-                .gap_4()
-                .p_5()
-                .rounded(px(theme::RADIUS_LG))
-                .bg(rgb(theme::CARD))
-                .border_1()
-                .border_color(rgb(theme::BORDER))
-                .child(
-                    div().flex().flex_row().flex_wrap().items_center().gap_2().child(
+        let hero = div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .p_5()
+            .rounded(px(theme::RADIUS_LG))
+            .bg(rgb(theme::CARD))
+            .border_1()
+            .border_color(rgb(theme::BORDER))
+            .child(
+                div().flex().flex_row().flex_wrap().items_center().gap_2().child(
+                    div()
+                        .flex_1()
+                        .text_size(px(theme::TEXT_CAPTION))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(theme::MUTED_FG))
+                        .child("Replay buffer"),
+                ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
                         div()
-                            .flex_1()
-                            .text_size(px(theme::TEXT_CAPTION))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(theme::MUTED_FG))
-                            .child("Replay buffer"),
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_baseline()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(36.))
+                                    .line_height(px(40.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .font_features(super::tabular_features())
+                                    .text_color(rgb(theme::FG))
+                                    .child(human_duration(app.status.buffered)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(theme::TEXT_BODY))
+                                    .font_features(super::tabular_features())
+                                    .text_color(rgb(theme::MUTED_FG))
+                                    .child(buffer_subtitle(
+                                        dvr_enabled,
+                                        dvr_storage,
+                                        app.status.buffer_window,
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .h(px(6.))
+                            .w_full()
+                            .rounded_full()
+                            .overflow_hidden()
+                            .bg(rgb(theme::SURFACE_INSET))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER_SUBTLE))
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(fill))
+                                    .rounded_full()
+                                    .bg(rgb(theme::BRAND)),
+                            ),
                     ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .flex_wrap()
-                                .items_baseline()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_size(px(36.))
-                                        .line_height(px(40.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .font_features(super::tabular_features())
-                                        .text_color(rgb(theme::FG))
-                                        .child(human_duration(app.status.buffered)),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(theme::TEXT_BODY))
-                                        .font_features(super::tabular_features())
-                                        .text_color(rgb(theme::MUTED_FG))
-                                        .child(buffer_subtitle(
-                                            dvr_enabled,
-                                            dvr_storage,
-                                            app.status.buffer_window,
-                                        )),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .h(px(6.))
-                                .w_full()
-                                .rounded_full()
-                                .overflow_hidden()
-                                .bg(rgb(theme::SURFACE_INSET))
-                                .border_1()
-                                .border_color(rgb(theme::BORDER_SUBTLE))
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .w(relative(fill))
-                                        .rounded_full()
-                                        .bg(rgb(theme::BRAND)),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .pt_1()
-                        .child(
-                            button_hero("home-save", "Save clip")
-                                .child(kbd(hotkeys.save_clip.to_string()))
-                                .on_click(cx.listener(|this, _, _, cx| {
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .pt_1()
+                    .child(
+                        button_hero_icon("home-save", "save", "Save clip")
+                            .child(kbd(hotkeys.save_clip.to_string()))
+                            .on_click(
+                                cx.listener(|this, _, _, cx| {
                                     send(&this.app, cx, Command::SaveClip)
-                                })),
-                        )
-                        .child(record_button)
-                        .child(button_ghost("home-shot", "Take screenshot").on_click(
-                            cx.listener(|this, _, _, cx| send(&this.app, cx, Command::Screenshot)),
+                                }),
+                            ),
+                    )
+                    .child(record_button)
+                    .child(button_ghost_icon("home-shot", "camera", "Take screenshot").on_click(
+                        cx.listener(|this, _, _, cx| send(&this.app, cx, Command::Screenshot)),
+                    ))
+                    .child(div().flex_1())
+                    .child(
+                        theme::caption(save_window_hint(
+                            dvr_enabled,
+                            app.status.buffer_window,
+                            buffer_window,
                         ))
-                        .child(div().flex_1())
-                        .child(
-                            theme::caption(save_window_hint(
-                                dvr_enabled,
-                                app.status.buffer_window,
-                                buffer_window,
-                            ))
-                            .font_features(super::tabular_features()),
-                        ),
-                );
+                        .font_features(super::tabular_features()),
+                    ),
+            );
 
         // Latest clips: rows of equal tiles, or an empty state that invites the next action.
         let recent_body =
@@ -557,7 +560,7 @@ impl Render for HomeView {
                                     .child("or save the buffer to capture your first clip."),
                             ),
                     )
-                    .child(button("home-empty-save", "Save clip").on_click(
+                    .child(button_icon("home-empty-save", "save", "Save clip").on_click(
                         cx.listener(|this, _, _, cx| send(&this.app, cx, Command::SaveClip)),
                     ))
             } else {
@@ -574,14 +577,14 @@ impl Render for HomeView {
                     .items_center()
                     .gap_2()
                     .child(theme::section_heading("Recent clips").flex_1())
-                    .child(button_ghost("home-all-clips", "View all").on_click(cx.listener(
-                        |this, _, _, cx| {
+                    .child(button_ghost_icon("home-all-clips", "film", "View all").on_click(
+                        cx.listener(|this, _, _, cx| {
                             let _ = this.app.update(cx, |app, cx| {
                                 app.tab = Tab::Clips;
                                 cx.notify();
                             });
-                        },
-                    ))),
+                        }),
+                    )),
             )
             .child(recent_body);
 

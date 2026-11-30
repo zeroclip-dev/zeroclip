@@ -1,4 +1,4 @@
-//! Selectable filter chip with an optional leading icon (cached exe PNG or Lucide SVG) and a
+//! Selectable filter chip with an optional leading icon (cached exe PNG or Reicon SVG) and a
 //! trailing count badge. Keyboard-operable with Tab + Enter/Space.
 
 use std::path::PathBuf;
@@ -17,7 +17,7 @@ use crate::ui::{icons, theme};
 pub enum ChipIcon {
     /// A cached executable icon PNG on disk (from [`exe_icon::find_cached`]).
     Image(PathBuf),
-    /// A Lucide SVG icon name embedded in [`icons`].
+    /// A Reicon SVG icon name embedded in [`icons`].
     Svg(&'static str),
 }
 

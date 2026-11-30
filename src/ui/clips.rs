@@ -17,7 +17,7 @@ use zc_core::Hns;
 use zc_editor::ffmpeg::Ffmpeg;
 
 use super::components::{
-    button::{button, button_ghost, button_primary},
+    button::{button_ghost, button_ghost_icon, button_icon, button_primary_icon},
     exe_icon,
     filter_chip::{ChipIcon, filter_chip},
     segmented::segmented,
@@ -283,7 +283,7 @@ fn group_label(key: &str) -> String {
 }
 
 /// Chooses the leading icon for a game filter chip: folder icon for [`OTHER`], cached exe icon
-/// when present on disk, otherwise the generic Lucide gamepad icon.
+/// when present on disk, otherwise the generic Reicon gamepad icon.
 fn game_chip_icon(game: &str, icons_dir: &Path) -> ChipIcon {
     if game == OTHER {
         ChipIcon::Svg("folder-open")
@@ -966,20 +966,22 @@ impl ClipsView {
         let row_path = file.path.clone();
         let row_nav = screenshot_nav.clone();
         let edit = is_video.then(|| {
-            [("clip-watch", "Watch", true), ("clip-edit", "Edit", false)].map(
-                |(id, label, watch)| {
+            [("clip-watch", "play", "Watch", true), ("clip-edit", "scissors", "Edit", false)].map(
+                |(id, glyph, label, watch)| {
                     let path = file.path.clone();
-                    button_ghost((id, idx), label).on_click(cx.listener(move |this, _, _, cx| {
-                        let path = path.clone();
-                        this.selected = Some(path.clone());
-                        let _ = this.app.update(cx, |app, cx| {
-                            if watch {
-                                app.play_clip(path, cx);
-                            } else {
-                                app.open_in_editor(path, false, cx);
-                            }
-                        });
-                    }))
+                    button_ghost_icon((id, idx), glyph, label).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            let path = path.clone();
+                            this.selected = Some(path.clone());
+                            let _ = this.app.update(cx, |app, cx| {
+                                if watch {
+                                    app.play_clip(path, cx);
+                                } else {
+                                    app.open_in_editor(path, false, cx);
+                                }
+                            });
+                        },
+                    ))
                 },
             )
         });
@@ -988,7 +990,7 @@ impl ClipsView {
             let path_key = file.path.clone();
             let nav_click = screenshot_nav.clone();
             let nav_key = screenshot_nav;
-            button_ghost(("clip-view", idx), "View")
+            button_ghost_icon(("clip-view", idx), "image", "View")
                 .aria_label(format!("View {title}"))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.selected = Some(path.clone());
@@ -1013,7 +1015,7 @@ impl ClipsView {
         });
         let rename = {
             let path = file.path.clone();
-            button_ghost(("clip-rename-open", idx), "Rename").on_click(
+            button_ghost_icon(("clip-rename-open", idx), "pen", "Rename").on_click(
                 cx.listener(move |this, _, window, cx| this.begin_rename(path.clone(), window, cx)),
             )
         };
@@ -1313,34 +1315,42 @@ impl Render for ClipsView {
                     .flex_row()
                     .items_center()
                     .gap_1()
-                    .child(button_ghost("clips-refresh", "Refresh").h(px(28.)).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            let _ = this.app.update(cx, |app, _| app.clips.invalidate());
-                            cx.notify();
-                        }),
-                    ))
-                    .child(button_ghost("clips-change", "Change folder").h(px(28.)).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            let _ = this.app.update(cx, |app, cx| {
-                                app.choose_output_dir(cx);
+                    .child(
+                        button_ghost_icon("clips-refresh", "refresh", "Refresh")
+                            .h(px(28.))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let _ = this.app.update(cx, |app, _| app.clips.invalidate());
                                 cx.notify();
-                            });
-                        }),
-                    ))
-                    .child(button_ghost("clips-open", "Open folder").h(px(28.)).on_click({
-                        let dir = dir.clone();
-                        cx.listener(move |this, _, _, cx| {
-                            if let Err(e) = open_folder(&dir) {
+                            })),
+                    )
+                    .child(
+                        button_ghost_icon("clips-change", "folder", "Change folder")
+                            .h(px(28.))
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 let _ = this.app.update(cx, |app, cx| {
-                                    app.notify(
-                                        NoticeLevel::Error,
-                                        format!("Couldn't open {}: {e}", dir.display()),
-                                    );
+                                    app.choose_output_dir(cx);
                                     cx.notify();
                                 });
-                            }
-                        })
-                    })),
+                            })),
+                    )
+                    .child(
+                        button_ghost_icon("clips-open", "folder-open", "Open folder")
+                            .h(px(28.))
+                            .on_click({
+                                let dir = dir.clone();
+                                cx.listener(move |this, _, _, cx| {
+                                    if let Err(e) = open_folder(&dir) {
+                                        let _ = this.app.update(cx, |app, cx| {
+                                            app.notify(
+                                                NoticeLevel::Error,
+                                                format!("Couldn't open {}: {e}", dir.display()),
+                                            );
+                                            cx.notify();
+                                        });
+                                    }
+                                })
+                            }),
+                    ),
             );
 
         // Compute responsive card width so cards fit cleanly at 760x500 and wide monitors alike.
@@ -1357,8 +1367,8 @@ impl Render for ClipsView {
                     .items_center()
                     .gap_2()
                     .pt_1()
-                    .child(button("clips-empty-open", "Open folder").on_click(cx.listener(
-                        move |this, _, _, cx| {
+                    .child(button_icon("clips-empty-open", "folder-open", "Open folder").on_click(
+                        cx.listener(move |this, _, _, cx| {
                             if let Err(e) = open_folder(&open_dir) {
                                 let _ = this.app.update(cx, |app, cx| {
                                     app.notify(
@@ -1368,16 +1378,17 @@ impl Render for ClipsView {
                                     cx.notify();
                                 });
                             }
-                        },
-                    )))
-                    .child(button_ghost("clips-empty-change", "Change folder").on_click(
-                        cx.listener(|this, _, _, cx| {
-                            let _ = this.app.update(cx, |app, cx| {
-                                app.choose_output_dir(cx);
-                                cx.notify();
-                            });
                         }),
-                    )),
+                    ))
+                    .child(
+                        button_ghost_icon("clips-empty-change", "folder", "Change folder")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let _ = this.app.update(cx, |app, cx| {
+                                    app.choose_output_dir(cx);
+                                    cx.notify();
+                                });
+                            })),
+                    ),
             )
         } else if shown.is_empty() {
             let trimmed = self.query.trim();
@@ -1389,14 +1400,16 @@ impl Render for ClipsView {
             empty_state(
                 "No matching clips",
                 detail,
-                div().pt_1().child(button("clips-clear-filters", "Clear filters").on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.query.clear();
-                        this.kind = Kind::All;
-                        this.game = None;
-                        cx.notify();
-                    }),
-                )),
+                div().pt_1().child(
+                    button_icon("clips-clear-filters", "x", "Clear filters").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.query.clear();
+                            this.kind = Kind::All;
+                            this.game = None;
+                            cx.notify();
+                        },
+                    )),
+                ),
             )
         } else {
             let mut global_idx: usize = 0;
@@ -1532,7 +1545,7 @@ impl Render for ClipsView {
                                 .child(ext),
                         )
                         .child(
-                            button_primary("clip-rename-save", "Save name")
+                            button_primary_icon("clip-rename-save", "check", "Save name")
                                 .on_click(cx.listener(|this, _, _, cx| this.commit_rename(cx))),
                         )
                         .child(button_ghost("clip-rename-cancel", "Cancel").on_click(cx.listener(

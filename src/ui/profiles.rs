@@ -24,7 +24,9 @@ use zc_core::game_name::clean_exe_name;
 use zc_core::profile::{GameProfile, ProfileSet, clamp_window, exe_name};
 use zc_core::settings::{AppTrack, AutoClipSettings, DvrStorage, MAX_APP_TRACKS};
 
-use super::components::button::{button, button_danger, button_ghost, button_primary};
+use super::components::button::{
+    button_danger, button_ghost, button_ghost_icon, button_icon, button_primary_icon,
+};
 use super::components::exe_icon;
 use super::components::open_apps::{
     has_live_track, live_tracks, same_exe, set_audio_track, set_game_profile, track_slot_free,
@@ -781,7 +783,12 @@ fn link_button(id: impl Into<gpui::ElementId>, label: &'static str) -> gpui::Sta
         .child(label)
 }
 
-fn page_tab(id: &'static str, label: &'static str, active: bool) -> gpui::Stateful<gpui::Div> {
+fn page_tab(
+    id: &'static str,
+    glyph: &'static str,
+    label: &'static str,
+    active: bool,
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .tab_stop(true)
@@ -793,6 +800,7 @@ fn page_tab(id: &'static str, label: &'static str, active: bool) -> gpui::Statef
         .h(px(36.))
         .flex()
         .items_center()
+        .gap_2()
         .border_b_2()
         .border_color(if active { rgb(theme::BRAND).into() } else { transparent_black() })
         .text_size(px(theme::TEXT_BODY))
@@ -800,6 +808,7 @@ fn page_tab(id: &'static str, label: &'static str, active: bool) -> gpui::Statef
         .text_color(rgb(if active { theme::FG } else { theme::MUTED_FG }))
         .cursor_pointer()
         .hover(|s| s.text_color(rgb(theme::FG)))
+        .child(super::icons::icon(glyph, theme::MUTED_FG).size(px(14.)))
         .child(label)
 }
 
@@ -985,12 +994,12 @@ impl Render for ProfilesView {
             .border_b_1()
             .border_color(rgb(theme::BORDER_SUBTLE))
             .child(on_activate_key(
-                page_tab("tab-games", "Games", self.tab == Tab::Games)
+                page_tab("tab-games", "gamepad-2", "Games", self.tab == Tab::Games)
                     .on_click(cx.listener(|this, _, _, cx| this.set_tab(Tab::Games, cx))),
                 cx.listener(|this, _, _, cx| this.set_tab(Tab::Games, cx)),
             ))
             .child(on_activate_key(
-                page_tab("tab-tracks", "Extra audio tracks", self.tab == Tab::Tracks)
+                page_tab("tab-tracks", "headphones", "Extra audio tracks", self.tab == Tab::Tracks)
                     .on_click(cx.listener(|this, _, _, cx| this.set_tab(Tab::Tracks, cx))),
                 cx.listener(|this, _, _, cx| this.set_tab(Tab::Tracks, cx)),
             ));
@@ -1122,11 +1131,12 @@ impl ProfilesView {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let add = on_activate_key(
-            button_primary("add-game", "+ Add game").w_full().aria_label("Add a game").on_click(
-                cx.listener(|this, _, window, cx| {
+            button_primary_icon("add-game", "plus", "Add game")
+                .w_full()
+                .aria_label("Add a game")
+                .on_click(cx.listener(|this, _, window, cx| {
                     this.toggle_picker(Picker::Game, window, cx);
-                }),
-            ),
+                })),
             cx.listener(|this, _, window, cx| this.toggle_picker(Picker::Game, window, cx)),
         );
         let search = text_field(
@@ -1285,7 +1295,7 @@ impl ProfilesView {
 
         let back = with_back.then(|| {
             on_activate_key(
-                button_ghost("back-to-list", "\u{2039} All games")
+                button_ghost_icon("back-to-list", "chevron-left", "All games")
                     .aria_label("Back to all games")
                     .self_start()
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1616,7 +1626,7 @@ impl ProfilesView {
                         "Needs a one-time setup. ZeroClip adds one config file to CS2.",
                     ))
                     .child(on_activate_key(
-                        button("cs2-setup", "Set up")
+                        button_icon("cs2-setup", "settings", "Set up")
                             .on_click(cx.listener(|this, _, _, cx| this.set_up_cs2(cx))),
                         cx.listener(|this, _: &(), _, cx| this.set_up_cs2(cx)),
                     )),
@@ -1799,12 +1809,14 @@ impl ProfilesView {
                         .px(px(10.))
                         .flex()
                         .items_center()
+                        .gap_2()
                         .rounded(px(theme::RADIUS_MD))
                         .text_size(px(theme::TEXT_BODY))
                         .text_color(rgb(theme::DANGER))
                         .cursor_pointer()
                         .hover(|s| s.bg(rgb(theme::DANGER_SOFT)))
                         .active(|s| s.opacity(0.82))
+                        .child(super::icons::icon("trash-2", theme::DANGER).size(px(14.)))
                         .child(div().truncate().child(format!("Remove {name}")))
                         .on_click(cx.listener(|this, _, window, cx| this.begin_remove(window, cx))),
                     cx.listener(|this, _, window, cx| this.begin_remove(window, cx)),
@@ -2042,7 +2054,7 @@ impl ProfilesView {
             .flex_col()
             .gap_2()
             .child(on_activate_key(
-                button("browse-exe", "Browse for .exe\u{2026}")
+                button_icon("browse-exe", "folder-open", "Browse for .exe\u{2026}")
                     .w_full()
                     .on_click(cx.listener(|this, _, _, cx| this.browse_for_exe(cx))),
                 cx.listener(|this, _, _, cx| this.browse_for_exe(cx)),
@@ -2061,7 +2073,7 @@ impl ProfilesView {
                     }))
                     .child(div().flex_1().min_w_0().child(field))
                     .child(on_activate_key(
-                        button("manual-add", "Add")
+                        button_icon("manual-add", "plus", "Add")
                             .on_click(cx.listener(move |this, _, _, cx| submit(this, cx))),
                         cx.listener(move |this, _, _, cx| submit(this, cx)),
                     )),
@@ -2170,10 +2182,13 @@ impl ProfilesView {
             .collect();
 
         let add = if full {
-            button("add-track", "+ Add app track").opacity(0.45).cursor_default().tab_stop(false)
+            button_icon("add-track", "plus", "Add app track")
+                .opacity(0.45)
+                .cursor_default()
+                .tab_stop(false)
         } else {
             on_activate_key(
-                button("add-track", "+ Add app track").on_click(cx.listener(
+                button_icon("add-track", "plus", "Add app track").on_click(cx.listener(
                     |this, _, window, cx| {
                         this.toggle_picker(Picker::Track, window, cx);
                     },

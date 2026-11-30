@@ -11,7 +11,7 @@ use zc_core::focus_prompt::is_shell_or_overlay;
 use zc_core::game_exit::ExitChoice;
 
 use super::components::banner::banner as strip;
-use super::components::button::{button, button_ghost, button_primary};
+use super::components::button::{button_ghost, button_icon, button_primary_icon};
 use super::{human_duration, icons, theme};
 use crate::app::ZeroClipApp;
 
@@ -87,12 +87,12 @@ pub fn game_closed_banner(
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .child(button_primary("gc-save", "Save clip").on_click(cx.listener(
-                        |app, _, _, cx| {
+                    .child(button_primary_icon("gc-save", "save", "Save clip").on_click(
+                        cx.listener(|app, _, _, cx| {
                             app.answer_game_closed(ExitChoice::Save);
                             cx.notify();
-                        },
-                    )))
+                        }),
+                    ))
                     .child(button_ghost("gc-discard", "Discard").on_click(cx.listener(
                         |app, _, _, cx| {
                             app.answer_game_closed(ExitChoice::Discard);
@@ -160,18 +160,24 @@ pub fn banner(app: &ZeroClipApp, cx: &mut Context<ZeroClipApp>) -> Option<impl I
                     .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .child(button_primary("fp-keep", format!("Keep {}", prompt.current)).on_click(
-                        cx.listener(|app, _, _, cx| {
-                            app.answer_focus_prompt(FocusChoice::Keep);
-                            cx.notify();
-                        }),
-                    ))
-                    .child(button("fp-switch", format!("Switch to {}", prompt.candidate)).on_click(
-                        cx.listener(|app, _, _, cx| {
+                    .child(
+                        button_primary_icon("fp-keep", "check", format!("Keep {}", prompt.current))
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                app.answer_focus_prompt(FocusChoice::Keep);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        button_icon(
+                            "fp-switch",
+                            "gamepad-2",
+                            format!("Switch to {}", prompt.candidate),
+                        )
+                        .on_click(cx.listener(|app, _, _, cx| {
                             app.answer_focus_prompt(FocusChoice::Switch);
                             cx.notify();
-                        }),
-                    ))
+                        })),
+                    )
                     .child(button_ghost("fp-desktop", "Clip desktop").on_click(cx.listener(
                         |app, _, _, cx| {
                             // The tracked game stays as it is; only the capture mode changes.

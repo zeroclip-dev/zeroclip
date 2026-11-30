@@ -11,7 +11,7 @@ use gpui::{
 use zc_core::Hns;
 
 use super::components::banner::banner as strip;
-use super::components::button::{button_danger, button_ghost, button_primary};
+use super::components::button::{button_danger, button_ghost, button_primary_icon};
 use super::{human_duration, icons, theme};
 use crate::app::{Notice, NoticeLevel, ZeroClipApp};
 
@@ -123,7 +123,7 @@ pub fn banner(app: &ZeroClipApp, cx: &mut Context<ZeroClipApp>) -> Option<impl I
                     .items_center()
                     .gap_2()
                     .child(
-                        button_primary("rescue-keep", "Keep clip")
+                        button_primary_icon("rescue-keep", "check", "Keep clip")
                             .on_click(answer(RescueChoice::Keep)),
                     )
                     .child(

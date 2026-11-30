@@ -1,17 +1,24 @@
 //! Buttons in consistent 32 px height (36 px for `button_hero`) and 8 px radius: `button`
 //! (secondary outline, the default), `button_primary`, `button_hero`, `button_ghost`, and
-//! `button_danger`. Add `.on_click(cx.listener(..))` at the call site.
+//! `button_danger`. Add `.on_click(cx.listener(..))` at the call site. `button_icon`,
+//! `button_primary_icon` and `button_ghost_icon` put a 14 px icon before the label.
 
 use gpui::{
     ElementId, FontWeight, InteractiveElement, ParentElement, Role, SharedString,
     StatefulInteractiveElement, Styled, div, px, rgb, transparent_black,
 };
 
-use crate::ui::theme;
+use crate::ui::{icons, theme};
 
-fn base(id: impl Into<ElementId>, label: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
+/// The shared shell. `icon` is a (name, colour) pair drawn before the label, since GPUI paints an
+/// SVG in its own colour, not the button's.
+fn base_with(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    icon: Option<(&'static str, u32)>,
+) -> gpui::Stateful<gpui::Div> {
     let label = label.into();
-    div()
+    let shell = div()
         .id(id)
         // Keyboard: reachable with Tab, ringed when focused that way; screen readers: a button.
         .tab_stop(true)
@@ -30,8 +37,16 @@ fn base(id: impl Into<ElementId>, label: impl Into<SharedString>) -> gpui::State
         .rounded(px(theme::RADIUS_MD))
         .text_size(px(theme::TEXT_BODY))
         .font_weight(FontWeight::MEDIUM)
-        .cursor_pointer()
-        .child(label)
+        .cursor_pointer();
+    let shell = match icon {
+        Some((name, color)) => shell.child(icons::icon(name, color).size(px(14.))),
+        None => shell,
+    };
+    shell.child(label)
+}
+
+fn base(id: impl Into<ElementId>, label: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
+    base_with(id, label, None)
 }
 
 /// Secondary / outline: lifted surface with a crisp 1 px border and clear hover/press states.
@@ -39,8 +54,20 @@ pub fn button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
 ) -> gpui::Stateful<gpui::Div> {
-    base(id, label)
-        .bg(rgb(theme::SURFACE_RAISED))
+    secondary(base(id, label))
+}
+
+/// [`button`] with a leading icon.
+pub fn button_icon(
+    id: impl Into<ElementId>,
+    icon: &'static str,
+    label: impl Into<SharedString>,
+) -> gpui::Stateful<gpui::Div> {
+    secondary(base_with(id, label, Some((icon, theme::FG))))
+}
+
+fn secondary(b: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div> {
+    b.bg(rgb(theme::SURFACE_RAISED))
         .border_color(rgb(theme::INPUT))
         .text_color(rgb(theme::FG))
         .hover(|s| s.bg(rgb(theme::ACCENT)).border_color(rgb(theme::BORDER_STRONG)))
@@ -52,8 +79,20 @@ pub fn button_primary(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
 ) -> gpui::Stateful<gpui::Div> {
-    base(id, label)
-        .bg(rgb(theme::PRIMARY))
+    primary(base(id, label))
+}
+
+/// [`button_primary`] with a leading icon.
+pub fn button_primary_icon(
+    id: impl Into<ElementId>,
+    icon: &'static str,
+    label: impl Into<SharedString>,
+) -> gpui::Stateful<gpui::Div> {
+    primary(base_with(id, label, Some((icon, theme::PRIMARY_FG))))
+}
+
+fn primary(b: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div> {
+    b.bg(rgb(theme::PRIMARY))
         .text_color(rgb(theme::PRIMARY_FG))
         .font_weight(FontWeight::SEMIBOLD)
         .hover(|s| s.bg(rgb(theme::PRIMARY_HOVER)))
@@ -68,13 +107,37 @@ pub fn button_hero(
     button_primary(id, label).h(px(theme::CONTROL_H_LG)).px_4().text_size(px(theme::TEXT_HEADING))
 }
 
+/// [`button_hero`] with a leading icon.
+pub fn button_hero_icon(
+    id: impl Into<ElementId>,
+    icon: &'static str,
+    label: impl Into<SharedString>,
+) -> gpui::Stateful<gpui::Div> {
+    button_primary_icon(id, icon, label)
+        .h(px(theme::CONTROL_H_LG))
+        .px_4()
+        .text_size(px(theme::TEXT_HEADING))
+}
+
 /// Quiet action: no border or fill until hovered.
 pub fn button_ghost(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
 ) -> gpui::Stateful<gpui::Div> {
-    base(id, label)
-        .text_color(rgb(theme::FG_SOFT))
+    ghost(base(id, label))
+}
+
+/// [`button_ghost`] with a leading icon.
+pub fn button_ghost_icon(
+    id: impl Into<ElementId>,
+    icon: &'static str,
+    label: impl Into<SharedString>,
+) -> gpui::Stateful<gpui::Div> {
+    ghost(base_with(id, label, Some((icon, theme::FG_SOFT))))
+}
+
+fn ghost(b: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div> {
+    b.text_color(rgb(theme::FG_SOFT))
         .hover(|s| s.bg(rgb(theme::ACCENT)).text_color(rgb(theme::FG)))
         .active(|s| s.bg(rgb(theme::SURFACE_ACTIVE)).text_color(rgb(theme::FG)))
 }

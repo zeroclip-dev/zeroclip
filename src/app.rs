@@ -35,7 +35,7 @@ pub enum Tab {
 impl Tab {
     pub const ALL: [Tab; 5] = [Tab::Home, Tab::Clips, Tab::Profiles, Tab::Editor, Tab::Settings];
 
-    /// The Lucide icon for this tab's top-bar button.
+    /// The Reicon icon for this tab's top-bar button.
     pub fn icon(self) -> &'static str {
         match self {
             Tab::Home => "house",
