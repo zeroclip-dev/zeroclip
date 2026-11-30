@@ -21,6 +21,8 @@ pub struct AppPaths {
     pub logs_dir: PathBuf,
     /// Program icons, as PNGs, for the game list.
     pub icons_dir: PathBuf,
+    /// Game titles found for executables, so each is looked up once.
+    pub game_names_file: PathBuf,
     /// The metadata database (waveform cache).
     pub db_file: PathBuf,
     /// Where recordings go unless the settings say otherwise.
@@ -39,6 +41,7 @@ impl AppPaths {
             settings_file: project.config_dir().join("settings.toml"),
             logs_dir: project.data_local_dir().join("logs"),
             icons_dir: project.data_local_dir().join("icons"),
+            game_names_file: project.data_local_dir().join("game_names.json"),
             db_file: project.data_local_dir().join("zeroclip.db"),
             default_output_dir: videos.join("ZeroClip"),
         })
