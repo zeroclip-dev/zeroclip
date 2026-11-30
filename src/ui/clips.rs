@@ -76,15 +76,6 @@ impl ClipList {
         }
     }
 
-    /// Video files (mp4, mkv): name and path, newest first. For the Editor's picker.
-    pub fn videos(&self) -> Vec<(String, PathBuf)> {
-        self.files
-            .iter()
-            .filter(|f| Kind::Videos.accepts(&f.name))
-            .map(|f| (f.name.clone(), f.path.clone()))
-            .collect()
-    }
-
     /// The newest `n` videos.
     pub fn recent_videos(&self, n: usize) -> impl Iterator<Item = &ClipFile> {
         self.files.iter().filter(|f| Kind::Videos.accepts(&f.name)).take(n)
@@ -621,6 +612,102 @@ fn brand_ring_shadow() -> Vec<BoxShadow> {
     }]
 }
 
+/// The clip card chrome shared by the Clips grid and the Editor's clip picker: picture on top,
+/// title and a quiet size and age line below, an optional trailing control (the "..." menu).
+/// `media` is the picture (with its own click target); the caller adds the click or key handlers.
+pub fn clip_card(
+    id: impl Into<gpui::ElementId>,
+    card_w: f32,
+    selected: bool,
+    title: String,
+    meta: String,
+    media: impl IntoElement,
+    trailing: Option<impl IntoElement>,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .tab_stop(true)
+        .role(Role::Button)
+        .aria_label(title.clone())
+        .aria_selected(selected)
+        .w(px(card_w))
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_2()
+        .rounded(px(theme::RADIUS))
+        .border_1()
+        .focus_visible(|s| s.border_color(rgb(theme::RING)))
+        .when(selected, |d| {
+            d.bg(rgb(theme::SURFACE_RAISED))
+                .border_color(rgb(theme::BRAND))
+                .shadow(brand_ring_shadow())
+                .hover(|s| s.bg(rgb(theme::ACCENT)))
+                .active(|s| s.bg(rgb(theme::SURFACE_ACTIVE)))
+        })
+        .when(!selected, |d| {
+            d.bg(rgb(theme::CARD))
+                .border_color(rgb(theme::BORDER))
+                .hover(|s| s.bg(rgb(theme::SURFACE_RAISED)).border_color(rgb(theme::BORDER_STRONG)))
+                .active(|s| s.bg(rgb(theme::ACCENT)))
+        })
+        .child(media)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px_1()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(theme::TEXT_BODY))
+                                .line_height(px(18.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme::FG))
+                                .truncate()
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme::TEXT_MICRO))
+                                .line_height(px(15.))
+                                .font_features(super::tabular_features())
+                                .text_color(rgb(theme::MUTED_FG))
+                                .truncate()
+                                .child(meta),
+                        ),
+                )
+                .children(trailing),
+        )
+}
+
+/// Width of each card when a grid of `avail_w` px is split into as many columns as fit. The cards
+/// share the whole width: nothing is left over for an empty strip.
+pub fn grid_card_width(avail_w: f32) -> f32 {
+    let avail_w = avail_w.max(320.0);
+    let cols = (((avail_w + CARD_GAP) / (CARD_MIN_W + CARD_GAP)) as usize).clamp(2, 5);
+    // The hair off keeps float rounding from wrapping the last card of a row.
+    (avail_w - CARD_GAP * (cols - 1) as f32) / cols as f32 - 0.01
+}
+
+/// The 16:9 picture of a card `card_w` wide, for [`clip_card`].
+pub fn card_picture(thumb: Option<PathBuf>, card_w: f32) -> gpui::Div {
+    let pic_w = (card_w - CARD_CHROME).max(120.0);
+    thumb_box(thumb, pic_w, (pic_w * 9.0 / 16.0).floor())
+}
+
+/// Gap between grid cards, for callers that lay the cards out themselves.
+pub const GRID_GAP: f32 = CARD_GAP;
+
 fn group_heading(title: &str, count: usize, first: bool) -> gpui::Div {
     div()
         .flex()
@@ -832,37 +919,8 @@ impl ClipsView {
 
         let more = super::clip_menu::more_button(("clip-more", idx), &self.app, &file.path, 28.);
 
-        let card = div()
-            .id(("clip-card", idx))
+        let card = clip_card(("clip-card", idx), card_w, selected, title, meta, media, Some(more))
             .group(group_name)
-            .tab_stop(true)
-            .role(Role::Button)
-            .aria_label(title.clone())
-            .aria_selected(selected)
-            .w(px(card_w))
-            .flex_none()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_2()
-            .rounded(px(theme::RADIUS))
-            .border_1()
-            .focus_visible(|s| s.border_color(rgb(theme::RING)))
-            .when(selected, |d| {
-                d.bg(rgb(theme::SURFACE_RAISED))
-                    .border_color(rgb(theme::BRAND))
-                    .shadow(brand_ring_shadow())
-                    .hover(|s| s.bg(rgb(theme::ACCENT)))
-                    .active(|s| s.bg(rgb(theme::SURFACE_ACTIVE)))
-            })
-            .when(!selected, |d| {
-                d.bg(rgb(theme::CARD))
-                    .border_color(rgb(theme::BORDER))
-                    .hover(|s| {
-                        s.bg(rgb(theme::SURFACE_RAISED)).border_color(rgb(theme::BORDER_STRONG))
-                    })
-                    .active(|s| s.bg(rgb(theme::ACCENT)))
-            })
             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
                 let k = &ev.keystroke;
                 if k.key == "f2"
@@ -885,43 +943,7 @@ impl ClipsView {
                         let _ = this.app.update(cx, |app, cx| app.view_screenshot(list, idx, cx));
                     }
                 }
-            }))
-            .child(media)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .px_1()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .text_size(px(theme::TEXT_BODY))
-                                    .line_height(px(18.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(theme::FG))
-                                    .truncate()
-                                    .child(title),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(theme::TEXT_MICRO))
-                                    .line_height(px(15.))
-                                    .font_features(super::tabular_features())
-                                    .text_color(rgb(theme::MUTED_FG))
-                                    .truncate()
-                                    .child(meta),
-                            ),
-                    )
-                    .child(more),
-            );
+            }));
 
         self.drag_source(card, &file.path, cx)
     }
@@ -1318,11 +1340,7 @@ impl Render for ClipsView {
             );
 
         // Compute responsive card width so cards fit cleanly at 760x500 and wide monitors alike.
-        let avail_w = (f32::from(window.viewport_size().width) - 2.0 * PAGE_PAD).max(320.0);
-        let cols = (((avail_w + CARD_GAP) / (CARD_MIN_W + CARD_GAP)) as usize).clamp(2, 5);
-        // Not floored: the cards share the whole width. The hair off keeps float rounding from
-        // wrapping the last card of a row.
-        let card_w = (avail_w - CARD_GAP * (cols - 1) as f32) / cols as f32 - 0.01;
+        let card_w = grid_card_width(f32::from(window.viewport_size().width) - 2.0 * PAGE_PAD);
 
         let body = if clips.files.is_empty() {
             let open_dir = dir.clone();

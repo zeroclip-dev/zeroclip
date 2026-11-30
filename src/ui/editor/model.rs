@@ -332,9 +332,11 @@ pub fn column_peaks(peaks: &[f32], span: (Hns, Hns), a: Hns, b: Hns, columns: us
         .collect()
 }
 
-/// "12.7 s".
+/// The editor's one time format, `m:ss.s` ("0:44.4"). Whole tenths, cut not rounded, so a label
+/// never reads ahead of the playhead.
 pub fn secs_label(t: Hns) -> String {
-    format!("{:.1} s", t.as_secs_f64())
+    let tenths = t.ticks().max(0) / 1_000_000;
+    format!("{}:{:02}.{}", tenths / 600, tenths / 10 % 60, tenths % 10)
 }
 
 /// The loudest and quietest level a volume line may take, in decibels. The bottom is silence.
@@ -1154,6 +1156,14 @@ pub fn scratch_name(output: &Path, tag: &str) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn times_read_as_minutes_seconds_tenths() {
+        assert_eq!(secs_label(Hns::ZERO), "0:00.0");
+        assert_eq!(secs_label(Hns::from_millis(44_400)), "0:44.4");
+        assert_eq!(secs_label(Hns::from_millis(61_950)), "1:01.9");
+        assert_eq!(secs_label(Hns(-5)), "0:00.0");
+    }
+
     use super::*;
 
     fn secs(s: i64) -> Hns {
