@@ -28,6 +28,7 @@
 //! `#[ignore = "spec: …"]`. Run `cargo test -p zc-core -- --ignored` to see what is
 //! left; see `CONTRIBUTING.md` for the workflow.
 
+pub mod auto_clip;
 pub mod backoff;
 pub mod bookmarks;
 pub mod control;

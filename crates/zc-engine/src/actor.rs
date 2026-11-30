@@ -12,6 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use time::OffsetDateTime;
 use time::macros::format_description;
 
+use zc_core::auto_clip;
 use zc_core::control::{Command, EngineEvent, EngineStatus, FocusChoice, MicState};
 use zc_core::dvr::{DvrClip, DvrConfig, DvrError};
 use zc_core::focus_prompt::{
@@ -33,6 +34,7 @@ use zc_core::watchdog::{HealthEvent, Watchdog, WatchdogAction, WatchdogConfig, W
 use zc_core::{Codec, Hns};
 use zc_mux::pacing::{DriveKind, WritePacer};
 
+use crate::auto_feed::{Feeds, Sink};
 use crate::disk_dvr::{self, DiskRing, Persister, STAGING_BYTES};
 use crate::output::{self, OutputConfig};
 use crate::recorder::{Copied, Recorder, RecorderStats};
@@ -195,6 +197,8 @@ impl Engine {
             pause_grace: PauseGrace::default(),
             exit_prompt: None,
             exit_saving: false,
+            feeds: Feeds::default(),
+            auto_pending: None,
         };
         let thread =
             thread::Builder::new().name("zc-engine".into()).spawn(move || actor.run(&rx))?;
@@ -375,6 +379,10 @@ struct Actor {
     exit_prompt: Option<ExitPrompt>,
     /// The answer was Save and the clip is being written; its end clears the buffer.
     exit_saving: bool,
+    /// The sources that watch games for auto clip events.
+    feeds: Feeds,
+    /// The auto clip waiting for its footage after the event, if any.
+    auto_pending: Option<AutoPending>,
 }
 
 /// How long capture stays alive after focus leaves the tracked game before tearing down the
@@ -465,9 +473,48 @@ struct WaitingRescue {
 #[derive(Debug)]
 enum Dump {
     /// A clip: the user's save, or the watchdog's flush (`Actor::flushing` tells them apart).
-    Clip { game: Option<String> },
+    Clip { game: Option<String>, auto: Option<String> },
     /// The tracked game died: its window, rescued to a `recovery-*.tmp` file.
     Rescue { game: String, exit_code: u32 },
+}
+
+/// An auto clip waiting for the footage after its event, all in the DVR's own time. Events that
+/// come close together join it instead of starting another.
+struct AutoPending {
+    /// The most notable event so far, which names the clip.
+    event: String,
+    /// Where the clip starts: `before` the first event.
+    start: Hns,
+    /// Where the clip ends: `after` the last event.
+    end: Hns,
+    /// When the latest event happened.
+    last: Hns,
+    /// When the footage up to `end` exists, on the wall clock.
+    due: Instant,
+}
+
+impl AutoPending {
+    /// Joins an event that happened at `at` if it is within `window` of the last one: the clip
+    /// grows to cover it, and is named for the more notable of the two. Returns whether it joined.
+    fn join(&mut self, event: String, at: Hns, before: Hns, after: Hns, window: Hns) -> bool {
+        let gap = if at > self.last { at - self.last } else { self.last - at };
+        if gap > window {
+            return false;
+        }
+        self.last = self.last.max(at);
+        self.start = self.start.min(at.saturating_sub(before));
+        self.end = self.end.max(at + after);
+        if auto_clip::more_notable(&self.event, &event) != self.event {
+            self.event = event;
+        }
+        true
+    }
+}
+
+/// How long until the footage up to `end` exists, when the buffer holds footage up to
+/// `buffered_to`. Nothing for a time that is already buffered.
+fn wait_for(end: Hns, buffered_to: Hns) -> Duration {
+    end.saturating_sub(buffered_to).to_duration().unwrap_or_default()
 }
 
 /// The game window capture follows, and its exe file name.
@@ -833,6 +880,7 @@ impl Actor {
         // Before the sources start: pinning holds the recorder lock while Windows commits the
         // whole buffer, which would stall the encoder and audio threads if they were running.
         self.page_lock_dvr();
+        self.sync_auto_feeds();
         self.start_sources();
         self.publish_status();
         let mut next_tick = Instant::now() + STATUS_INTERVAL;
@@ -848,6 +896,9 @@ impl Actor {
             if self.pause_grace.poll(now) {
                 self.on_pause_grace_elapsed();
             }
+            if self.auto_pending.as_ref().is_some_and(|p| now >= p.due) {
+                self.finish_auto_clip(now);
+            }
             // An unanswered game-closed question gives up. Not while its save is being written.
             if !self.exit_saving && self.exit_prompt.as_ref().is_some_and(|p| now >= p.due()) {
                 self.step_exit(None);
@@ -860,6 +911,9 @@ impl Actor {
             }
             if let Some(due) = self.pause_grace.due() {
                 wake = wake.min(due);
+            }
+            if let Some(pending) = &self.auto_pending {
+                wake = wake.min(pending.due);
             }
             if let (false, Some(prompt)) = (self.exit_saving, self.exit_prompt.as_ref()) {
                 wake = wake.min(prompt.due());
@@ -1859,6 +1913,9 @@ impl Actor {
             Command::SaveClip => {
                 self.save_clip();
             }
+            Command::AutoClip { label, at, before, after } => {
+                self.on_auto_clip(label, at, before, after)
+            }
             Command::FocusChoice(choice) => self.on_focus_choice(choice),
             Command::GameClosedChoice(choice) => self.on_exit_choice(choice),
             Command::SetHotkeysSuspended(suspended) => {
@@ -1887,6 +1944,7 @@ impl Actor {
                 let audio_restart = audio_restart_needed(&self.settings.audio, &settings.audio);
                 let dvr_toggled = self.settings.dvr.enabled != settings.dvr.enabled;
                 self.settings = *settings;
+                self.sync_auto_feeds();
                 if dvr_toggled {
                     self.toggle_dvr();
                 }
@@ -2165,29 +2223,96 @@ impl Actor {
             return false;
         };
         self.emit(EngineEvent::ClipSaving);
-        self.spawn_clip("clip", self.status.buffer_window, video)
+        self.spawn_clip("clip".into(), self.status.buffer_window, video, None, None)
+    }
+
+    /// Starts the auto clip an event asks for, or joins the event to the one already waiting. The
+    /// event happened at `at` in the DVR's time, or just now. The clip is cut once the footage
+    /// `after` it exists, which is at once for an event that is long past.
+    fn on_auto_clip(&mut self, event: String, at: Option<Hns>, before: Hns, after: Hns) {
+        let a = &self.settings.auto_clips;
+        if !a.enabled || !self.settings.dvr.enabled || self.video_track.is_none() {
+            return;
+        }
+        let join = Hns::from_secs(i64::from(a.join_secs));
+        let buffered_to = self.recorder.video_end();
+        let at = at.unwrap_or(buffered_to);
+        match &mut self.auto_pending {
+            // A later event that doesn't join is dropped: one auto clip at a time.
+            Some(pending) => {
+                if join > Hns::ZERO && pending.join(event, at, before, after, join) {
+                    pending.due = Instant::now() + wait_for(pending.end, buffered_to);
+                }
+            }
+            None => {
+                let end = at + after;
+                self.auto_pending = Some(AutoPending {
+                    event,
+                    start: at.saturating_sub(before),
+                    end,
+                    last: at,
+                    due: Instant::now() + wait_for(end, buffered_to),
+                });
+            }
+        }
+    }
+
+    /// Cuts the waiting auto clip, from where it starts to where its last event's footage ends.
+    fn finish_auto_clip(&mut self, now: Instant) {
+        // One dump at a time: a save already being written finishes first.
+        if self.saving.is_some() {
+            if let Some(pending) = &mut self.auto_pending {
+                pending.due = now + Duration::from_millis(250);
+            }
+            return;
+        }
+        let Some(pending) = self.auto_pending.take() else { return };
+        let Some(video) = self.video_track.clone() else { return };
+        if !self.settings.dvr.enabled {
+            return;
+        }
+        let end = pending.end.min(self.recorder.video_end());
+        let label = auto_clip::file_label(&pending.event);
+        self.spawn_clip(label, end - pending.start, video, Some(end), Some(pending.event));
+    }
+
+    /// Starts and stops the game event sources to match the settings.
+    fn sync_auto_feeds(&mut self) {
+        let inbox = self.inbox.clone();
+        let sink: Sink = Arc::new(move |command| {
+            // Fails only while the engine is shutting down.
+            let _ = inbox.send(Msg::Command(command));
+        });
+        self.feeds.sync(&self.settings, &sink);
     }
 
     /// Starts the clip IO thread, which snapshots the last `window` of the DVR and writes it to a
     /// new `label` file, then reports `Msg::ClipWritten`. Returns whether the thread started; if
     /// not, the error has been reported.
-    fn spawn_clip(&mut self, label: &'static str, window: Hns, video: TrackInfo) -> bool {
+    fn spawn_clip(
+        &mut self,
+        label: String,
+        window: Hns,
+        video: TrackInfo,
+        end: Option<Hns>,
+        auto: Option<String>,
+    ) -> bool {
         let game = self.active_game_name();
         let (tracks, cfg) = self.dump_output(video, Some(window), game.as_deref());
         // The clip ends at the press. The Master mix trails real time, so when it runs the
         // copy waits until the mix has reached that point.
-        let end = self.recorder.video_end();
+        let end = end.unwrap_or_else(|| self.recorder.video_end());
         let catch_up = if self.audio_tracks.iter().any(|t| t.track == TrackId::Master) {
             MASTER_CATCH_UP
         } else {
             Duration::ZERO
         };
         let recorder = Arc::clone(&self.recorder);
-        self.spawn_dump(Dump::Clip { game }, move || {
+        self.spawn_dump(Dump::Clip { game, auto }, move || {
             if !catch_up.is_zero() {
                 thread::sleep(catch_up);
             }
-            save_clip_file(&recorder, window, end, &cfg, &tracks, label)
+            save_clip_file(&recorder, window, end, &cfg, &tracks, &label)
         })
     }
 
@@ -2269,7 +2394,8 @@ impl Actor {
             Some(video) if self.settings.dvr.enabled => {
                 // The whole buffer, not the profile's window: the ring may hold more, and all of
                 // it is about to be cleared.
-                self.flushing = self.spawn_clip("recovered", Hns(i64::MAX), video);
+                self.flushing =
+                    self.spawn_clip("recovered".into(), Hns(i64::MAX), video, None, None);
                 (!self.flushing).then_some(HealthEvent::Flushed)
             }
             _ => Some(HealthEvent::Flushed),
@@ -2288,8 +2414,8 @@ impl Actor {
         let flushed = std::mem::take(&mut self.flushing);
         match dump {
             Dump::Rescue { game, exit_code } => self.on_rescue_written(game, exit_code, result),
-            Dump::Clip { game } => {
-                self.on_dump_written(flushed, game, result);
+            Dump::Clip { game, auto } => {
+                self.on_dump_written(flushed, game, auto, result);
                 // The save the user chose for a closed game is written (or failed): start fresh.
                 if self.exit_saving {
                     self.finish_exit();
@@ -2341,6 +2467,7 @@ impl Actor {
         &mut self,
         flushed: bool,
         game: Option<String>,
+        auto: Option<String>,
         result: Result<(PathBuf, Hns), ClipError>,
     ) {
         match result {
@@ -2352,7 +2479,7 @@ impl Actor {
                         path.display()
                     )));
                 }
-                self.emit(EngineEvent::ClipSaved { path, duration, game });
+                self.emit(EngineEvent::ClipSaved { path, duration, game, auto });
             }
             // An empty buffer has nothing to rescue, so the flush says nothing about it.
             Err(ClipError::NothingBuffered) if flushed => {}
@@ -2622,6 +2749,30 @@ fn audio_restart_needed(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn close_auto_clip_events_join_and_the_most_notable_names_the_clip() {
+        let s = Hns::from_secs;
+        let (before, after, window) = (s(15), s(5), s(10));
+        let mut p = super::AutoPending {
+            event: "kill".into(),
+            start: s(85),
+            end: s(105),
+            last: s(100),
+            due: std::time::Instant::now(),
+        };
+        assert!(p.join("ace".into(), s(108), before, after, window), "8 s after the last");
+        assert_eq!((p.event.as_str(), p.start, p.end, p.last), ("ace", s(85), s(113), s(108)));
+        assert!(p.join("kill".into(), s(115), before, after, window));
+        assert_eq!((p.event.as_str(), p.end), ("ace", s(120)), "ace stays the name");
+        assert!(!p.join("kill".into(), s(140), before, after, window), "too late");
+        // An event reported late, from before the clip's first one, grows it backwards.
+        assert!(p.join("kill".into(), s(110), before, after, window));
+        assert!(p.join("death".into(), s(108), s(30), after, window));
+        assert_eq!((p.start, p.last), (s(78), s(115)));
+        assert_eq!(super::wait_for(s(120), s(100)), std::time::Duration::from_secs(20));
+        assert_eq!(super::wait_for(s(100), s(120)), std::time::Duration::ZERO, "already past");
+    }
+
     #[test]
     fn a_cleared_output_dir_falls_back_to_the_default() {
         let default = Path::new("default");

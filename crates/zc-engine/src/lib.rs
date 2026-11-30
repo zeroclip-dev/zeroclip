@@ -22,6 +22,7 @@
 //! modes get tested deterministically.
 
 mod actor;
+mod auto_feed;
 pub mod disk_dvr;
 mod output;
 pub mod recorder;

@@ -55,6 +55,9 @@ pub struct Settings {
     /// Update checks.
     #[serde(default)]
     pub updates: UpdateSettings,
+    /// Clips saved by themselves when something happens in a game.
+    #[serde(default)]
+    pub auto_clips: AutoClipSettings,
 }
 
 /// Update checks. Installing is always a click, never automatic.
@@ -71,6 +74,49 @@ impl Default for UpdateSettings {
     }
 }
 
+/// Auto clips: how long they are, how close events join, and what happens when one saves. Which
+/// games and events save one is set per game in [`ProfileSet`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoClipSettings {
+    /// Master switch for every game.
+    pub enabled: bool,
+    /// Footage before the event, in seconds.
+    pub before_secs: u32,
+    /// Footage after the event, in seconds.
+    pub after_secs: u32,
+    /// Events closer together than this become one clip, in seconds. 0 keeps them apart.
+    pub join_secs: u32,
+    /// Show a toast naming the event when the clip saves.
+    pub toast: bool,
+    /// Play a sound when the clip saves.
+    pub sound: bool,
+    /// The secret ZeroClip writes into CS2's config file, so only CS2 can feed it events.
+    pub cs2_token: String,
+}
+
+impl AutoClipSettings {
+    /// Footage before the event the settings offer, in seconds.
+    pub const BEFORE_CHOICES: [u32; 4] = [10, 15, 30, 60];
+    /// Footage after the event the settings offer, in seconds.
+    pub const AFTER_CHOICES: [u32; 3] = [0, 5, 10];
+    /// Join windows the settings offer, in seconds.
+    pub const JOIN_CHOICES: [u32; 3] = [0, 10, 20];
+}
+
+impl Default for AutoClipSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            before_secs: 15,
+            after_secs: 5,
+            join_secs: 10,
+            toast: true,
+            sound: false,
+            cs2_token: String::new(),
+        }
+    }
+}
 fn default_overlay_toasts() -> bool {
     true
 }
@@ -94,6 +140,7 @@ impl Default for Settings {
             player: PlayerSettings::default(),
             editor_volume: PlayerSettings::default(),
             updates: UpdateSettings::default(),
+            auto_clips: AutoClipSettings::default(),
         }
     }
 }
@@ -908,6 +955,22 @@ storage = \"disk\"
         assert_eq!(older.player, PlayerSettings { volume: 100, muted: false });
         let saved: Settings = toml::from_str("[player]\nvolume = 65\nmuted = true\n").unwrap();
         assert_eq!(saved.player, PlayerSettings { volume: 65, muted: true });
+    }
+
+    #[test]
+    fn auto_clip_settings_default_and_load_from_older_files() {
+        let d = AutoClipSettings::default();
+        assert_eq!((d.enabled, d.before_secs, d.after_secs, d.join_secs), (true, 15, 5, 10));
+        assert_eq!((d.toast, d.sound), (true, false));
+        let older: Settings = toml::from_str("[video]\nfps = 60\n").unwrap();
+        assert_eq!(older.auto_clips, d);
+        let partial: Settings = toml::from_str("[auto_clips]\nbefore_secs = 30\n").unwrap();
+        assert_eq!((partial.auto_clips.before_secs, partial.auto_clips.after_secs), (30, 5));
+        let profile: Settings = toml::from_str(
+            "[profiles]\ngames = []\n[profiles.default]\nexe = \"*\"\nbuffer_secs = 60\nsession_recording = false\n",
+        )
+        .unwrap();
+        assert!(!profile.profiles.default.auto_clips.enabled);
     }
 
     #[test]
