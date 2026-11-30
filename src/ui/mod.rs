@@ -295,6 +295,11 @@ fn status_bar(app: &ZeroClipApp) -> impl IntoElement {
     )
 }
 
+/// "0:05", "1:00": seconds as the clock reads them.
+pub fn clock(secs: u32) -> String {
+    format!("{}:{:02}", secs / 60, secs % 60)
+}
+
 /// "45 s", "2 min", "1 min 30 s".
 pub fn human_duration(t: Hns) -> String {
     let secs = t.as_millis().max(0) / 1_000;
