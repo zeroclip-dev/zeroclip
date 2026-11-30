@@ -1125,7 +1125,7 @@ pub fn thumbnail_args(input: &Path, at: Hns, width: u32, output: &Path) -> Vec<O
     args.push(os(input));
     args.extend(["-map", "0:v:0", "-frames:v", "1", "-vf"].map(OsString::from));
     args.push(format!("scale={width}:-2").into());
-    args.extend(["-q:v", "5"].map(OsString::from));
+    args.extend(["-q:v", "3"].map(OsString::from));
     args.push(os(output));
     args
 }

@@ -38,6 +38,11 @@ const CARD_CHROME: f32 = 20.0;
 /// Page horizontal padding on each side.
 const PAGE_PAD: f32 = 16.0;
 
+/// Thumbnail width in px. The Home banner stretches a clip thumbnail across the window, so it must
+/// hold enough pixels to stay clean when scaled up; it is also part of the thumbnail file name, so
+/// changing it regenerates old thumbnails.
+const THUMB_W: u32 = 640;
+
 const EXTENSIONS: &[&str] = &["mp4", "mkv", "png", "jpg"];
 const MAX_SCAN_DEPTH: usize = 4;
 
@@ -468,6 +473,7 @@ fn thumb_file_name(file: &ClipFile) -> String {
         .bytes()
         .chain(file.size_bytes.to_le_bytes())
         .chain(secs.to_le_bytes())
+        .chain(THUMB_W.to_le_bytes())
     {
         hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
     }
@@ -533,7 +539,7 @@ fn make_thumbnail(ffmpeg_path: Option<&Path>, clip: &Path, thumb: &Path) -> bool
     // that would later count as a finished thumbnail.
     let part = thumb.with_extension("part.jpg");
     let _ = std::fs::remove_file(&part);
-    let done = ffmpeg.thumbnail(clip, Hns::from_millis(500), 192, &part).is_ok()
+    let done = ffmpeg.thumbnail(clip, Hns::from_millis(500), THUMB_W, &part).is_ok()
         && std::fs::rename(&part, thumb).is_ok();
     if !done {
         let _ = std::fs::remove_file(&part);
