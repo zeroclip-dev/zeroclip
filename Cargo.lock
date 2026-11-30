@@ -5973,6 +5973,7 @@ dependencies = [
  "tray-icon",
  "zc-audio",
  "zc-core",
+ "zc-destinations",
  "zc-editor",
  "zc-engine",
  "zc-input",
