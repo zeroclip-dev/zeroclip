@@ -25,9 +25,10 @@ use gpui::{
     px, rgb,
 };
 use zc_core::Hns;
-use zc_core::media::Codec;
 
 use crate::app::{Tab, ZeroClipApp};
+use zc_core::game_name::clean_exe_name;
+
 use components::{mic_indicator::mic_indicator, status_dot::status_dot, tab_button::tab_button};
 use icons::icon;
 
@@ -264,8 +265,6 @@ fn status_bar(app: &ZeroClipApp) -> impl IntoElement {
         .border_color(rgb(theme::BORDER_SUBTLE))
         .text_size(px(theme::TEXT_MICRO))
         .text_color(rgb(theme::MUTED_FG))
-        .child(status_item("Codec", status.codec.map_or("-", Codec::name)))
-        .child(status_sep())
         .child(status_item(
             "Buffer",
             format!(
@@ -273,11 +272,10 @@ fn status_bar(app: &ZeroClipApp) -> impl IntoElement {
                 human_duration(status.buffered),
                 human_duration(status.buffer_window)
             ),
-        ))
-        .child(status_sep())
-        .child(status_item("Watchdog", format!("{:?}", status.watchdog)))
-        .child(status_sep())
-        .child(status_item("Game", status.game.as_deref().unwrap_or("none")));
+        ));
+    if let Some(game) = status.game.as_deref() {
+        bar = bar.child(status_sep()).child(status_item("Game", clean_exe_name(game)));
+    }
     if let Some(mic_el) = mic {
         bar = bar.child(status_sep()).child(mic_el);
     }
