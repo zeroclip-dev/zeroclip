@@ -892,10 +892,10 @@ impl EditorView {
     /// they show as gray around it, so trimming doesn't zoom the picture in. Capped, so a short
     /// piece of a long recording isn't a sliver. None while an edge is being dragged.
     fn ghost(&self) -> (Hns, Hns) {
-        let Some(piece) = self.selected.filter(|_| self.trim.is_none()) else {
+        let Some(i) = self.selected.filter(|_| self.trim.is_none()) else {
             return (Hns::ZERO, Hns::ZERO);
         };
-        let Some(piece) = self.timeline.pieces.get(piece).filter(|p| !p.gap) else {
+        let Some(piece) = self.timeline.pieces.get(i).filter(|p| !p.gap) else {
             return (Hns::ZERO, Hns::ZERO);
         };
         let Some(source) = self.sources.get(piece.source) else { return (Hns::ZERO, Hns::ZERO) };
@@ -903,7 +903,13 @@ impl EditorView {
         let side = |cut: Hns| {
             if cut < Hns::from_millis(200) { Hns::ZERO } else { cut.min(cap) }
         };
-        (side(piece.a), side((source.info.duration - piece.b).max(Hns::ZERO)))
+        // A side cut straight from its neighbour (a split) gets no gray room: it would look like a
+        // gap between the two halves.
+        let (seam_l, seam_r) = self.timeline.seams(i);
+        (
+            if seam_l { Hns::ZERO } else { side(piece.a) },
+            if seam_r { Hns::ZERO } else { side((source.info.duration - piece.b).max(Hns::ZERO)) },
+        )
     }
 
     /// Timeline time to the time on the drawn scale, which has the gray room added.
