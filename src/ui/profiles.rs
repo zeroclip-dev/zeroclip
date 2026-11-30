@@ -18,6 +18,7 @@ use gpui::{
     transparent_black,
 };
 use zc_core::Hns;
+use zc_core::display::format_size;
 use zc_core::game_name::clean_exe_name;
 use zc_core::profile::{GameProfile, ProfileSet, clamp_window, exe_name};
 use zc_core::settings::{AppTrack, DvrStorage, MAX_APP_TRACKS};
@@ -636,7 +637,7 @@ fn memory_note(
     }
     if storage == DvrStorage::Disk {
         let mb = dvr_ring_megabytes(secs, max_kbps, audio_kbps);
-        return theme::caption(format!("Uses about {mb} MB on disk (ring file)"))
+        return theme::caption(format!("About {} on disk", format_size(mb * 1_000_000)))
             .into_any_element();
     }
     let mb = dvr_megabytes(secs, max_kbps);
@@ -661,7 +662,7 @@ fn memory_note(
             ))
             .into_any_element()
     } else {
-        theme::caption(format!("Uses about {mb} MB of RAM")).into_any_element()
+        theme::caption(format!("About {} of RAM", format_size(mb * 1_000_000))).into_any_element()
     }
 }
 
@@ -682,9 +683,9 @@ fn on_activate_key<E: InteractiveElement>(
     })
 }
 
-/// A program's icon in a rounded tile, or its initials while it has none.
-fn icon_tile(file: Option<PathBuf>, name: &str, size: f32) -> gpui::Div {
-    let tile = div()
+/// The rounded tile behind a game's icon.
+fn tile_frame(size: f32) -> gpui::Div {
+    div()
         .size(px(size))
         .flex_none()
         .flex()
@@ -694,7 +695,17 @@ fn icon_tile(file: Option<PathBuf>, name: &str, size: f32) -> gpui::Div {
         .bg(rgb(theme::MUTED))
         .border_1()
         .border_color(rgb(theme::BORDER))
-        .overflow_hidden();
+        .overflow_hidden()
+}
+
+/// The "All other games" row's tile: a generic gamepad, since it stands for no one program.
+fn all_games_tile(size: f32) -> gpui::Div {
+    tile_frame(size).child(super::icons::icon("gamepad-2", theme::FG_SOFT))
+}
+
+/// A program's icon in a rounded tile, or its initials while it has none.
+fn icon_tile(file: Option<PathBuf>, name: &str, size: f32) -> gpui::Div {
+    let tile = tile_frame(size);
     match file {
         Some(file) => tile.child(img(file).size(px(size - 10.0)).object_fit(ObjectFit::Contain)),
         None => tile.child(
@@ -1076,7 +1087,7 @@ impl ProfilesView {
         let i = row.i;
         let selected = self.sel == i;
         let tile = if i == 0 {
-            icon_tile(None, "All", 32.0)
+            all_games_tile(32.0)
         } else {
             icon_tile(row.icon.clone(), &row.name, 32.0)
         };
@@ -1227,7 +1238,7 @@ impl ProfilesView {
             .items_center()
             .gap_4()
             .child(if is_default {
-                icon_tile(None, "All", 48.0)
+                all_games_tile(48.0)
             } else {
                 icon_tile(row.icon.clone(), &row.name, 48.0)
             })
