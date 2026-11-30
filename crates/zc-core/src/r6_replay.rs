@@ -418,10 +418,11 @@ fn scan_body(header: Header, body: &[u8]) -> Round {
             // `readDefuserTimer`: the first "0.00" timer is the plant completing. Later ones
             // are the defuse, which r6-dissect also cannot tell apart from a plant start, so
             // only the first counts here.
-            if let (Some(timer), Some(())) = (c.string(), c.skip(34 + 4)) {
-                if plant.is_none() && timer.starts_with("0.00") {
-                    plant = clock;
-                }
+            if let (Some(timer), Some(())) = (c.string(), c.skip(34 + 4))
+                && plant.is_none()
+                && timer.starts_with("0.00")
+            {
+                plant = clock;
             }
         }
     }
