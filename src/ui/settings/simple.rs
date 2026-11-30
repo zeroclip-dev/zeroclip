@@ -56,13 +56,16 @@ pub fn quality_line(q: &Quality) -> String {
 /// <https://support.google.com/youtube/answer/1722171>. HEVC needs less for the same look, so
 /// with it the reference undersells the quality, never oversells it.
 pub fn bitrate_reference(max_kbps: u32) -> String {
-    let like = match max_kbps {
-        ..=8_000 => "about YouTube's 1080p 30 fps quality",
-        ..=12_000 => "about YouTube's 1080p 60 fps quality",
-        ..=24_000 => "about YouTube's 1440p 60 fps quality",
-        ..=53_000 => "between YouTube's 1440p and 4K 60 fps quality",
-        _ => "YouTube's 4K 60 fps quality or better",
-    };
+    const TIERS: [(u32, &str); 4] = [
+        (8_000, "about YouTube's 1080p 30 fps quality"),
+        (12_000, "about YouTube's 1080p 60 fps quality"),
+        (24_000, "about YouTube's 1440p 60 fps quality"),
+        (53_000, "between YouTube's 1440p and 4K 60 fps quality"),
+    ];
+    let like = TIERS
+        .iter()
+        .find(|(cap, _)| max_kbps <= *cap)
+        .map_or("YouTube's 4K 60 fps quality or better", |(_, like)| like);
     // kbit/s × 60 s ÷ 8 bits ÷ 1000 = MB a minute.
     let mb_per_minute = u64::from(max_kbps) * 60 / 8 / 1_000;
     format!("{like}, at most {mb_per_minute} MB a minute")
