@@ -2301,6 +2301,12 @@ impl Actor {
             }
             OsEvent::Foreground { pid, hwnd, exe, fullscreen } => {
                 tracing::debug!(pid, exe, fullscreen, "foreground changed");
+                // A key-up can be lost around a focus change (alt-tab, UAC, an elevated or
+                // exclusive-fullscreen game). A modifier stuck "held" would turn the game's own
+                // F9/F10/F1 into a hotkey, so forget held keys. Release a held push-to-talk first.
+                if self.hotkeys.reset() {
+                    self.on_command(Command::PushToTalk(false));
+                }
                 let name = exe_name(&exe);
                 let ours = pid == std::process::id();
                 if !ours && !name.is_empty() {
@@ -3103,6 +3109,33 @@ mod tests {
             &engine,
             |e| matches!(e, EngineEvent::Warning(m) if m.starts_with("Nothing to save yet")),
         );
+    }
+
+    #[test]
+    fn a_modifier_left_held_across_a_focus_change_does_not_arm_hotkeys() {
+        use zc_core::hotkey::Key;
+        let input = FakeInput::default();
+        let (engine, _) = spawn(Ports { input: Some(Box::new(input.clone())), ..Ports::default() });
+        wait_for(&engine, |e| matches!(e, EngineEvent::Status(_)));
+        input.key(Key::ALT, true); // its key-up never arrives
+        let emit = input.0.lock().unwrap().clone().expect("input started");
+        emit(OsEvent::Foreground {
+            pid: 9,
+            hwnd: 1,
+            exe: r"C:\Apps\Notepad.exe".into(),
+            fullscreen: false,
+        });
+        input.key(Key::f(10), true); // the game's own key, Alt is not really down
+        engine.send(Command::Screenshot).unwrap(); // barrier
+        loop {
+            match engine.wait_event(TIMEOUT).expect("timed out") {
+                EngineEvent::Warning(m) if m.starts_with("Nothing to save") => {
+                    panic!("stale Alt turned F10 into Save clip")
+                }
+                EngineEvent::Error(m) if m.starts_with("Screenshot") => break,
+                _ => {}
+            }
+        }
     }
 
     #[test]
