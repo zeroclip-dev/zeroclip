@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::auto_clip::AutoClips;
 use crate::time::Hns;
 
 /// Settings applied while a particular game has focus.
@@ -17,6 +18,9 @@ pub struct GameProfile {
     pub buffer_secs: u32,
     /// Start session recording automatically while the game runs.
     pub session_recording: bool,
+    /// Save a clip by itself when something happens in the game.
+    #[serde(default)]
+    pub auto_clips: AutoClips,
 }
 
 impl GameProfile {
@@ -40,13 +44,24 @@ impl Default for ProfileSet {
     /// The starter profiles.
     fn default() -> Self {
         Self {
-            default: GameProfile { exe: "*".into(), buffer_secs: 60, session_recording: false },
+            default: GameProfile {
+                exe: "*".into(),
+                buffer_secs: 60,
+                session_recording: false,
+                auto_clips: AutoClips::default(),
+            },
             games: vec![
-                GameProfile { exe: "cs2.exe".into(), buffer_secs: 120, session_recording: false },
+                GameProfile {
+                    exe: "cs2.exe".into(),
+                    buffer_secs: 120,
+                    session_recording: false,
+                    auto_clips: AutoClips::default(),
+                },
                 GameProfile {
                     exe: "RainbowSix.exe".into(),
                     buffer_secs: 300,
                     session_recording: false,
+                    auto_clips: AutoClips::default(),
                 },
             ],
         }
@@ -207,6 +222,7 @@ mod tests {
             exe: "CS2.exe".into(),
             buffer_secs: 90,
             session_recording: false,
+            auto_clips: AutoClips::default(),
         });
         assert_eq!(set.games.len(), 2, "replaced, not added");
         assert_eq!(set.resolve("cs2.exe").buffer_secs, 90);
@@ -214,8 +230,17 @@ mod tests {
             exe: "valorant.exe".into(),
             buffer_secs: 45,
             session_recording: false,
+            auto_clips: AutoClips::default(),
         });
         assert_eq!(set.games.len(), 3);
+    }
+
+    #[test]
+    fn a_profile_saved_before_auto_clips_loads_with_them_off() {
+        let old: GameProfile =
+            toml::from_str("exe = \"cs2.exe\"\nbuffer_secs = 120\nsession_recording = true\n")
+                .unwrap();
+        assert_eq!(old.auto_clips, AutoClips::default());
     }
 
     #[test]

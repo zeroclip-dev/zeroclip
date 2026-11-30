@@ -17,6 +17,18 @@ use crate::watchdog::WatchdogState;
 pub enum Command {
     /// Write the last N seconds of the DVR buffer (N from the active profile) to a clip file.
     SaveClip,
+    /// Something happened in a game (an event id from [`crate::auto_clip`]). The engine saves the
+    /// footage from `before` it to `after` it, joining events that come close together.
+    AutoClip {
+        /// The event's id, such as `ace`.
+        label: String,
+        /// When it happened, in the DVR's time. `None` means just now.
+        at: Option<Hns>,
+        /// Footage to keep before the event.
+        before: Hns,
+        /// Footage to keep after it.
+        after: Hns,
+    },
     /// Start or stop a manual recording.
     ToggleRecording,
     /// Mark this moment of the running recording.
@@ -63,6 +75,8 @@ pub enum EngineEvent {
         duration: Hns,
         /// Executable name of the game being clipped, resolved before any game release.
         game: Option<String>,
+        /// The id of the event that made this an auto clip, if one did.
+        auto: Option<String>,
     },
     /// A bookmark was added to the running recording, `at` into it.
     BookmarkAdded {

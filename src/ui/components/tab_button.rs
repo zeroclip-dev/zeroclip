@@ -9,7 +9,13 @@ use gpui::{
 use crate::ui::icons::icon;
 use crate::ui::theme;
 
-pub fn tab_button(icon_name: &str, label: &'static str, active: bool) -> gpui::Stateful<gpui::Div> {
+/// `compact` drops the visible label (the aria label stays) so the bar fits a narrow window.
+pub fn tab_button(
+    icon_name: &str,
+    label: &'static str,
+    active: bool,
+    compact: bool,
+) -> gpui::Stateful<gpui::Div> {
     let text: SharedString = label.into();
     let tab = div()
         .id(text.clone())
@@ -46,5 +52,6 @@ pub fn tab_button(icon_name: &str, label: &'static str, active: bool) -> gpui::S
             theme::MUTED_FG,
         )
     };
-    tab.child(icon(icon_name, icon_color)).child(text)
+    let tab = tab.child(icon(icon_name, icon_color));
+    if compact { tab } else { tab.child(text) }
 }

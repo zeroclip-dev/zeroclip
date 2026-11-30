@@ -547,6 +547,8 @@ impl ZeroClipApp {
         let mut settings = self.settings.clone();
         settings.profiles = self.draft.settings.profiles.clone();
         settings.audio.app_tracks = self.draft.settings.audio.app_tracks.clone();
+        // The secret written into CS2's config file, kept with the profile that set it up.
+        settings.auto_clips.cs2_token = self.draft.settings.auto_clips.cs2_token.clone();
         for game in &mut settings.profiles.games {
             game.exe = game.exe.trim().to_owned();
         }
@@ -730,8 +732,8 @@ impl ZeroClipApp {
     }
 
     /// Puts a toast on screen, replacing the one that is up. Off when the setting is off.
-    fn show_toast(&mut self, kind: ui::overlay::ToastKind, cx: &mut gpui::App) {
-        if !self.settings.overlay_toasts {
+    pub(crate) fn show_toast(&mut self, kind: ui::overlay::ToastKind, cx: &mut gpui::App) {
+        if !self.settings.overlay_toasts && !kind.is_share() {
             return;
         }
         use zc_win::chime::Chime;
@@ -743,12 +745,32 @@ impl ZeroClipApp {
             ui::overlay::ToastKind::RecordingStopped { .. } => Some(Chime::RecordingStopped),
             ui::overlay::ToastKind::ScreenshotTaken => Some(Chime::Screenshot),
             ui::overlay::ToastKind::Bookmarked { .. } => None,
-            ui::overlay::ToastKind::GameReady { .. } => None,
+            ui::overlay::ToastKind::GameReady { .. }
+            | ui::overlay::ToastKind::Sharing { .. }
+            | ui::overlay::ToastKind::ShareCopied { .. }
+            | ui::overlay::ToastKind::ShareFailed { .. } => None,
         };
         if let Some(chime) = chime {
             zc_win::chime::play(chime);
         }
         ui::overlay::show(cx, kind);
+    }
+
+    /// Tells the player a clip was saved. An auto clip names its event, and follows the auto clip
+    /// settings: the toast and the sound are each their own switch.
+    fn announce_clip(&mut self, length: zc_core::Hns, auto: Option<&str>, cx: &mut gpui::App) {
+        let Some(id) = auto else {
+            self.show_toast(ui::overlay::ToastKind::ClipSaved { length, event: None }, cx);
+            return;
+        };
+        let event = zc_core::auto_clip::event_name(id).map(str::to_owned);
+        if self.settings.auto_clips.toast && self.settings.overlay_toasts {
+            ui::overlay::show(cx, ui::overlay::ToastKind::ClipSaved { length, event });
+        }
+        // Its own chime, so an auto clip sounds different from a manual one, toast or not.
+        if self.settings.auto_clips.sound {
+            zc_win::chime::play(zc_win::chime::Chime::AutoClip);
+        }
     }
 
     /// Rewrites a just-saved clip as a plain MP4 in the background, so any player can seek in it.
@@ -792,7 +814,12 @@ impl ZeroClipApp {
         let mut raw_keys = Vec::new();
         for event in events {
             match event {
-                EngineEvent::Status(status) => self.status = status,
+                EngineEvent::Status(status) => {
+                    if let Some(tray) = &self.tray {
+                        tray.set_recording(status.capturing || status.recording);
+                    }
+                    self.status = status;
+                }
                 EngineEvent::FocusPrompt { current, candidate } => {
                     self.focus_prompt = Some(ui::focus_prompt::FocusPrompt { current, candidate });
                     // ponytail: egui flashed the taskbar here; GPUI has no equivalent yet.
@@ -813,13 +840,13 @@ impl ZeroClipApp {
                     self.saving_since = Some(Instant::now());
                     self.show_toast(ToastKind::Saving, cx);
                 }
-                EngineEvent::ClipSaved { path, duration, game } => {
+                EngineEvent::ClipSaved { path, duration, game, auto } => {
                     self.saving_since = None;
                     self.tag_game(&path, game.as_deref());
                     if !self.finish_clip(path.clone(), cx) {
                         self.clips.invalidate();
                     }
-                    self.show_toast(ToastKind::ClipSaved { length: duration }, cx);
+                    self.announce_clip(duration, auto.as_deref(), cx);
                     self.notify(
                         NoticeLevel::Info,
                         format!("Saved a {duration} clip: {}", path.display()),

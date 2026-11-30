@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -23,6 +23,9 @@ use super::components::{
     segmented::segmented,
     text_field::text_field,
 };
+use zc_core::display::format_size;
+use zc_core::game_name::clean_exe_name;
+
 use super::{icons, theme};
 use crate::app::{NoticeLevel, ZeroClipApp};
 
@@ -34,6 +37,11 @@ const CARD_GAP: f32 = 12.0;
 const CARD_CHROME: f32 = 20.0;
 /// Page horizontal padding on each side.
 const PAGE_PAD: f32 = 16.0;
+
+/// Thumbnail width in px. The Home banner stretches a clip thumbnail across the window, so it must
+/// hold enough pixels to stay clean when scaled up; it is also part of the thumbnail file name, so
+/// changing it regenerates old thumbnails.
+const THUMB_W: u32 = 640;
 
 const EXTENSIONS: &[&str] = &["mp4", "mkv", "png", "jpg"];
 const MAX_SCAN_DEPTH: usize = 4;
@@ -66,15 +74,6 @@ impl ClipList {
         if !self.scanned {
             self.rescan(dir);
         }
-    }
-
-    /// Video files (mp4, mkv): name and path, newest first. For the Editor's picker.
-    pub fn videos(&self) -> Vec<(String, PathBuf)> {
-        self.files
-            .iter()
-            .filter(|f| Kind::Videos.accepts(&f.name))
-            .map(|f| (f.name.clone(), f.path.clone()))
-            .collect()
     }
 
     /// The newest `n` videos.
@@ -231,7 +230,7 @@ fn sort_group(files: &mut [&ClipFile], order: SortOrder) {
     match order {
         SortOrder::Newest => files.sort_by_key(|f| std::cmp::Reverse(f.modified)),
         SortOrder::Largest => files.sort_by_key(|f| std::cmp::Reverse(f.size_bytes)),
-        SortOrder::Name => files.sort_by_key(|f| display_name(&f.name).to_lowercase()),
+        SortOrder::Name => files.sort_by_key(|f| f.name.to_lowercase()),
     }
 }
 
@@ -275,6 +274,12 @@ fn game_chip_counts(
         by_key.entry(key).or_insert((label, 0)).1 += 1;
     }
     (filtered.len(), by_key.into_values().collect())
+}
+
+/// What a group or chip key is called on screen: a game's exe tag becomes its friendly name.
+/// Grouping and filtering keep the raw key.
+fn group_label(key: &str) -> String {
+    if key == OTHER { OTHER.to_owned() } else { clean_exe_name(key) }
 }
 
 /// Chooses the leading icon for a game filter chip: folder icon for [`OTHER`], cached exe icon
@@ -459,6 +464,7 @@ fn thumb_file_name(file: &ClipFile) -> String {
         .bytes()
         .chain(file.size_bytes.to_le_bytes())
         .chain(secs.to_le_bytes())
+        .chain(THUMB_W.to_le_bytes())
     {
         hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
     }
@@ -524,7 +530,7 @@ fn make_thumbnail(ffmpeg_path: Option<&Path>, clip: &Path, thumb: &Path) -> bool
     // that would later count as a finished thumbnail.
     let part = thumb.with_extension("part.jpg");
     let _ = std::fs::remove_file(&part);
-    let done = ffmpeg.thumbnail(clip, Hns::from_millis(500), 192, &part).is_ok()
+    let done = ffmpeg.thumbnail(clip, Hns::from_millis(500), THUMB_W, &part).is_ok()
         && std::fs::rename(&part, thumb).is_ok();
     if !done {
         let _ = std::fs::remove_file(&part);
@@ -575,7 +581,11 @@ pub fn display_name(file_name: &str) -> String {
         .strip_prefix("ZeroClip clip ")
         .or_else(|| stem.strip_prefix("ZeroClip "))
         .unwrap_or(stem);
-    short.to_owned()
+    // An auto clip is saved as "Auto - Ace <time>", and reads "Auto \u{b7} Ace" here.
+    match short.strip_prefix("Auto - ") {
+        Some(rest) => zc_core::display::friendly_stamp(&format!("Auto \u{b7} {rest}")),
+        None => zc_core::display::friendly_stamp(short),
+    }
 }
 
 /// The small picture for a clip card or list row. `source` is the image file, if there is one yet.
@@ -606,6 +616,102 @@ fn brand_ring_shadow() -> Vec<BoxShadow> {
     }]
 }
 
+/// The clip card chrome shared by the Clips grid and the Editor's clip picker: picture on top,
+/// title and a quiet size and age line below, an optional trailing control (the "..." menu).
+/// `media` is the picture (with its own click target); the caller adds the click or key handlers.
+pub fn clip_card(
+    id: impl Into<gpui::ElementId>,
+    card_w: f32,
+    selected: bool,
+    title: String,
+    meta: String,
+    media: impl IntoElement,
+    trailing: Option<impl IntoElement>,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .tab_stop(true)
+        .role(Role::Button)
+        .aria_label(title.clone())
+        .aria_selected(selected)
+        .w(px(card_w))
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_2()
+        .rounded(px(theme::RADIUS))
+        .border_1()
+        .focus_visible(|s| s.border_color(rgb(theme::RING)))
+        .when(selected, |d| {
+            d.bg(rgb(theme::SURFACE_RAISED))
+                .border_color(rgb(theme::BRAND))
+                .shadow(brand_ring_shadow())
+                .hover(|s| s.bg(rgb(theme::ACCENT)))
+                .active(|s| s.bg(rgb(theme::SURFACE_ACTIVE)))
+        })
+        .when(!selected, |d| {
+            d.bg(rgb(theme::CARD))
+                .border_color(rgb(theme::BORDER))
+                .hover(|s| s.bg(rgb(theme::SURFACE_RAISED)).border_color(rgb(theme::BORDER_STRONG)))
+                .active(|s| s.bg(rgb(theme::ACCENT)))
+        })
+        .child(media)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px_1()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(theme::TEXT_BODY))
+                                .line_height(px(18.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme::FG))
+                                .truncate()
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme::TEXT_MICRO))
+                                .line_height(px(15.))
+                                .font_features(super::tabular_features())
+                                .text_color(rgb(theme::MUTED_FG))
+                                .truncate()
+                                .child(meta),
+                        ),
+                )
+                .children(trailing),
+        )
+}
+
+/// Width of each card when a grid of `avail_w` px is split into as many columns as fit. The cards
+/// share the whole width: nothing is left over for an empty strip.
+pub fn grid_card_width(avail_w: f32) -> f32 {
+    let avail_w = avail_w.max(320.0);
+    let cols = (((avail_w + CARD_GAP) / (CARD_MIN_W + CARD_GAP)) as usize).clamp(2, 5);
+    // The hair off keeps float rounding from wrapping the last card of a row.
+    (avail_w - CARD_GAP * (cols - 1) as f32) / cols as f32 - 0.01
+}
+
+/// The 16:9 picture of a card `card_w` wide, for [`clip_card`].
+pub fn card_picture(thumb: Option<PathBuf>, card_w: f32) -> gpui::Div {
+    let pic_w = (card_w - CARD_CHROME).max(120.0);
+    thumb_box(thumb, pic_w, (pic_w * 9.0 / 16.0).floor())
+}
+
+/// Gap between grid cards, for callers that lay the cards out themselves.
+pub const GRID_GAP: f32 = CARD_GAP;
+
 fn group_heading(title: &str, count: usize, first: bool) -> gpui::Div {
     div()
         .flex()
@@ -619,18 +725,12 @@ fn group_heading(title: &str, count: usize, first: bool) -> gpui::Div {
                 .line_height(px(18.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(theme::FG_SOFT))
-                .child(title.to_owned()),
+                .child(group_label(title)),
         )
         .child(
             div()
-                .px(px(7.))
-                .py(px(1.))
-                .rounded_full()
-                .bg(rgb(theme::SURFACE_RAISED))
-                .border_1()
-                .border_color(rgb(theme::BORDER_SUBTLE))
-                .text_size(px(theme::TEXT_MICRO))
-                .font_weight(FontWeight::MEDIUM)
+                .text_size(px(theme::TEXT_CAPTION))
+                .font_features(super::tabular_features())
                 .text_color(rgb(theme::MUTED_FG))
                 .child(count.to_string()),
         )
@@ -707,8 +807,8 @@ impl ClipsView {
         let selected = self.selected.as_deref() == Some(file.path.as_path());
         let title = display_name(&file.name);
         let meta = format!(
-            "{:.1} MB \u{b7} {}",
-            file.size_bytes as f64 / 1_000_000.0,
+            "{} \u{b7} {}",
+            format_size(file.size_bytes),
             file.modified.map_or_else(|| "\u{2014}".to_owned(), age),
         );
         let pic_w = (card_w - CARD_CHROME).max(120.0);
@@ -823,37 +923,8 @@ impl ClipsView {
 
         let more = super::clip_menu::more_button(("clip-more", idx), &self.app, &file.path, 28.);
 
-        let card = div()
-            .id(("clip-card", idx))
+        let card = clip_card(("clip-card", idx), card_w, selected, title, meta, media, Some(more))
             .group(group_name)
-            .tab_stop(true)
-            .role(Role::Button)
-            .aria_label(title.clone())
-            .aria_selected(selected)
-            .w(px(card_w))
-            .flex_none()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_2()
-            .rounded(px(theme::RADIUS))
-            .border_1()
-            .focus_visible(|s| s.border_color(rgb(theme::RING)))
-            .when(selected, |d| {
-                d.bg(rgb(theme::SURFACE_RAISED))
-                    .border_color(rgb(theme::BRAND))
-                    .shadow(brand_ring_shadow())
-                    .hover(|s| s.bg(rgb(theme::ACCENT)))
-                    .active(|s| s.bg(rgb(theme::SURFACE_ACTIVE)))
-            })
-            .when(!selected, |d| {
-                d.bg(rgb(theme::CARD))
-                    .border_color(rgb(theme::BORDER))
-                    .hover(|s| {
-                        s.bg(rgb(theme::SURFACE_RAISED)).border_color(rgb(theme::BORDER_STRONG))
-                    })
-                    .active(|s| s.bg(rgb(theme::ACCENT)))
-            })
             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
                 let k = &ev.keystroke;
                 if k.key == "f2"
@@ -876,43 +947,7 @@ impl ClipsView {
                         let _ = this.app.update(cx, |app, cx| app.view_screenshot(list, idx, cx));
                     }
                 }
-            }))
-            .child(media)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .px_1()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .text_size(px(theme::TEXT_BODY))
-                                    .line_height(px(18.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(theme::FG))
-                                    .truncate()
-                                    .child(title),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(theme::TEXT_MICRO))
-                                    .line_height(px(15.))
-                                    .font_features(super::tabular_features())
-                                    .text_color(rgb(theme::MUTED_FG))
-                                    .truncate()
-                                    .child(meta),
-                            ),
-                    )
-                    .child(more),
-            );
+            }));
 
         self.drag_source(card, &file.path, cx)
     }
@@ -1073,7 +1108,7 @@ impl ClipsView {
                         .text_size(px(theme::TEXT_CAPTION))
                         .font_features(super::tabular_features())
                         .text_color(rgb(theme::MUTED_FG))
-                        .child(format!("{:.1} MB", file.size_bytes as f64 / 1_000_000.0)),
+                        .child(format_size(file.size_bytes)),
                     div()
                         .text_size(px(theme::TEXT_CAPTION))
                         .font_features(super::tabular_features())
@@ -1129,7 +1164,7 @@ impl Render for ClipsView {
 
         let clips = &entity.read(cx).clips;
         let base_shown = filter_files(&clips.files, self.kind, &self.query, None);
-        let (all_chip_count, game_counts) = game_chip_counts(&clips.files, &base_shown, &dir);
+        let (_, game_counts) = game_chip_counts(&clips.files, &base_shown, &dir);
         let shown: Vec<&ClipFile> = match self.game.as_deref() {
             Some(selected_game) => {
                 base_shown.into_iter().filter(|f| clip_group(f, &dir) == selected_game).collect()
@@ -1165,19 +1200,7 @@ impl Render for ClipsView {
                     .items_center()
                     .gap_2()
                     .child(theme::page_title("Clips"))
-                    .child(
-                        div()
-                            .px(px(8.))
-                            .py(px(2.))
-                            .rounded_full()
-                            .bg(rgb(theme::SURFACE_RAISED))
-                            .border_1()
-                            .border_color(rgb(theme::BORDER_SUBTLE))
-                            .text_size(px(theme::TEXT_CAPTION))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(theme::MUTED_FG))
-                            .child(count_text),
-                    ),
+                    .child(theme::caption(count_text).text_color(rgb(theme::MUTED_FG))),
             )
             .child(div().flex_1().min_w(px(8.)))
             .child(text_field(
@@ -1215,29 +1238,23 @@ impl Render for ClipsView {
 
         // Filter row: kind filter + wrapping game filter chips with icons and clip counts.
         let game_chips = (!game_counts.is_empty()).then(|| {
-            let all_chip = filter_chip(
-                "clips-game-all",
-                "All",
-                all_chip_count,
-                None,
-                self.game.is_none(),
-                cx.listener(|this, _, _, cx| {
-                    this.game = None;
-                    cx.notify();
-                }),
-            );
             let per_game = game_counts.iter().enumerate().map(|(i, (game_name, count))| {
                 let selected = self.game.as_deref() == Some(game_name.as_str());
                 let leading = game_chip_icon(game_name, &icons_dir);
                 let target = game_name.clone();
                 filter_chip(
                     ("clips-game", i),
-                    game_name.clone(),
+                    group_label(game_name),
                     *count,
                     Some(leading),
                     selected,
                     cx.listener(move |this, _, _, cx| {
-                        this.game = Some(target.clone());
+                        // A second click on the selected chip clears the filter.
+                        this.game = if this.game.as_ref() == Some(&target) {
+                            None
+                        } else {
+                            Some(target.clone())
+                        };
                         cx.notify();
                     }),
                 )
@@ -1245,21 +1262,20 @@ impl Render for ClipsView {
             div()
                 .id("clips-game-chips")
                 .flex()
+                .flex_1()
+                .min_w_0()
                 .flex_row()
-                .flex_wrap()
                 .items_center()
                 .gap(px(6.))
-                .child(all_chip)
+                .overflow_x_scroll()
                 .children(per_game)
         });
 
         let filters = div()
             .flex()
             .flex_row()
-            .flex_wrap()
             .items_center()
-            .gap_x_3()
-            .gap_y_2()
+            .gap_3()
             .child(segmented(
                 "clips-kind",
                 Kind::ALL.iter().map(|k| SharedString::from(k.label())).collect(),
@@ -1272,20 +1288,16 @@ impl Render for ClipsView {
             ))
             .children(game_chips);
 
-        // Storage location row: current folder path + refresh, folder picker, open in Explorer.
+        // Storage location: a quiet single row at the foot of the page.
         let storage_row = div()
             .flex()
             .flex_row()
-            .flex_wrap()
             .items_center()
             .gap_2()
-            .px_3()
-            .py(px(6.))
-            .rounded(px(theme::RADIUS_MD))
-            .bg(rgb(theme::SURFACE_INSET))
-            .border_1()
+            .pt_2()
+            .border_t_1()
             .border_color(rgb(theme::BORDER_SUBTLE))
-            .child(icons::icon("folder-open", theme::MUTED_FG))
+            .child(icons::icon("folder-open", theme::TEXT_DIM))
             .child(
                 div()
                     .flex_1()
@@ -1307,7 +1319,7 @@ impl Render for ClipsView {
                             cx.notify();
                         }),
                     ))
-                    .child(button("clips-change", "Change folder").h(px(28.)).on_click(
+                    .child(button_ghost("clips-change", "Change folder").h(px(28.)).on_click(
                         cx.listener(|this, _, _, cx| {
                             let _ = this.app.update(cx, |app, cx| {
                                 app.choose_output_dir(cx);
@@ -1332,9 +1344,7 @@ impl Render for ClipsView {
             );
 
         // Compute responsive card width so cards fit cleanly at 760x500 and wide monitors alike.
-        let avail_w = (f32::from(window.viewport_size().width) - 2.0 * PAGE_PAD - 12.0).max(320.0);
-        let cols = (((avail_w + CARD_GAP) / (CARD_MIN_W + CARD_GAP)) as usize).clamp(2, 5);
-        let card_w = ((avail_w - CARD_GAP * (cols - 1) as f32) / cols as f32).floor();
+        let card_w = grid_card_width(f32::from(window.viewport_size().width) - 2.0 * PAGE_PAD);
 
         let body = if clips.files.is_empty() {
             let open_dir = dir.clone();
@@ -1564,7 +1574,6 @@ impl Render for ClipsView {
             }))
             .child(toolbar)
             .child(filters)
-            .child(storage_row)
             .children(list_error.map(|error| {
                 div()
                     .px_3()
@@ -1579,6 +1588,7 @@ impl Render for ClipsView {
             }))
             .children(rename_bar)
             .child(body)
+            .child(storage_row)
             .into_any_element()
     }
 }
@@ -1652,13 +1662,8 @@ fn table_row(
 }
 
 pub fn age(when: SystemTime) -> String {
-    let secs = SystemTime::now().duration_since(when).map_or(0, |d| d.as_secs());
-    match secs {
-        0..60 => "just now".to_owned(),
-        60..3_600 => format!("{} min ago", secs / 60),
-        3_600..86_400 => format!("{} h ago", secs / 3_600),
-        _ => format!("{} days ago", secs / 86_400),
-    }
+    let secs = |t: SystemTime| t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    zc_core::display::relative_time(secs(SystemTime::now()), secs(when))
 }
 
 fn open_folder(dir: &Path) -> std::io::Result<()> {
@@ -1671,6 +1676,15 @@ fn open_folder(dir: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_auto_clip_title_names_its_event() {
+        assert_eq!(
+            display_name("ZeroClip Auto - Multi-kill 2026-11-30 02-37-48.mp4"),
+            "Auto \u{b7} Multi-kill Nov 30, 02:37"
+        );
+        assert_eq!(display_name("ZeroClip clip 2026-11-30 02-37-48.mp4"), "Nov 30, 02:37");
+    }
 
     fn file(name: &str) -> ClipFile {
         ClipFile {

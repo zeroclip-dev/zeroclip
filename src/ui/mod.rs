@@ -25,9 +25,10 @@ use gpui::{
     px, rgb,
 };
 use zc_core::Hns;
-use zc_core::media::Codec;
 
 use crate::app::{Tab, ZeroClipApp};
+use zc_core::game_name::clean_exe_name;
+
 use components::{mic_indicator::mic_indicator, status_dot::status_dot, tab_button::tab_button};
 use icons::icon;
 
@@ -92,7 +93,7 @@ pub fn shell(
             switch_tab(app, target, window, cx);
         }))
         .when(!fullscreen_media, |d| {
-            d.child(top_bar(app, cx))
+            d.child(top_bar(app, window, cx))
                 .children(focus_prompt::banner(app, cx))
                 .children(focus_prompt::game_closed_banner(app, cx))
                 .children(rescue::banner(app, cx))
@@ -103,7 +104,15 @@ pub fn shell(
         .children(clip_menu::layer(app, window, cx))
 }
 
-fn top_bar(app: &ZeroClipApp, cx: &mut Context<ZeroClipApp>) -> impl IntoElement {
+/// Below this window width the nav tabs drop their labels, so the bar keeps room to drag.
+const COMPACT_NAV_BELOW: f32 = 960.;
+
+fn top_bar(
+    app: &ZeroClipApp,
+    window: &gpui::Window,
+    cx: &mut Context<ZeroClipApp>,
+) -> impl IntoElement {
+    let compact = f32::from(window.viewport_size().width) < COMPACT_NAV_BELOW;
     let status = &app.status;
     let (dot_color, text_color, pill_bg, pill_border, text) = if status.recording {
         (
@@ -136,7 +145,7 @@ fn top_bar(app: &ZeroClipApp, cx: &mut Context<ZeroClipApp>) -> impl IntoElement
         .items_center()
         .gap_1()
         .children(Tab::ALL.into_iter().map(|tab| {
-            tab_button(tab.icon(), tab.label(), app.tab == tab)
+            tab_button(tab.icon(), tab.label(), app.tab == tab, compact)
                 .on_click(cx.listener(move |app, _, window, cx| switch_tab(app, tab, window, cx)))
         }));
     let status_pill = div()
@@ -184,7 +193,7 @@ fn top_bar(app: &ZeroClipApp, cx: &mut Context<ZeroClipApp>) -> impl IntoElement
         )
         .child(tabs)
         // The empty stretch is what you grab to move the window.
-        .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
+        .child(div().flex_1().min_w(px(48.)).h_full().window_control_area(WindowControlArea::Drag))
         .child(status_pill)
         .child(window_button("win-min", "minus", "Minimize", WindowControlArea::Min, false))
         .child(window_button("win-max", "square", "Maximize", WindowControlArea::Max, false))
@@ -264,8 +273,6 @@ fn status_bar(app: &ZeroClipApp) -> impl IntoElement {
         .border_color(rgb(theme::BORDER_SUBTLE))
         .text_size(px(theme::TEXT_MICRO))
         .text_color(rgb(theme::MUTED_FG))
-        .child(status_item("Codec", status.codec.map_or("-", Codec::name)))
-        .child(status_sep())
         .child(status_item(
             "Buffer",
             format!(
@@ -273,11 +280,10 @@ fn status_bar(app: &ZeroClipApp) -> impl IntoElement {
                 human_duration(status.buffered),
                 human_duration(status.buffer_window)
             ),
-        ))
-        .child(status_sep())
-        .child(status_item("Watchdog", format!("{:?}", status.watchdog)))
-        .child(status_sep())
-        .child(status_item("Game", status.game.as_deref().unwrap_or("none")));
+        ));
+    if let Some(game) = status.game.as_deref() {
+        bar = bar.child(status_sep()).child(status_item("Game", clean_exe_name(game)));
+    }
     if let Some(mic_el) = mic {
         bar = bar.child(status_sep()).child(mic_el);
     }
@@ -287,6 +293,11 @@ fn status_bar(app: &ZeroClipApp) -> impl IntoElement {
             .text_color(rgb(theme::TEXT_DIM))
             .child(concat!("v", env!("CARGO_PKG_VERSION"))),
     )
+}
+
+/// "0:05", "1:00": seconds as the clock reads them.
+pub fn clock(secs: u32) -> String {
+    format!("{}:{:02}", secs / 60, secs % 60)
 }
 
 /// "45 s", "2 min", "1 min 30 s".

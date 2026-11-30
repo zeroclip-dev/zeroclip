@@ -13,6 +13,7 @@ use gpui::{
 };
 use zc_core::Hns;
 use zc_core::control::Command;
+use zc_core::game_name::clean_exe_name;
 use zc_core::hotkey::Chord;
 use zc_core::settings::{DvrStorage, MicMode};
 
@@ -21,7 +22,7 @@ use super::clip_menu::{more_button, on_right_click};
 use super::clips::{ClipFile, Kind, Thumbs, age, display_name};
 use super::components::button::{button, button_danger, button_ghost, button_hero};
 use super::components::card::{card, kbd};
-use super::components::game_banner::{BannerStatus, GameBannerProps, game_banner};
+use super::components::game_banner::{GameBannerProps, game_banner};
 use super::components::page_bg::page_background;
 use super::components::status_dot::status_dot;
 use super::{human_duration, icons, theme};
@@ -47,19 +48,11 @@ pub struct HomeView {
     art: ArtCache,
     /// The game being clipped and when it was first seen, for the banner's session state.
     session: Option<(String, Instant, SystemTime)>,
-    /// When the current manual/session recording started, for the banner's live elapsed counter.
-    recording_since: Option<Instant>,
 }
 
 impl HomeView {
     pub fn new(app: WeakEntity<ZeroClipApp>) -> Self {
-        Self {
-            app,
-            thumbs: Thumbs::default(),
-            art: ArtCache::default(),
-            session: None,
-            recording_since: None,
-        }
+        Self { app, thumbs: Thumbs::default(), art: ArtCache::default(), session: None }
     }
 
     /// One recent clip: a 16:9 thumbnail that shows a play button and "..." on hover (and keeps
@@ -80,7 +73,7 @@ impl HomeView {
         let name = display_name(&file.name);
         let when = file.modified.map_or_else(|| "Unknown date".to_owned(), age);
         let sub = match &file.game {
-            Some(game) => format!("{} \u{b7} {when}", game.trim_end_matches(".exe")),
+            Some(game) => format!("{} \u{b7} {when}", clean_exe_name(game)),
             None => when,
         };
         let mut picture = div()
@@ -211,7 +204,6 @@ impl Render for HomeView {
         let (
             game,
             recording,
-            capturing,
             recent_game,
             last_clip_game,
             recent,
@@ -223,7 +215,6 @@ impl Render for HomeView {
             (
                 app.status.game.clone(),
                 app.status.recording,
-                app.status.capturing,
                 app.status.recent_games.first().cloned(),
                 app.clips.files.iter().find_map(|f| f.game.clone()),
                 app.clips.recent_videos(RECENT).cloned().collect::<Vec<_>>(),
@@ -240,14 +231,6 @@ impl Render for HomeView {
             }
             (None, _) => self.session = None,
         }
-        let recording_elapsed = if recording {
-            let since = *self.recording_since.get_or_insert_with(Instant::now);
-            Some(Hns::from_secs(since.elapsed().as_secs() as i64))
-        } else {
-            self.recording_since = None;
-            None
-        };
-
         // Banner target: active game, else most recently detected game, else last recorded game.
         let banner_target: Option<(String, bool)> = game
             .clone()
@@ -325,18 +308,6 @@ impl Render for HomeView {
 
         let now = SystemTime::now();
         let clips_today = count_clips_since(&app.clips.files, now, TODAY_WINDOW);
-        let banner_status = if let Some(elapsed) = recording_elapsed {
-            BannerStatus::Recording { elapsed }
-        } else if capturing {
-            let elapsed = self
-                .session
-                .as_ref()
-                .map(|(_, since, _)| Hns::from_secs(since.elapsed().as_secs() as i64));
-            BannerStatus::Armed { elapsed }
-        } else {
-            BannerStatus::Idle
-        };
-
         // No game known (clips from before games were tagged): show the newest clip's frame.
         let latest_art = thumb_dir
             .as_ref()
@@ -355,7 +326,7 @@ impl Render for HomeView {
                     let title = resolved_art
                         .as_ref()
                         .and_then(|a| a.display_name.clone())
-                        .unwrap_or_else(|| stem.to_owned());
+                        .unwrap_or_else(|| clean_exe_name(stem));
                     let game_clips = app
                         .clips
                         .files
@@ -397,7 +368,6 @@ impl Render for HomeView {
                     game_banner(GameBannerProps {
                         title,
                         eyebrow,
-                        status: banner_status,
                         meta,
                         badge_right,
                         art: resolved_art.map(|a| a.source),
@@ -413,7 +383,6 @@ impl Render for HomeView {
                     game_banner(GameBannerProps {
                         title: "ZeroClip".to_owned(),
                         eyebrow: "Ready to clip",
-                        status: banner_status,
                         meta,
                         badge_right: None,
                         art: latest_art,

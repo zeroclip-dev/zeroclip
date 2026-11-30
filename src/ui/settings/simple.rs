@@ -44,13 +44,31 @@ pub fn current_quality(fps: u32, min_kbps: u32, max_kbps: u32) -> Option<usize> 
     QUALITIES.iter().position(|q| (q.fps, q.min_kbps, q.max_kbps) == (fps, min_kbps, max_kbps))
 }
 
-/// "60 fps, up to 20 Mbps", the line under the choice.
+/// "60 fps, up to 20 Mbps: about YouTube's 1440p 60 fps quality, at most 150 MB a minute.",
+/// the line under the choice.
 pub fn quality_line(q: &Quality) -> String {
-    format!(
-        "{} fps, up to {} Mbps. Higher quality uses more space and memory.",
-        q.fps,
-        q.max_kbps / 1_000
-    )
+    format!("{} fps, up to {} Mbps: {}.", q.fps, q.max_kbps / 1_000, bitrate_reference(q.max_kbps))
+}
+
+/// What a peak bitrate means for people who don't think in kbps: the YouTube upload quality it
+/// matches and the most disk it takes a minute. The comparison uses YouTube's recommended H.264
+/// upload bitrates (8 Mbps for 1080p 30 fps, 12 for 1080p 60, 24 for 1440p 60, 53 for 4K 60):
+/// <https://support.google.com/youtube/answer/1722171>. HEVC needs less for the same look, so
+/// with it the reference undersells the quality, never oversells it.
+pub fn bitrate_reference(max_kbps: u32) -> String {
+    const TIERS: [(u32, &str); 4] = [
+        (8_000, "about YouTube's 1080p 30 fps quality"),
+        (12_000, "about YouTube's 1080p 60 fps quality"),
+        (24_000, "about YouTube's 1440p 60 fps quality"),
+        (53_000, "between YouTube's 1440p and 4K 60 fps quality"),
+    ];
+    let like = TIERS
+        .iter()
+        .find(|(cap, _)| max_kbps <= *cap)
+        .map_or("YouTube's 4K 60 fps quality or better", |(_, like)| like);
+    // kbit/s × 60 s ÷ 8 bits ÷ 1000 = MB a minute.
+    let mb_per_minute = u64::from(max_kbps) * 60 / 8 / 1_000;
+    format!("{like}, at most {mb_per_minute} MB a minute")
 }
 
 /// The video and audio bitrates added together, in bits per second. Settings hold kbit/s.
@@ -104,6 +122,17 @@ pub fn probe_free_space(dir: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bitrate_reference_names_youtube_tier_and_size() {
+        assert_eq!(
+            bitrate_reference(20_000),
+            "about YouTube's 1440p 60 fps quality, at most 150 MB a minute"
+        );
+        assert!(bitrate_reference(8_000).starts_with("about YouTube's 1080p 30 fps"));
+        assert!(bitrate_reference(35_000).starts_with("between YouTube's 1440p and 4K"));
+        assert!(bitrate_reference(100_000).ends_with("at most 750 MB a minute"));
+    }
 
     #[test]
     fn a_fresh_install_is_high_quality() {

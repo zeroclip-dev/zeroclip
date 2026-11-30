@@ -20,6 +20,7 @@ use zc_core::Hns;
 use zc_core::ports::Emit;
 
 pub mod discord;
+pub mod litterbox;
 pub mod youtube;
 
 /// A boxed, sendable future.

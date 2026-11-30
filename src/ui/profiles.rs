@@ -18,9 +18,11 @@ use gpui::{
     transparent_black,
 };
 use zc_core::Hns;
+use zc_core::auto_clip::{AutoClips, AutoGame, CS2_CFG_FILE, cs2_cfg, new_token};
+use zc_core::display::format_size;
 use zc_core::game_name::clean_exe_name;
 use zc_core::profile::{GameProfile, ProfileSet, clamp_window, exe_name};
-use zc_core::settings::{AppTrack, DvrStorage, MAX_APP_TRACKS};
+use zc_core::settings::{AppTrack, AutoClipSettings, DvrStorage, MAX_APP_TRACKS};
 
 use super::components::button::{button, button_danger, button_ghost, button_primary};
 use super::components::exe_icon;
@@ -31,7 +33,7 @@ use super::components::segmented::segmented;
 use super::components::text_field::text_field;
 use super::components::toggle::toggle;
 use super::theme;
-use super::{dvr_megabytes, dvr_ring_megabytes, effective_ceiling, human_duration};
+use super::{clock, dvr_megabytes, dvr_ring_megabytes, effective_ceiling, human_duration};
 use crate::app::ZeroClipApp;
 
 /// Widest the page content grows, so lines stay readable on ultrawide monitors.
@@ -97,6 +99,7 @@ struct Snapshot {
     ceiling_mib: u32,
     icons_dir: PathBuf,
     active_game: Option<String>,
+    auto: AutoClipSettings,
     /// `(exe, window title)` of the windows open now; only filled while something shows them.
     open: Vec<(String, String)>,
 }
@@ -109,6 +112,8 @@ struct RowData {
     secs: u32,
     active: bool,
     icon: Option<PathBuf>,
+    /// Auto clips are on for this game.
+    auto: bool,
 }
 
 /// The Profiles screen.
@@ -150,6 +155,21 @@ pub struct ProfilesView {
     icon_in_flight: HashSet<String>,
     /// Looked-up game titles by lower-case exe name; `None` while the lookup runs or found nothing.
     titles: HashMap<String, Option<String>>,
+    /// Where CS2 keeps its config files, and whether ZeroClip's is there. `None` until looked up.
+    cs2: Option<Cs2Setup>,
+    cs2_looking: bool,
+    /// CS2 was just set up: it must restart to read the file.
+    cs2_restart: bool,
+    cs2_error: Option<String>,
+    nick_focus: FocusHandle,
+}
+
+/// What the CS2 lookup found.
+struct Cs2Setup {
+    /// CS2's `game/csgo/cfg` folder, if CS2 is installed.
+    dir: Option<PathBuf>,
+    /// ZeroClip's config file is in it.
+    present: bool,
 }
 
 impl ProfilesView {
@@ -181,6 +201,11 @@ impl ProfilesView {
             icon_ready: HashSet::new(),
             icon_in_flight: HashSet::new(),
             titles: HashMap::new(),
+            cs2: None,
+            cs2_looking: false,
+            cs2_restart: false,
+            cs2_error: None,
+            nick_focus: cx.focus_handle(),
         }
     }
 
@@ -541,6 +566,7 @@ fn validate_new_exe(profiles: &ProfileSet, raw: &str) -> Result<String, String> 
         exe: exe.clone(),
         buffer_secs: profiles.default.buffer_secs,
         session_recording: false,
+        auto_clips: AutoClips::default(),
     });
     match validate_game_exe(&probe, probe.games.len() - 1) {
         ExeValidation::Duplicate { .. } => Err("That game is already in your list.".to_owned()),
@@ -636,7 +662,7 @@ fn memory_note(
     }
     if storage == DvrStorage::Disk {
         let mb = dvr_ring_megabytes(secs, max_kbps, audio_kbps);
-        return theme::caption(format!("Uses about {mb} MB on disk (ring file)"))
+        return theme::caption(format!("About {} on disk", format_size(mb * 1_000_000)))
             .into_any_element();
     }
     let mb = dvr_megabytes(secs, max_kbps);
@@ -661,7 +687,7 @@ fn memory_note(
             ))
             .into_any_element()
     } else {
-        theme::caption(format!("Uses about {mb} MB of RAM")).into_any_element()
+        theme::caption(format!("About {} of RAM", format_size(mb * 1_000_000))).into_any_element()
     }
 }
 
@@ -682,9 +708,9 @@ fn on_activate_key<E: InteractiveElement>(
     })
 }
 
-/// A program's icon in a rounded tile, or its initials while it has none.
-fn icon_tile(file: Option<PathBuf>, name: &str, size: f32) -> gpui::Div {
-    let tile = div()
+/// The rounded tile behind a game's icon.
+fn tile_frame(size: f32) -> gpui::Div {
+    div()
         .size(px(size))
         .flex_none()
         .flex()
@@ -694,7 +720,17 @@ fn icon_tile(file: Option<PathBuf>, name: &str, size: f32) -> gpui::Div {
         .bg(rgb(theme::MUTED))
         .border_1()
         .border_color(rgb(theme::BORDER))
-        .overflow_hidden();
+        .overflow_hidden()
+}
+
+/// The "All other games" row's tile: a generic gamepad, since it stands for no one program.
+fn all_games_tile(size: f32) -> gpui::Div {
+    tile_frame(size).child(super::icons::icon("gamepad-2", theme::FG_SOFT))
+}
+
+/// A program's icon in a rounded tile, or its initials while it has none.
+fn icon_tile(file: Option<PathBuf>, name: &str, size: f32) -> gpui::Div {
+    let tile = tile_frame(size);
     match file {
         Some(file) => tile.child(img(file).size(px(size - 10.0)).object_fit(ObjectFit::Contain)),
         None => tile.child(
@@ -789,6 +825,93 @@ fn heading(text: &'static str) -> gpui::Div {
     theme::section_heading(text)
 }
 
+/// A switch with a label and a caption. The caller adds the click and key handlers.
+fn switch_row(
+    id: &'static str,
+    label: &'static str,
+    caption: impl Into<SharedString>,
+    on: bool,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .tab_stop(true)
+        .role(Role::Switch)
+        .aria_label(label)
+        .aria_toggled(if on { gpui::Toggled::True } else { gpui::Toggled::False })
+        .border_1()
+        .border_color(transparent_black())
+        .focus_visible(|s| s.border_color(rgb(theme::RING)))
+        .rounded(px(theme::RADIUS_MD))
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap_3()
+        .cursor_pointer()
+        .child(div().pt(px(1.)).child(toggle(
+            SharedString::from(format!("{id}-switch")),
+            on,
+            false,
+        )))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .text_size(px(theme::TEXT_BODY))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(theme::FG))
+                        .child(label),
+                )
+                .child(theme::caption(caption)),
+        )
+}
+
+/// A toggle chip for one event. Dimmed and inert while `enabled` is false.
+fn event_chip(
+    ix: usize,
+    label: &'static str,
+    on: bool,
+    enabled: bool,
+) -> gpui::Stateful<gpui::Div> {
+    let chip = div()
+        .id(("event-chip", ix))
+        .tab_stop(enabled)
+        .role(Role::Switch)
+        .aria_label(label)
+        .aria_toggled(if on { gpui::Toggled::True } else { gpui::Toggled::False })
+        .h(px(theme::CONTROL_H))
+        .px(px(12.))
+        .flex()
+        .flex_none()
+        .items_center()
+        .whitespace_nowrap()
+        .rounded_full()
+        .border_1()
+        .text_size(px(theme::TEXT_BODY))
+        .font_weight(FontWeight::MEDIUM)
+        .focus_visible(|s| s.border_color(rgb(theme::RING)))
+        .child(label);
+    let chip = if on {
+        chip.bg(rgb(theme::BRAND_SOFT))
+            .border_color(rgb(theme::BRAND_BORDER))
+            .text_color(rgb(theme::FG))
+    } else {
+        chip.bg(rgb(theme::CARD)).border_color(rgb(theme::BORDER)).text_color(rgb(theme::FG_SOFT))
+    };
+    if !enabled {
+        return chip.opacity(0.45);
+    }
+    if on {
+        chip.cursor_pointer().hover(|s| s.border_color(rgb(theme::BRAND)))
+    } else {
+        chip.cursor_pointer()
+            .hover(|s| s.bg(rgb(theme::SURFACE_RAISED)).border_color(rgb(theme::BORDER_STRONG)))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Rendering
 // ---------------------------------------------------------------------------
@@ -815,6 +938,7 @@ impl Render for ProfilesView {
                 let app = app_entity.read(cx);
                 (app.paths.icons_dir.clone(), app.status.game.clone())
             };
+            let auto = app_entity.read(cx).draft.settings.auto_clips.clone();
             let open = if needs_apps {
                 app_entity.update(cx, |app, _| {
                     app.open_apps.apps().iter().map(|a| (a.exe.clone(), a.title.clone())).collect()
@@ -832,6 +956,7 @@ impl Render for ProfilesView {
                 ceiling_mib,
                 icons_dir,
                 active_game,
+                auto,
                 open,
             }
         };
@@ -942,6 +1067,7 @@ impl ProfilesView {
             secs: snap.profiles.default.buffer_secs,
             active: is_active_profile(&snap.profiles, snap.active_game.as_deref(), 0),
             icon: None,
+            auto: false,
         });
         for (idx, game) in snap.profiles.games.iter().enumerate() {
             rows.push(RowData {
@@ -951,6 +1077,7 @@ impl ProfilesView {
                 secs: game.buffer_secs,
                 active: is_active_profile(&snap.profiles, snap.active_game.as_deref(), idx + 1),
                 icon: self.icon_file(&game.exe, &snap.icons_dir, cx),
+                auto: game.auto_clips.enabled && AutoGame::from_exe(&game.exe).is_some(),
             });
         }
 
@@ -1076,7 +1203,7 @@ impl ProfilesView {
         let i = row.i;
         let selected = self.sel == i;
         let tile = if i == 0 {
-            icon_tile(None, "All", 32.0)
+            all_games_tile(32.0)
         } else {
             icon_tile(row.icon.clone(), &row.name, 32.0)
         };
@@ -1127,7 +1254,11 @@ impl ProfilesView {
                                 .truncate()
                                 .text_size(px(theme::TEXT_CAPTION))
                                 .text_color(rgb(theme::MUTED_FG))
-                                .child(format!("Keeps {}", duration_words(row.secs))),
+                                .child(if row.auto {
+                                    format!("Keeps {} \u{b7} Auto clips", duration_words(row.secs))
+                                } else {
+                                    format!("Keeps {}", duration_words(row.secs))
+                                }),
                         ),
                 )
                 .children(row.active.then(|| {
@@ -1227,7 +1358,7 @@ impl ProfilesView {
             .items_center()
             .gap_4()
             .child(if is_default {
-                icon_tile(None, "All", 48.0)
+                all_games_tile(48.0)
             } else {
                 icon_tile(row.icon.clone(), &row.name, 48.0)
             })
@@ -1309,47 +1440,22 @@ impl ProfilesView {
                 p.session_recording = !p.session_recording;
             });
         };
-        let session_row = div()
-            .id("session-row")
-            .tab_stop(true)
-            .role(Role::Switch)
-            .aria_label("Record the whole session to disk")
-            .aria_toggled(if session { gpui::Toggled::True } else { gpui::Toggled::False })
-            .border_1()
-            .border_color(transparent_black())
-            .focus_visible(|s| s.border_color(rgb(theme::RING)))
-            .rounded(px(theme::RADIUS_MD))
-            .flex()
-            .flex_row()
-            .items_start()
-            .gap_3()
-            .cursor_pointer()
-            .child(div().pt(px(1.)).child(toggle("session-switch", session, false)))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .text_size(px(theme::TEXT_BODY))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(theme::FG))
-                            .child("Record the whole session to disk"),
-                    )
-                    .child(theme::caption(
-                        "Records from launch until the game closes, in addition to the replay buffer.",
-                    )),
-            )
-            .on_click(cx.listener(move |this, _, _, cx| flip_session(this, cx)))
-            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
-                if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
-                    cx.stop_propagation();
-                    flip_session(this, cx);
-                }
-            }));
+        let session_row = switch_row(
+            "session-row",
+            "Record the whole session to disk",
+            "Records from launch until the game closes, in addition to the replay buffer.",
+            session,
+        )
+        .on_click(cx.listener(move |this, _, _, cx| flip_session(this, cx)))
+        .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                cx.stop_propagation();
+                flip_session(this, cx);
+            }
+        }));
         let session = section(false).child(session_row);
+
+        let auto = self.auto_clips_section(snap, row, window, cx);
 
         let foot = (!is_default).then(|| self.remove_area(&row.name, cx));
 
@@ -1364,9 +1470,213 @@ impl ProfilesView {
                     .child(header)
                     .child(keep)
                     .child(session)
+                    .child(auto)
                     .children(foot),
             ),
         )
+    }
+
+    /// The Auto clips section: the switch, where the game's events come from, and which events save.
+    fn auto_clips_section(
+        &mut self,
+        snap: &Snapshot,
+        row: &RowData,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let i = row.i;
+        let s = section(false).child(heading("Auto clips"));
+        if i == 0 {
+            return s.child(theme::caption(
+                "Saves a clip by itself when something happens in the game. Works in \
+                 Counter-Strike 2 and War Thunder. Add one of them to turn it on.",
+            ));
+        }
+        let profile = &snap.profiles.games[i - 1];
+        let Some(game) = AutoGame::from_exe(&profile.exe) else {
+            return s.child(theme::caption(format!(
+                "Not available for {}. It doesn't share game events, so ZeroClip can't tell when \
+                 something happens.",
+                row.name
+            )));
+        };
+        let auto = &profile.auto_clips;
+        let on = auto.enabled;
+
+        let flip = move |this: &mut Self, cx: &mut Context<Self>| {
+            let i = this.sel;
+            this.edit(cx, |app| {
+                let a = &mut profile_mut(&mut app.draft.settings.profiles, i).auto_clips;
+                a.enabled = !a.enabled;
+            });
+        };
+        let master = if snap.auto.enabled {
+            format!(
+                "Saves {} before and {} after (Settings \u{203a} Auto clips).",
+                clock(snap.auto.before_secs),
+                clock(snap.auto.after_secs)
+            )
+        } else {
+            "Auto clips are off for every game. Turn them on in Settings \u{203a} Auto clips."
+                .to_owned()
+        };
+        let switch = switch_row("auto-row", "Save a clip when something happens", master, on)
+            .on_click(cx.listener(move |this, _, _, cx| flip(this, cx)))
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                    cx.stop_propagation();
+                    flip(this, cx);
+                }
+            }));
+
+        let feed = match game {
+            AutoGame::Cs2 => self.cs2_feed(cx),
+            AutoGame::WarThunder => div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(theme::caption("Your War Thunder name"))
+                .child(
+                    div().max_w(px(280.)).child(
+                        text_field(
+                            "wt-nickname",
+                            &self.nick_focus,
+                            window,
+                            &auto.nickname,
+                            "Nickname",
+                            0.0,
+                            cx.listener(move |this, v: &String, _, cx| {
+                                let name = v.clone();
+                                this.edit(cx, |app| {
+                                    profile_mut(&mut app.draft.settings.profiles, i)
+                                        .auto_clips
+                                        .nickname = name;
+                                });
+                            }),
+                        )
+                        .w_full(),
+                    ),
+                )
+                .child(theme::caption(
+                    "The kill feed lists names, so ZeroClip needs yours to find your kills.",
+                ))
+                .into_any_element(),
+        };
+
+        let chips = game.events().iter().enumerate().map(|(ix, info)| {
+            let id = info.id;
+            let chip = event_chip(ix, info.chip, auto.is_on(game, id), on);
+            if on {
+                chip.on_click(cx.listener(move |this, _, _, cx| {
+                    this.edit(cx, |app| {
+                        profile_mut(&mut app.draft.settings.profiles, i)
+                            .auto_clips
+                            .toggle(game, id);
+                    });
+                }))
+            } else {
+                chip
+            }
+        });
+
+        s.child(switch)
+            .child(feed)
+            .child(theme::caption("Save a clip on"))
+            .child(div().flex().flex_row().flex_wrap().gap(px(6.)).children(chips))
+    }
+
+    /// The CS2 line under the switch: connected, needs setup, or CS2 not found.
+    fn cs2_feed(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if self.cs2.is_none() && !self.cs2_looking {
+            self.look_for_cs2(cx);
+        }
+        let line = div().flex().flex_row().flex_wrap().items_center().gap_2();
+        let mut col = div().flex().flex_col().gap_1();
+        match &self.cs2 {
+            None => col = col.child(theme::caption("Looking for Counter-Strike 2\u{2026}")),
+            Some(Cs2Setup { dir: None, .. }) => {
+                col = col.child(theme::caption(
+                    "Couldn't find Counter-Strike 2 in your Steam libraries.",
+                ));
+            }
+            Some(Cs2Setup { present: true, .. }) => {
+                col = col.child(
+                    line.child(theme::caption("Connected to CS2's game data feed.")).child(
+                        on_activate_key(
+                            link_button("cs2-setup-again", "Set up again")
+                                .on_click(cx.listener(|this, _, _, cx| this.set_up_cs2(cx))),
+                            cx.listener(|this, _: &(), _, cx| this.set_up_cs2(cx)),
+                        ),
+                    ),
+                );
+            }
+            Some(_) => {
+                col = col.child(
+                    line.child(theme::caption(
+                        "Needs a one-time setup. ZeroClip adds one config file to CS2.",
+                    ))
+                    .child(on_activate_key(
+                        button("cs2-setup", "Set up")
+                            .on_click(cx.listener(|this, _, _, cx| this.set_up_cs2(cx))),
+                        cx.listener(|this, _: &(), _, cx| this.set_up_cs2(cx)),
+                    )),
+                );
+            }
+        }
+        if self.cs2_restart {
+            col = col.child(theme::caption("Restart CS2 to finish."));
+        }
+        if let Some(error) = &self.cs2_error {
+            col = col.child(
+                div()
+                    .text_size(px(theme::TEXT_CAPTION))
+                    .text_color(rgb(theme::DANGER))
+                    .child(error.clone()),
+            );
+        }
+        col.into_any_element()
+    }
+
+    /// Looks for CS2's config folder in the background, once.
+    fn look_for_cs2(&mut self, cx: &mut Context<Self>) {
+        self.cs2_looking = true;
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_executor()
+                .spawn(async {
+                    let dir = super::art::cs2_cfg_dir();
+                    let present = dir.as_ref().is_some_and(|d| d.join(CS2_CFG_FILE).is_file());
+                    Cs2Setup { dir, present }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.cs2 = Some(found);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Writes ZeroClip's config file into CS2's folder, with the secret the engine checks.
+    fn set_up_cs2(&mut self, cx: &mut Context<Self>) {
+        let Some(dir) = self.cs2.as_ref().and_then(|c| c.dir.clone()) else { return };
+        let mut token = String::new();
+        self.edit(cx, |app| {
+            let t = &mut app.draft.settings.auto_clips.cs2_token;
+            if t.is_empty() {
+                *t = new_token();
+            }
+            token.clone_from(t);
+        });
+        match std::fs::write(dir.join(CS2_CFG_FILE), cs2_cfg(&token)) {
+            Ok(()) => {
+                self.cs2 = Some(Cs2Setup { dir: Some(dir), present: true });
+                self.cs2_restart = true;
+                self.cs2_error = None;
+            }
+            Err(e) => self.cs2_error = Some(format!("Couldn't write the config file: {e}")),
+        }
+        cx.notify();
     }
 
     /// The inline editor for the selected game's executable name. Enter or Done finishes it.
@@ -1963,12 +2273,22 @@ mod tests {
     use super::*;
 
     fn profile(exe: &str) -> GameProfile {
-        GameProfile { exe: exe.to_owned(), buffer_secs: 60, session_recording: false }
+        GameProfile {
+            exe: exe.to_owned(),
+            buffer_secs: 60,
+            session_recording: false,
+            auto_clips: AutoClips::default(),
+        }
     }
 
     fn set_with(exes: &[&str]) -> ProfileSet {
         ProfileSet {
-            default: GameProfile { exe: "*".into(), buffer_secs: 60, session_recording: false },
+            default: GameProfile {
+                exe: "*".into(),
+                buffer_secs: 60,
+                session_recording: false,
+                auto_clips: AutoClips::default(),
+            },
             games: exes.iter().map(|e| profile(e)).collect(),
         }
     }

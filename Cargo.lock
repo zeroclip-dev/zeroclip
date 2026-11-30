@@ -5885,6 +5885,7 @@ dependencies = [
 name = "zc-engine"
 version = "0.1.6"
 dependencies = [
+ "serde_json",
  "thiserror 2.0.20",
  "time",
  "tracing",
@@ -5989,6 +5990,7 @@ dependencies = [
  "tray-icon",
  "zc-audio",
  "zc-core",
+ "zc-destinations",
  "zc-editor",
  "zc-engine",
  "zc-input",

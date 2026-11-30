@@ -19,6 +19,7 @@
 //! | [`r6_replay`] | parser for Rainbow Six Siege match replays (`.rec`): local kills and plant, as clip offsets |
 //! | [`hotkey`] | keys, chords and the chord matcher |
 //! | [`backoff`] | retry schedule for HDCP-protected content |
+//! | [`display`] | relative times, file-stamp titles and sizes for the UI |
 //! | [`dsp`] | the mic dynamics compressor |
 //! | [`ports`] | the traits Windows adapters implement |
 //! | [`control`] | commands to, and events from, the engine |
@@ -28,9 +29,11 @@
 //! `#[ignore = "spec: …"]`. Run `cargo test -p zc-core -- --ignored` to see what is
 //! left; see `CONTRIBUTING.md` for the workflow.
 
+pub mod auto_clip;
 pub mod backoff;
 pub mod bookmarks;
 pub mod control;
+pub mod display;
 pub mod dsp;
 pub mod dvr;
 pub mod focus_prompt;

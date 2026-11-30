@@ -1,0 +1,263 @@
+//! Auto clips: the games ZeroClip can watch, the events it can save a clip for, and each
+//! profile's switches. Pure data; the event sources live in `zc-engine`.
+
+use serde::{Deserialize, Serialize};
+
+use crate::profile::exe_name;
+
+/// Games that share what happens in them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoGame {
+    /// Counter-Strike 2, through Game State Integration.
+    Cs2,
+    /// War Thunder, through its local API.
+    WarThunder,
+}
+
+/// One thing that can happen in a game.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EventInfo {
+    /// Stable id, stored in profiles.
+    pub id: &'static str,
+    /// What a toast and a clip title call it.
+    pub name: &'static str,
+    /// What the toggle chip says.
+    pub chip: &'static str,
+    /// Whether a new profile has it on.
+    pub default_on: bool,
+}
+
+const fn ev(id: &'static str, name: &'static str, default_on: bool) -> EventInfo {
+    EventInfo { id, name, chip: name, default_on }
+}
+
+const MULTI_KILL: EventInfo =
+    EventInfo { id: "multi_kill", name: "Multi-kill", chip: "Multi-kill (2+)", default_on: true };
+
+const CS2_EVENTS: [EventInfo; 8] = [
+    ev("kill", "Kill", false),
+    ev("headshot", "Headshot", false),
+    MULTI_KILL,
+    ev("ace", "Ace", true),
+    ev("mvp", "Round MVP", true),
+    ev("bomb_planted", "Bomb planted", false),
+    ev("bomb_defused", "Bomb defused", true),
+    ev("death", "Death", false),
+];
+
+const WT_EVENTS: [EventInfo; 4] = [
+    ev("kill", "Kill", true),
+    MULTI_KILL,
+    ev("set_afire", "Set on fire", false),
+    ev("death", "Death", false),
+];
+
+/// Event ids, most notable first. Decides the title of a clip that joins several events.
+const NOTABLE: [&str; 9] = [
+    "ace",
+    "multi_kill",
+    "mvp",
+    "bomb_defused",
+    "headshot",
+    "bomb_planted",
+    "kill",
+    "set_afire",
+    "death",
+];
+
+impl AutoGame {
+    /// The game running `exe` (a file name or a path), if auto clips support it.
+    #[must_use]
+    pub fn from_exe(exe: &str) -> Option<Self> {
+        let name = exe_name(exe);
+        [Self::Cs2, Self::WarThunder].into_iter().find(|g| g.exe().eq_ignore_ascii_case(name))
+    }
+
+    /// The executable the game's profile is keyed by.
+    #[must_use]
+    pub fn exe(self) -> &'static str {
+        match self {
+            Self::Cs2 => "cs2.exe",
+            Self::WarThunder => "aces.exe",
+        }
+    }
+
+    /// The game's name.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Cs2 => "Counter-Strike 2",
+            Self::WarThunder => "War Thunder",
+        }
+    }
+
+    /// The events the game offers, in the order the profile shows them.
+    #[must_use]
+    pub fn events(self) -> &'static [EventInfo] {
+        match self {
+            Self::Cs2 => &CS2_EVENTS,
+            Self::WarThunder => &WT_EVENTS,
+        }
+    }
+}
+
+/// An event's display name, from its id.
+#[must_use]
+pub fn event_name(id: &str) -> Option<&'static str> {
+    CS2_EVENTS.iter().chain(&WT_EVENTS).find(|e| e.id == id).map(|e| e.name)
+}
+
+/// The id of the more notable of two events (the first wins a tie).
+#[must_use]
+pub fn more_notable<'a>(a: &'a str, b: &'a str) -> &'a str {
+    let rank = |id: &str| NOTABLE.iter().position(|n| *n == id).unwrap_or(NOTABLE.len());
+    if rank(b) < rank(a) { b } else { a }
+}
+
+/// The label in a saved clip's file name: `Auto - Ace`. The Clips screen shows it as `Auto · Ace`.
+#[must_use]
+pub fn file_label(id: &str) -> String {
+    format!("Auto - {}", event_name(id).unwrap_or("Event"))
+}
+
+/// The port CS2 posts its game state to. The config file names it, and the engine listens on it.
+pub const CS2_PORT: u16 = 27632;
+
+/// The file name CS2 looks for in `game/csgo/cfg` to learn where to send its game state.
+pub const CS2_CFG_FILE: &str = "gamestate_integration_zeroclip.cfg";
+
+/// The text of CS2's Game State Integration file: where to post, the secret to sign with, and the
+/// parts of the game to report (the player's own counters, the round and the map).
+#[must_use]
+pub fn cs2_cfg(token: &str) -> String {
+    format!(
+        "\"ZeroClip\"\n{{\n\
+         \t\"uri\" \"http://127.0.0.1:{CS2_PORT}/\"\n\
+         \t\"timeout\" \"5.0\"\n\
+         \t\"buffer\" \"0.1\"\n\
+         \t\"throttle\" \"0.1\"\n\
+         \t\"heartbeat\" \"10.0\"\n\
+         \t\"auth\"\n\t{{\n\t\t\"token\" \"{token}\"\n\t}}\n\
+         \t\"data\"\n\t{{\n\
+         \t\t\"provider\" \"1\"\n\
+         \t\t\"map\" \"1\"\n\
+         \t\t\"round\" \"1\"\n\
+         \t\t\"player_id\" \"1\"\n\
+         \t\t\"player_state\" \"1\"\n\
+         \t\t\"player_match_stats\" \"1\"\n\
+         \t}}\n}}\n"
+    )
+}
+
+/// A fresh random secret for the config file: 128 bits as hex, from the OS-seeded hasher keys the
+/// standard library already uses to protect its hash maps.
+#[must_use]
+pub fn new_token() -> String {
+    use std::hash::{BuildHasher, Hasher, RandomState};
+    let word = || RandomState::new().build_hasher().finish();
+    format!("{:016x}{:016x}", word(), word())
+}
+
+/// A profile's auto clip switches.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoClips {
+    /// Save a clip when something happens in this game.
+    pub enabled: bool,
+    /// Ids of the events that save a clip. `None` means the game's defaults.
+    pub events: Option<Vec<String>>,
+    /// The player's in-game name (War Thunder only: its API doesn't say who you are).
+    pub nickname: String,
+}
+
+impl AutoClips {
+    /// Whether event `id` of `game` saves a clip.
+    #[must_use]
+    pub fn is_on(&self, game: AutoGame, id: &str) -> bool {
+        match &self.events {
+            Some(ids) => ids.iter().any(|i| i == id),
+            None => game.events().iter().any(|e| e.id == id && e.default_on),
+        }
+    }
+
+    /// Ids of the events that save a clip, in the game's order.
+    #[must_use]
+    pub fn active_events(&self, game: AutoGame) -> Vec<String> {
+        game.events().iter().filter(|e| self.is_on(game, e.id)).map(|e| e.id.to_owned()).collect()
+    }
+
+    /// Flips event `id` of `game`.
+    pub fn toggle(&mut self, game: AutoGame, id: &str) {
+        let mut ids = self.active_events(game);
+        match ids.iter().position(|i| i == id) {
+            Some(at) => {
+                ids.remove(at);
+            }
+            None => ids.push(id.to_owned()),
+        }
+        self.events = Some(ids);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn games_are_found_by_exe_name() {
+        assert_eq!(AutoGame::from_exe(r"C:\x\CS2.exe"), Some(AutoGame::Cs2));
+        assert_eq!(AutoGame::from_exe("aces.exe"), Some(AutoGame::WarThunder));
+        assert_eq!(AutoGame::from_exe("valorant.exe"), None);
+        assert_eq!(AutoGame::from_exe("*"), None);
+    }
+
+    #[test]
+    fn defaults_follow_the_game() {
+        let a = AutoClips::default();
+        assert_eq!(a.active_events(AutoGame::Cs2), ["multi_kill", "ace", "mvp", "bomb_defused"]);
+        assert_eq!(a.active_events(AutoGame::WarThunder), ["kill", "multi_kill"]);
+    }
+
+    #[test]
+    fn toggling_keeps_the_games_order() {
+        let mut a = AutoClips::default();
+        a.toggle(AutoGame::Cs2, "kill");
+        a.toggle(AutoGame::Cs2, "ace");
+        assert_eq!(a.active_events(AutoGame::Cs2), ["kill", "multi_kill", "mvp", "bomb_defused"]);
+        assert!(a.is_on(AutoGame::Cs2, "kill") && !a.is_on(AutoGame::Cs2, "ace"));
+    }
+
+    #[test]
+    fn an_old_profile_without_auto_clips_loads_with_defaults() {
+        let a: AutoClips = toml::from_str("").unwrap();
+        assert!(!a.enabled && a.events.is_none() && a.nickname.is_empty());
+        let round: AutoClips = toml::from_str(&toml::to_string(&a).unwrap()).unwrap();
+        assert_eq!(round, a);
+    }
+
+    #[test]
+    fn cs2_cfg_names_the_port_the_token_and_the_data_it_needs() {
+        let cfg = cs2_cfg("abc123");
+        assert!(cfg.starts_with("\"ZeroClip\"\n{"));
+        assert!(cfg.contains("\"uri\" \"http://127.0.0.1:27632/\""));
+        assert!(cfg.contains("\"token\" \"abc123\""));
+        for key in ["provider", "map", "round", "player_id", "player_state", "player_match_stats"] {
+            assert!(cfg.contains(&format!("\"{key}\" \"1\"")), "{key}");
+        }
+        assert_eq!(cfg.matches('{').count(), cfg.matches('}').count());
+    }
+
+    #[test]
+    fn tokens_are_32_hex_digits_and_differ() {
+        let (a, b) = (new_token(), new_token());
+        assert!(a.len() == 32 && a.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
+    }
+    #[test]
+    fn the_more_notable_event_names_a_joined_clip() {
+        assert_eq!(more_notable("kill", "ace"), "ace");
+        assert_eq!(more_notable("multi_kill", "kill"), "multi_kill");
+        assert_eq!(more_notable("death", "death"), "death");
+        assert_eq!(file_label("multi_kill"), "Auto - Multi-kill");
+    }
+}

@@ -23,12 +23,13 @@ use std::time::{Duration, Instant};
 use gpui::{
     AnyElement, BorderStyle, Bounds, Context, Corners, Edges, ExternalPaths, FocusHandle,
     FontWeight, ImageSource, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement, PathBuilder, Pixels, Render,
-    RenderImage, Role, ScrollDelta, ScrollWheelEvent, SharedString,
+    MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement, PathBuilder, PathPromptOptions,
+    Pixels, Render, RenderImage, Role, ScrollDelta, ScrollWheelEvent, SharedString,
     StatefulInteractiveElement as _, Styled, StyledImage as _, WeakEntity, Window, canvas, div,
     fill, img, point, px, quad, relative, rgb, rgba, size, transparent_black,
 };
 use zc_core::Hns;
+use zc_core::display::format_size;
 use zc_core::settings::{EditorSettings, FinishChoice, PlayerSettings};
 use zc_editor::concat::StreamInfo;
 use zc_editor::ffmpeg::{AudioEdit, Ffmpeg, FfmpegError, ProbeInfo};
@@ -41,16 +42,19 @@ use self::player::{
     Item, Player, Sound, clamp_volume, pause_on_focus_loss, step_volume, volume_gain, volume_icon,
 };
 use self::thumb_cache::{ThumbCache, ThumbKey};
+use super::clips::{
+    ClipFile, GRID_GAP, Thumbs, age, card_picture, clip_card, display_name, grid_card_width,
+};
 use super::components::{
     button::{button, button_danger, button_ghost, button_primary, button_primary_if},
-    card::{card, kbd},
+    card::kbd,
     labeled_toggle::labeled_toggle,
     number_stepper::{Stepper, number_stepper},
     slider::{SliderState, slider},
     status_dot::status_dot,
 };
 use super::icons::icon;
-use super::{human_duration, theme};
+use super::theme;
 use crate::app::{NoticeLevel, ZeroClipApp};
 
 /// Peaks stored per waveform, and the sample rate they are computed from.
@@ -76,14 +80,12 @@ const VIDEO_MAX: f32 = 760.0;
 /// The slim inspector beside the picture, and the window width from which it sits beside it.
 const SIDE_WIDTH: f32 = 320.0;
 const WIDE: f32 = 1_020.0;
-/// Below `WIDE`, inspector and export sit side-by-side under the timeline from this width up.
-const SPLIT_BELOW: f32 = 680.0;
 /// How often the picture is refreshed while playing.
 const TICK: Duration = Duration::from_millis(16);
 /// Minimum interval between background thumbnail visibility scans while playing/scrolling.
 const THUMB_SCAN_THROTTLE: Duration = Duration::from_millis(150);
 /// Pieces are tinted in turn so neighbours read as separate.
-const TINTS: [u32; 2] = [theme::BRAND_SOFT, theme::PIECE_ALT];
+const TINTS: [u32; 2] = [theme::SURFACE_RAISED, theme::PIECE_ALT];
 
 /// How far (px) a press on a piece must move before it becomes a reorder drag, so a click still
 /// just selects without surprise jumps.
@@ -182,7 +184,8 @@ pub struct EditorView {
     player: Player,
     /// Whether a task is already ticking the player.
     ticking: bool,
-    picking: bool,
+    /// Thumbnails for the clip picker of the empty editor.
+    clip_thumbs: Thumbs,
     export: Export,
     /// The "what now?" choice is showing.
     finishing: bool,
@@ -294,6 +297,9 @@ struct TrimDrag {
     before: Option<HistorySnapshot>,
 }
 
+/// Most clips the empty editor offers.
+const PICKER_CLIPS: usize = 24;
+
 impl EditorView {
     pub fn new(app: WeakEntity<ZeroClipApp>) -> Self {
         let player = Player::default();
@@ -340,7 +346,7 @@ impl EditorView {
             persist_gen: 0,
             player,
             ticking: false,
-            picking: false,
+            clip_thumbs: Thumbs::default(),
             export: Export::Idle,
             finishing: false,
             confirm_close: false,
@@ -434,7 +440,6 @@ impl EditorView {
         self.scrub_pending = None;
         self.player.reset();
         self.sync_live_mix();
-        self.picking = false;
         self.finishing = false;
         self.confirm_close = false;
         self.range = None;
@@ -457,7 +462,6 @@ impl EditorView {
         let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         self.loading.push(name);
         self.problem = None;
-        self.picking = false;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -2489,9 +2493,7 @@ fn track_name(i: usize) -> String {
 
 /// `m:ss.t`, for the player's clock.
 fn clock(t: Hns) -> String {
-    let secs = t.as_secs_f64().max(0.0);
-    let whole = secs as u64;
-    format!("{}:{:02}.{}", whole / 60, whole % 60, ((secs - whole as f64) * 10.0) as u64)
+    model::secs_label(t)
 }
 
 fn with_alpha(hex: u32, a: f32) -> gpui::Rgba {
@@ -2610,7 +2612,6 @@ impl Render for EditorView {
         let share = if self.editing { VIDEO_SHARE } else { 0.68 };
         let video_height = (vp_h * share).clamp(VIDEO_MIN, VIDEO_MAX * 1.5);
         let wide = vp_w >= WIDE;
-        let split_below = vp_w >= SPLIT_BELOW;
 
         let empty = self.timeline.pieces.is_empty() && self.loading.is_empty();
         let tracks = self.timeline.pieces.first().map_or(0, |p| p.tracks.len());
@@ -2620,12 +2621,10 @@ impl Render for EditorView {
         let available_h = (vp_h - 76.0).max(0.0);
         let extra_h = (if self.problem.is_some() { 48.0 } else { 0.0 })
             + (if self.loading.is_empty() { 0.0 } else { 48.0 })
-            + (if self.picking { 248.0 } else { 0.0 })
             + (if self.confirm_close { 148.0 } else { 0.0 });
         // Flex-fill when the viewport comfortably holds the full stage + timeline; fall back to
         // page scrolling on compact windows (such as 760x500) or when many tracks are expanded.
         let est_timeline_h = 168.0 + shown_tracks as f32 * 72.0;
-        let flex_empty = empty && (!self.picking || available_h >= 240.0 + 248.0 + 84.0);
         let flex_watch = !self.timeline.pieces.is_empty()
             && !self.editing
             && available_h >= VIDEO_MIN + 150.0 + extra_h;
@@ -2633,7 +2632,7 @@ impl Render for EditorView {
             && self.editing
             && wide
             && available_h >= 84.0 + est_timeline_h + extra_h + VIDEO_MIN + 64.0;
-        let flex_fill = flex_empty || flex_watch || flex_edit;
+        let flex_fill = empty || flex_watch || flex_edit;
 
         let mut page = div()
             .id("editor-page")
@@ -2644,9 +2643,9 @@ impl Render for EditorView {
             .gap_3()
             .px_4()
             .py_3()
-            .border_2()
+            .border_1()
             .border_color(rgb(theme::BG))
-            .drag_over::<ExternalPaths>(|s, _, _, _| s.border_color(rgb(theme::BRAND)))
+            .drag_over::<ExternalPaths>(|s, _, _, _| s.border_color(rgb(theme::BRAND_BORDER)))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 this.add_paths(paths.paths(), cx);
             }))
@@ -2743,10 +2742,7 @@ impl Render for EditorView {
             );
         }
         if empty {
-            page = page.child(self.drop_zone(flex_empty, cx));
-        }
-        if self.picking {
-            page = page.child(self.picker(cx));
+            page = page.child(self.empty_view(vp_w, cx));
         }
         if self.confirm_close {
             page = page.child(self.close_prompt(cx));
@@ -2776,9 +2772,9 @@ impl Render for EditorView {
                     .flex_col()
                     .gap_3();
                 if export_priority {
-                    side = side.child(self.finish_card(cx)).children(self.inspector(cx));
+                    side = side.children(self.finish_card(cx)).children(self.inspector(cx));
                 } else {
-                    side = side.children(self.inspector(cx)).child(self.finish_card(cx));
+                    side = side.children(self.inspector(cx)).children(self.finish_card(cx));
                 }
                 let top = div()
                     .w_full()
@@ -2800,9 +2796,9 @@ impl Render for EditorView {
             } else if wide {
                 let mut side = div().w(px(SIDE_WIDTH)).flex_none().flex().flex_col().gap_3();
                 if export_priority {
-                    side = side.child(self.finish_card(cx)).children(self.inspector(cx));
+                    side = side.children(self.finish_card(cx)).children(self.inspector(cx));
                 } else {
-                    side = side.children(self.inspector(cx)).child(self.finish_card(cx));
+                    side = side.children(self.inspector(cx)).children(self.finish_card(cx));
                 }
                 let top = div()
                     .w_full()
@@ -2814,33 +2810,14 @@ impl Render for EditorView {
                     .child(side);
                 page = page.child(top).child(self.timeline_view(cx));
             } else {
-                let inspector = self.inspector(cx);
-                let finish = self.finish_card(cx);
-                let below = match (split_below, inspector) {
-                    (true, Some(insp)) if export_priority => div()
-                        .w_full()
-                        .flex()
-                        .flex_row()
-                        .items_start()
-                        .gap_3()
-                        .child(div().w(px(276.)).flex_none().child(finish))
-                        .child(div().flex_1().min_w_0().child(insp)),
-                    (true, Some(insp)) => div()
-                        .w_full()
-                        .flex()
-                        .flex_row()
-                        .items_start()
-                        .gap_3()
-                        .child(div().flex_1().min_w_0().child(insp))
-                        .child(div().w(px(276.)).flex_none().child(finish)),
-                    (_, Some(insp)) if export_priority => {
-                        div().w_full().flex().flex_col().gap_3().child(finish).child(insp)
-                    }
-                    (_, Some(insp)) => {
-                        div().w_full().flex().flex_col().gap_3().child(insp).child(finish)
-                    }
-                    (_, None) => div().w_full().child(finish),
+                let inspector = self.inspector(cx).map(|i| i.into_any_element());
+                let finish = self.finish_card(cx).map(|f| f.into_any_element());
+                let below: Vec<AnyElement> = if export_priority {
+                    finish.into_iter().chain(inspector).collect()
+                } else {
+                    inspector.into_iter().chain(finish).collect()
                 };
+                let below = div().w_full().flex().flex_col().gap_3().children(below);
                 if export_priority {
                     page = page
                         .child(below)
@@ -2867,7 +2844,7 @@ impl EditorView {
                 "{} {} \u{00b7} {}",
                 self.timeline.pieces.len(),
                 if self.timeline.pieces.len() == 1 { "piece" } else { "pieces" },
-                human_duration(self.timeline.total())
+                model::secs_label(self.timeline.total())
             )
         });
         let mut actions = div().flex().flex_row().items_center().gap_2();
@@ -2889,10 +2866,7 @@ impl EditorView {
         actions = actions.child(
             button("editor-pick", "Add clip")
                 .child(icon("plus", theme::FG_SOFT).size(px(14.)))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.picking = !this.picking;
-                    cx.notify();
-                })),
+                .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))),
         );
         if has_pieces {
             actions = actions.child(
@@ -2932,139 +2906,153 @@ impl EditorView {
             .child(theme::page_title("Editor"))
             .children(length.map(|meta| {
                 div()
-                    .h(px(24.))
-                    .px(px(10.))
-                    .flex()
-                    .items_center()
-                    .rounded_full()
-                    .bg(rgb(theme::SURFACE_RAISED))
-                    .border_1()
-                    .border_color(rgb(theme::BORDER))
                     .text_size(px(theme::TEXT_CAPTION))
-                    .font_weight(FontWeight::MEDIUM)
                     .font_features(tabular_features())
-                    .text_color(rgb(theme::FG_SOFT))
+                    .text_color(rgb(theme::MUTED_FG))
                     .child(meta)
             }))
             .child(div().flex_1())
             .child(actions)
     }
 
-    /// The empty editor: a full-height dashed target for dropping a video, with a clear primary
-    /// action to choose a clip and a Ctrl+V hint.
-    fn drop_zone(&self, fill: bool, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        let mut zone = div()
-            .id("editor-drop")
-            .tab_stop(true)
-            .role(Role::Button)
-            .aria_label("Drop a video here or choose one of your clips")
-            .w_full()
-            .p_6()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_4()
-            .rounded(px(theme::RADIUS_LG))
-            .border_2()
-            .border_dashed()
-            .border_color(rgb(theme::BORDER_STRONG))
-            .focus_visible(|s| s.border_color(rgb(theme::RING)))
-            .bg(rgb(theme::CARD))
-            .cursor_pointer()
-            .hover(|s| s.bg(rgb(theme::SURFACE_RAISED)).border_color(rgb(theme::BRAND_BORDER)))
-            .active(|s| s.bg(rgb(theme::ACCENT)))
-            .drag_over::<ExternalPaths>(|s, _, _, _| {
-                s.bg(rgb(theme::BRAND_SOFT)).border_color(rgb(theme::BRAND))
-            });
-        zone = if fill { zone.flex_1().min_h(px(240.)) } else { zone.min_h(px(220.)) };
-        zone.child(
-            div()
-                .size(px(56.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded_full()
-                .bg(rgb(theme::BRAND_SOFT))
-                .border_1()
-                .border_color(rgb(theme::BRAND_BORDER))
-                .child(icon("film", theme::BRAND).size(px(24.))),
-        )
-        .child(
-            div()
+    /// The empty editor and its clip picker in one screen: recent clips as cards, a click loads
+    /// one. The whole page is the drop target (see `render`).
+    fn empty_view(&mut self, vp_w: f32, cx: &mut Context<Self>) -> gpui::Div {
+        let Some(app) = self.app.upgrade() else { return div() };
+        let dir = app.read(cx).output_dir();
+        let (clips, thumb_dir, ffmpeg_path) = app.update(cx, |app, _| {
+            app.clips.ensure_scanned(&dir);
+            (
+                app.clips.recent_videos(PICKER_CLIPS).cloned().collect::<Vec<ClipFile>>(),
+                app.paths.db_file.parent().map(|data| data.join("thumbs")),
+                app.settings.editor.ffmpeg_path.clone(),
+            )
+        });
+        if let Some(thumb_dir) = &thumb_dir {
+            let mut thumbs = std::mem::take(&mut self.clip_thumbs);
+            thumbs.ensure(
+                clips.iter(),
+                thumb_dir,
+                ffmpeg_path,
+                |this: &mut Self| &mut this.clip_thumbs,
+                cx,
+            );
+            self.clip_thumbs = thumbs;
+        }
+        if clips.is_empty() {
+            return div()
+                .flex_1()
                 .flex()
                 .flex_col()
                 .items_center()
-                .gap_1()
+                .justify_center()
+                .gap_2()
+                .child(icon("film", theme::MUTED_FG).size(px(28.)))
+                .child(theme::section_heading("No clips yet"))
+                .child(muted("Saved clips will show up here"))
                 .child(
+                    div().pt_2().child(
+                        button_primary("editor-empty-add", "Add clip")
+                            .child(icon("plus", theme::PRIMARY_FG).size(px(14.)))
+                            .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))),
+                    ),
+                );
+        }
+        // The page pads 16 px a side and keeps a 1 px border.
+        let card_w = grid_card_width(vp_w - 2.0 * 16.0 - 2.0);
+        let cards = clips.iter().enumerate().map(|(i, file)| {
+            let thumb = thumb_dir.as_ref().and_then(|d| self.clip_thumbs.get(d, file));
+            let meta = format!(
+                "{} \u{b7} {}",
+                format_size(file.size_bytes),
+                file.modified.map_or_else(|| "Unknown date".to_owned(), age)
+            );
+            let path = file.path.clone();
+            clip_card(
+                ("editor-clip", i),
+                card_w,
+                false,
+                display_name(&file.name),
+                meta,
+                card_picture(thumb, card_w),
+                None::<gpui::Div>,
+            )
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| this.open_clip(path.clone(), cx)))
+        });
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(theme::section_heading("Pick a clip to edit"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .text_size(px(theme::TEXT_CAPTION))
+                            .text_color(rgb(theme::MUTED_FG))
+                            .child("Or drop a video here, or paste a path with")
+                            .child(kbd("Ctrl+V")),
+                    ),
+            )
+            .child(
+                div().id("editor-clips").flex_1().min_h_0().overflow_y_scroll().child(
                     div()
-                        .text_size(px(16.))
-                        .line_height(px(22.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::FG))
-                        .child("Add a clip to start editing"),
-                )
-                .child(
-                    div()
-                        .text_size(px(theme::TEXT_BODY))
-                        .line_height(px(18.))
-                        .text_color(rgb(theme::MUTED_FG))
-                        .child(if self.picking {
-                            "Pick one of your clips below"
-                        } else if !self.undo.is_empty() {
-                            "Drop an MP4 or MKV anywhere on this window, choose one below, or press Ctrl+Z to undo."
-                        } else {
-                            "Drop an MP4 or MKV anywhere on this window, or choose one below"
-                        }),
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .content_start()
+                        .gap(px(GRID_GAP))
+                        .children(cards),
                 ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child(
-                    button_primary(
-                        "editor-choose",
-                        if self.picking { "Hide clips" } else { "Choose a clip" },
-                    )
-                    .h(px(theme::CONTROL_H_LG))
-                    .px_4()
-                    .child(icon("folder-open", theme::PRIMARY_FG).size(px(15.)))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.picking = !this.picking;
-                        cx.notify();
-                    })),
+            )
+    }
+
+    /// Opens the system file picker and adds the chosen videos. GPUI runs the dialog off the
+    /// event handler; a blocking dialog inside a click handler aborts the app (see
+    /// `app::pick_folder`).
+    fn pick_files(&mut self, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Add clip".into()),
+        });
+        cx.spawn(async move |this, cx| match chosen.await {
+            Ok(Ok(Some(paths))) => {
+                let _ = this.update(cx, |this, cx| this.add_paths(&paths, cx));
+            }
+            Ok(Err(error)) => tracing::warn!(%error, "file picker failed"),
+            _ => {}
+        })
+        .detach();
+    }
+
+    /// A clip picked from the empty editor: opens a project on it with the app's saved choices.
+    fn open_clip(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let (finish, ffmpeg, store, bitrate) = self
+            .app
+            .upgrade()
+            .map(|a| {
+                let a = a.read(cx);
+                (
+                    Some(a.settings.editor.finish),
+                    a.settings.editor.ffmpeg_path.clone(),
+                    a.store.clone(),
+                    a.settings.audio.bitrate_kbps * 1_000,
                 )
-                .children((!self.undo.is_empty()).then(|| {
-                    button("drop-undo", "Undo")
-                        .h(px(theme::CONTROL_H_LG))
-                        .px_4()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.step_history(false, cx);
-                        }))
-                })),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .text_size(px(theme::TEXT_CAPTION))
-                .text_color(rgb(theme::MUTED_FG))
-                .child("Or paste a file or path with")
-                .child(kbd("Ctrl+V")),
-        )
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.picking = !this.picking;
-            cx.notify();
-        }))
+            })
+            .unwrap_or((None, None, None, self.bitrate_bps));
+        self.open(path, false, finish, ffmpeg, store, bitrate, cx);
     }
 
     /// Asks before closing the project, since closing drops every edit.
@@ -3102,91 +3090,6 @@ impl EditorView {
                         },
                     ))),
             )
-    }
-
-    /// The video clips of the output folder; picking one adds it. Dropping a file on the editor or
-    /// pasting its path (Ctrl+V) works too.
-    fn picker(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let Some(app) = self.app.upgrade() else { return div() };
-        let dir = app.read(cx).output_dir();
-        let videos = app.update(cx, |app, _| {
-            app.clips.ensure_scanned(&dir);
-            app.clips.videos()
-        });
-        let body = if videos.is_empty() {
-            div()
-                .p_3()
-                .rounded(px(theme::RADIUS_MD))
-                .bg(rgb(theme::SURFACE_INSET))
-                .border_1()
-                .border_color(rgb(theme::BORDER_SUBTLE))
-                .child(muted("No videos yet. Saved clips will show up here."))
-                .into_any_element()
-        } else {
-            div()
-                .id("editor-picker")
-                .max_h(px(180.))
-                .overflow_y_scroll()
-                .p_1()
-                .rounded(px(theme::RADIUS_MD))
-                .bg(rgb(theme::SURFACE_INSET))
-                .border_1()
-                .border_color(rgb(theme::BORDER_SUBTLE))
-                .flex()
-                .flex_col()
-                .gap_1()
-                .children(videos.into_iter().enumerate().map(|(i, (name, path))| {
-                    let aria: SharedString = name.clone().into();
-                    div()
-                        .id(("editor-clip", i))
-                        .tab_stop(true)
-                        .border_1()
-                        .border_color(transparent_black())
-                        .focus_visible(|s| s.border_color(rgb(theme::RING)))
-                        .role(Role::Button)
-                        .aria_label(aria)
-                        .h(px(theme::CONTROL_H))
-                        .px_2()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .rounded(px(theme::RADIUS_SM))
-                        .text_size(px(theme::TEXT_BODY))
-                        .text_color(rgb(theme::FG_SOFT))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(theme::ACCENT)).text_color(rgb(theme::FG)))
-                        .active(|s| s.bg(rgb(theme::SURFACE_ACTIVE)).text_color(rgb(theme::FG)))
-                        .child(icon("film", theme::MUTED_FG).size(px(14.)))
-                        .child(div().flex_1().min_w_0().truncate().child(name))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let path = path.clone();
-                            if this.sources.is_empty() {
-                                let (finish, ffmpeg, store, bitrate) = this
-                                    .app
-                                    .upgrade()
-                                    .map(|a| {
-                                        let a = a.read(cx);
-                                        (
-                                            Some(a.settings.editor.finish),
-                                            a.settings.editor.ffmpeg_path.clone(),
-                                            a.store.clone(),
-                                            a.settings.audio.bitrate_kbps * 1_000,
-                                        )
-                                    })
-                                    .unwrap_or((None, None, None, this.bitrate_bps));
-                                this.open(path, false, finish, ffmpeg, store, bitrate, cx);
-                            } else {
-                                this.add_clip(path, cx);
-                            }
-                        }))
-                }))
-                .into_any_element()
-        };
-        card("Your clips")
-            .flex_none()
-            .child(muted("Pick one, drop video files anywhere on this page, or paste a file or its path with Ctrl+V."))
-            .child(body)
     }
 
     /// Transport Stop button matching the Play button's geometry, muted and non-interactive when
@@ -3314,27 +3217,6 @@ impl EditorView {
             .flex_wrap()
             .items_center()
             .gap_2()
-            .children(
-                (self.editing)
-                    .then(|| {
-                        self.selected.map(|i| {
-                            div()
-                                .h(px(24.))
-                                .px_2()
-                                .flex()
-                                .items_center()
-                                .rounded(px(theme::RADIUS_SM))
-                                .bg(rgb(theme::BRAND_SOFT))
-                                .border_1()
-                                .border_color(rgb(theme::BRAND_BORDER))
-                                .text_size(px(theme::TEXT_CAPTION))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(theme::BRAND))
-                                .child(self.timeline.title(i))
-                        })
-                    })
-                    .flatten(),
-            )
             .children(self.editing.then(|| {
                 let can_in_out = self.selected.is_some();
                 div()
@@ -3945,14 +3827,6 @@ impl EditorView {
             .gap_2()
             .child(split_btn)
             .child(del_btn)
-            .child(
-                button("tl-add-clip", "Add clip")
-                    .child(icon("plus", theme::FG_SOFT).size(px(14.)))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.picking = !this.picking;
-                        cx.notify();
-                    })),
-            )
             .child(div().w(px(1.)).h(px(18.)).bg(rgb(theme::BORDER_SUBTLE)))
             .child(
                 button("tl-add-gap", "Gap")
@@ -3969,14 +3843,6 @@ impl EditorView {
             .child(div().flex_1())
             .children(keyframe_badge_text.map(|msg| {
                 div()
-                    .h(px(24.))
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .rounded(px(theme::RADIUS_SM))
-                    .bg(rgb(theme::SURFACE_INSET))
-                    .border_1()
-                    .border_color(rgb(theme::BORDER_SUBTLE))
                     .text_size(px(theme::TEXT_MICRO))
                     .font_features(tabular_features())
                     .text_color(rgb(theme::MUTED_FG))
@@ -4468,10 +4334,10 @@ impl EditorView {
                     .rounded(px(theme::RADIUS_SM))
                     .bg(rgba(theme::SCRIM))
                     .border_1()
-                    .border_color(rgb(if selected { theme::BRAND_BORDER } else { theme::BORDER }))
+                    .border_color(rgb(theme::BORDER))
                     .text_size(px(theme::TEXT_MICRO))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(if selected { theme::BRAND } else { theme::FG_SOFT }))
+                    .text_color(rgb(theme::FG_SOFT))
                     .child(self.timeline.label(i))
             });
             let kept = div()
@@ -4480,13 +4346,7 @@ impl EditorView {
                 .w(px(piece_w))
                 .h_full()
                 .overflow_hidden()
-                .bg(rgb(if piece.gap {
-                    theme::VIDEO_BG
-                } else if selected {
-                    theme::BRAND_SOFT
-                } else {
-                    TINTS[i % 2]
-                }))
+                .bg(rgb(if piece.gap { theme::VIDEO_BG } else { TINTS[i % 2] }))
                 .flex()
                 .items_center()
                 .children(gap_fill)
@@ -4498,15 +4358,16 @@ impl EditorView {
                         .w(px(THUMB_W))
                         .h_full()
                         .object_fit(ObjectFit::Cover)
-                        .opacity(if selected { 0.68 } else { 0.55 })
+                        .opacity(0.62)
                 }))
                 .children(piece_badge)
                 .children(handles);
-            let kept = if selected {
-                kept.border_2().border_color(rgb(theme::BRAND))
+            // Selection is an outline and the trim handles; the body stays neutral.
+            let kept = kept.border_1().border_color(rgb(if selected {
+                theme::BRAND
             } else {
-                kept.border_1().border_color(rgb(theme::BRAND_BORDER))
-            };
+                theme::BORDER
+            }));
             if drag_dx.is_some() {
                 lifted = Some(kept.opacity(0.7).shadow_md());
             } else {
@@ -4773,10 +4634,7 @@ impl EditorView {
                                 window.paint_quad(quad(
                                     Bounds::new(point(ox + px(p.x0), oy), size(px(p.w), h_full)),
                                     Corners::default(),
-                                    with_alpha(
-                                        if p.selected { theme::BRAND_SOFT } else { theme::CARD },
-                                        alpha,
-                                    ),
+                                    with_alpha(theme::CARD, alpha),
                                     Edges::all(px(1.)),
                                     with_alpha(
                                         if p.selected {
@@ -5245,6 +5103,7 @@ impl EditorView {
         });
 
         div()
+            .group("editor-timeline")
             .w_full()
             .flex()
             .flex_col()
@@ -5258,10 +5117,14 @@ impl EditorView {
             .child(head)
             .child(strip)
             .children(scrollbar)
+            // The shortcut hints only show while the pointer is over the timeline.
             .child(
                 muted(
                     "Ruler/lanes scrub \u{00b7} Drag video piece to reorder \u{00b7} Double-click or Alt+Click envelope to add point \u{00b7} Shift+drag silences stretch \u{00b7} Ctrl+Wheel zooms",
-                ),
+                )
+                .id("editor-timeline-help")
+                .opacity(0.)
+                .group_hover("editor-timeline", |s| s.opacity(1.)),
             )
     }
 
@@ -5329,7 +5192,7 @@ impl EditorView {
                                     .child(if piece.gap {
                                         "Black and silent".to_owned()
                                     } else {
-                                        source.name.clone()
+                                        display_name(&source.name)
                                     }),
                             )
                             .children((!piece.gap).then(|| {
@@ -5348,69 +5211,42 @@ impl EditorView {
             .child({
                 let can_earlier = i > 0;
                 let can_later = i + 1 < self.timeline.pieces.len();
-                let piece_row = div()
+                div()
                     .w_full()
                     .flex()
                     .flex_row()
                     .gap_2()
                     .child(
-                        button("piece-left", "Earlier")
-                            .aria_label("Move earlier")
+                        button("piece-left", "Move left")
+                            .aria_label("Move piece left")
                             .flex_1()
                             .min_w_0()
                             .px_2()
                             .gap_1()
                             .text_size(px(theme::TEXT_CAPTION))
-                            .flex_row_reverse()
                             .opacity(if can_earlier { 1.0 } else { 0.45 })
-                            .child(icon("chevron-left", theme::FG_SOFT).size(px(14.)))
                             .on_click(cx.listener(|this, _, _, cx| this.shift_selected(-1, cx))),
                     )
                     .child(
-                        button("piece-right", "Later")
-                            .aria_label("Move later")
+                        button("piece-right", "Move right")
+                            .aria_label("Move piece right")
                             .flex_1()
                             .min_w_0()
                             .px_2()
                             .gap_1()
                             .text_size(px(theme::TEXT_CAPTION))
                             .opacity(if can_later { 1.0 } else { 0.45 })
-                            .child(icon("chevron-right", theme::FG_SOFT).size(px(14.)))
                             .on_click(cx.listener(|this, _, _, cx| this.shift_selected(1, cx))),
                     )
                     .child(
-                        button("piece-join", "Join")
-                            .aria_label("Join with next")
+                        button("piece-join", "Join next")
+                            .aria_label("Join with next piece")
                             .flex_1()
                             .min_w_0()
                             .px_2()
                             .text_size(px(theme::TEXT_CAPTION))
                             .on_click(cx.listener(|this, _, _, cx| this.join_selected(cx))),
-                    );
-                let history_row = div()
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .gap_2()
-                    .child(
-                        button("undo", "Undo")
-                            .flex_1()
-                            .min_w_0()
-                            .px_2()
-                            .text_size(px(theme::TEXT_CAPTION))
-                            .opacity(if self.undo.is_empty() { 0.45 } else { 1.0 })
-                            .on_click(cx.listener(|this, _, _, cx| this.step_history(false, cx))),
                     )
-                    .child(
-                        button("redo", "Redo")
-                            .flex_1()
-                            .min_w_0()
-                            .px_2()
-                            .text_size(px(theme::TEXT_CAPTION))
-                            .opacity(if self.redo.is_empty() { 0.45 } else { 1.0 })
-                            .on_click(cx.listener(|this, _, _, cx| this.step_history(true, cx))),
-                    );
-                div().flex().flex_col().gap_2().child(piece_row).child(history_row)
             })
             .child(div().h(px(1.)).w_full().bg(rgb(theme::BORDER_SUBTLE)));
 
@@ -5489,34 +5325,25 @@ impl EditorView {
             );
         }
         Some(
-            list.child(
+            list.children(piece.gap.then(|| {
                 div()
                     .text_size(px(theme::TEXT_CAPTION))
                     .line_height(px(17.))
                     .text_color(rgb(theme::MUTED_FG))
-                    .child(if piece.gap {
-                        "Drag the gap's edges on the timeline to change its length."
-                    } else {
-                        "These apply to this piece only. The controls above each lane apply to the whole track."
-                    }),
-            )
+                    .child("Drag the gap's edges on the timeline to change its length")
+            }))
             .into_any_element(),
         )
     }
 
-    /// Export CTA, output choice, live progress bar with cancel, and success/failure states.
-    fn finish_card(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let running = matches!(self.export, Export::Running { .. });
-        let mut done = button_primary_if(
-            "editor-done",
-            if running { "Exporting\u{2026}" } else { "Export" },
-            !running,
-        )
-        .w_full()
-        .h(px(theme::CONTROL_H_LG))
-        .child(icon("download", if running { theme::TEXT_DIM } else { theme::PRIMARY_FG }));
-        if !running {
-            done = done.on_click(cx.listener(|this, _, _, cx| this.done(cx)));
+    /// Output choice, live progress bar with cancel, and success/failure states. The Export button
+    /// itself lives in the header; the card only appears when it has something to say.
+    fn finish_card(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        if self.finish == FinishChoice::Ask
+            && !self.finishing
+            && matches!(self.export, Export::Idle)
+        {
+            return None;
         }
         let mut out = div()
             .flex()
@@ -5526,9 +5353,7 @@ impl EditorView {
             .rounded(px(theme::RADIUS))
             .bg(rgb(theme::CARD))
             .border_1()
-            .border_color(rgb(theme::BORDER))
-            .child(theme::section_heading("Export"))
-            .child(done);
+            .border_color(rgb(theme::BORDER));
         if self.finish != FinishChoice::Ask {
             out = out.child(
                 div()
@@ -5770,7 +5595,7 @@ impl EditorView {
                     .into_any_element(),
             ),
         };
-        out.children(status)
+        Some(out.children(status))
     }
 }
 

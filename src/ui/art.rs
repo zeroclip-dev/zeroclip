@@ -619,6 +619,28 @@ pub fn steam_title(game: &str) -> Option<String> {
         .filter(|n| !n.is_empty())
 }
 
+/// Counter-Strike 2's `game/csgo/cfg` folder, in the first Steam library that has the game
+/// installed. Reads the registry and files only; call it off the UI thread.
+#[must_use]
+pub fn cs2_cfg_dir() -> Option<PathBuf> {
+    let root = cached_steam_path()?;
+    let mut libraries = vec![root.clone()];
+    if let Ok(text) = std::fs::read_to_string(root.join("steamapps").join("libraryfolders.vdf")) {
+        libraries.extend(parse_library_folders(&text));
+    }
+    libraries
+        .into_iter()
+        .map(|lib| {
+            lib.join("steamapps")
+                .join("common")
+                .join("Counter-Strike Global Offensive")
+                .join("game")
+                .join("csgo")
+                .join("cfg")
+        })
+        .find(|dir| dir.is_dir())
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};

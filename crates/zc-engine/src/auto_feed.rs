@@ -1,0 +1,587 @@
+//! Event sources for auto clips: CS2 posts its state to a local port (Game State Integration),
+//! and War Thunder serves its kill feed on a local port that is polled. Both turn what they see
+//! into event ids from [`zc_core::auto_clip`] and hand them to the engine as
+//! [`Command::AutoClip`]. Nothing here touches the game; both are the games' own public
+//! interfaces on 127.0.0.1.
+
+use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use zc_core::Hns;
+use zc_core::auto_clip::{AutoGame, CS2_PORT};
+use zc_core::control::Command;
+use zc_core::settings::Settings;
+
+/// War Thunder's local API port.
+const WT_PORT: u16 = 8111;
+/// How often War Thunder's kill feed is polled.
+const WT_POLL: Duration = Duration::from_millis(500);
+/// The longest request body read from CS2.
+const MAX_BODY: usize = 1 << 20;
+
+/// Where events go: the engine's inbox.
+pub(crate) type Sink = Arc<dyn Fn(Command) + Send + Sync>;
+
+// ---------------------------------------------------------------------------
+// CS2
+// ---------------------------------------------------------------------------
+
+/// What one CS2 payload says about the local player.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Cs2Snap {
+    map: String,
+    kills: i64,
+    deaths: i64,
+    mvps: i64,
+    round_kills: i64,
+    round_hs: i64,
+    bomb: String,
+}
+
+/// Turns CS2's stream of payloads into events by comparing each with the one before.
+#[derive(Default)]
+pub(crate) struct Cs2Tracker {
+    prev: Option<Cs2Snap>,
+}
+
+impl Cs2Tracker {
+    /// The events one payload caused. `token` is the secret in our config file.
+    pub(crate) fn on_payload(&mut self, body: &str, token: &str) -> Vec<&'static str> {
+        let Ok(v) = serde_json::from_str::<Value>(body) else { return Vec::new() };
+        if v["auth"]["token"].as_str().is_some_and(|t| t != token) {
+            return Vec::new();
+        }
+        let (Some(me), Some(who)) =
+            (v["provider"]["steamid"].as_str(), v["player"]["steamid"].as_str())
+        else {
+            return Vec::new();
+        };
+        if me != who {
+            // Watching someone else: their counters are not ours, and ours restart on return.
+            self.prev = None;
+            return Vec::new();
+        }
+        let (state, stats) = (&v["player"]["state"], &v["player"]["match_stats"]);
+        if !state.is_object() || !stats.is_object() {
+            return Vec::new();
+        }
+        let n = |x: &Value| x.as_i64().unwrap_or(0);
+        let snap = Cs2Snap {
+            map: v["map"]["name"].as_str().unwrap_or_default().to_owned(),
+            kills: n(&stats["kills"]),
+            deaths: n(&stats["deaths"]),
+            mvps: n(&stats["mvps"]),
+            round_kills: n(&state["round_kills"]),
+            round_hs: n(&state["round_killhs"]),
+            bomb: v["round"]["bomb"].as_str().unwrap_or_default().to_ascii_lowercase(),
+        };
+        let Some(prev) = self.prev.replace(snap.clone()) else { return Vec::new() };
+        // A new map or match starts the counters over: that is a new baseline, not events.
+        if prev.map != snap.map
+            || snap.kills < prev.kills
+            || snap.deaths < prev.deaths
+            || snap.mvps < prev.mvps
+        {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if snap.kills > prev.kills {
+            out.push("kill");
+        }
+        if snap.round_hs > prev.round_hs {
+            out.push("headshot");
+        }
+        if snap.round_kills > prev.round_kills {
+            match snap.round_kills {
+                2..=4 => out.push("multi_kill"),
+                5.. => out.push("ace"),
+                _ => {}
+            }
+        }
+        if snap.mvps > prev.mvps {
+            out.push("mvp");
+        }
+        if snap.bomb != prev.bomb {
+            match snap.bomb.as_str() {
+                "planted" => out.push("bomb_planted"),
+                "defused" => out.push("bomb_defused"),
+                _ => {}
+            }
+        }
+        if snap.deaths > prev.deaths {
+            out.push("death");
+        }
+        out
+    }
+}
+
+/// The body of one HTTP request: waits for the headers, then `Content-Length` bytes.
+fn read_body(r: &mut impl Read) -> io::Result<String> {
+    let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidData, m.to_owned());
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let (head_end, len) = loop {
+        let n = r.read(&mut chunk)?;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..at]).to_ascii_lowercase();
+            let len = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            break (at + 4, len);
+        }
+        if buf.len() > MAX_BODY {
+            return Err(bad("headers too long"));
+        }
+    };
+    if len > MAX_BODY {
+        return Err(bad("body too long"));
+    }
+    while buf.len() < head_end + len {
+        let n = r.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let end = (head_end + len).min(buf.len());
+    Ok(String::from_utf8_lossy(&buf[head_end..end]).into_owned())
+}
+
+/// Answers CS2's posts on [`CS2_PORT`] until `stop`, giving each body to `on_body`.
+fn serve_cs2(stop: &AtomicBool, mut on_body: impl FnMut(&str)) {
+    let listener = match TcpListener::bind((Ipv4Addr::LOCALHOST, CS2_PORT)) {
+        Ok(l) => l,
+        Err(error) => {
+            tracing::warn!(%error, port = CS2_PORT, "CS2 auto clips can't listen");
+            return;
+        }
+    };
+    // Non-blocking, so `stop` is seen within a poll even when CS2 is closed.
+    if listener.set_nonblocking(true).is_err() {
+        return;
+    }
+    while !stop.load(Ordering::Relaxed) {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                // An accepted socket can inherit the listener's non-blocking mode.
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                if let Ok(body) = read_body(&mut stream) {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    on_body(&body);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => thread::sleep(Duration::from_millis(200)),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// War Thunder
+// ---------------------------------------------------------------------------
+
+/// Whether `c` can be part of a player name.
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Where `nick` stands in `msg` as a whole name, not as part of another one.
+fn find_name(msg: &str, nick: &str) -> Option<usize> {
+    msg.match_indices(nick).map(|(at, _)| at).find(|&at| {
+        !msg[..at].chars().next_back().is_some_and(is_word)
+            && !msg[at + nick.len()..].chars().next().is_some_and(is_word)
+    })
+}
+
+/// Whether `before` (the text ahead of a name) leaves the name first in the message: nothing,
+/// or a squadron tag like `=TAG= `, then at most two glyph characters glued to the name.
+fn is_first(before: &str) -> bool {
+    let is_tag = |t: &str| {
+        let (first, last) = (t.chars().next(), t.chars().next_back());
+        t.chars().count() >= 3 && first == last && first.is_some_and(|c| !c.is_alphanumeric())
+    };
+    let rest = match before.split_once(' ') {
+        Some((tag, after)) if is_tag(tag) => after,
+        _ => before,
+    };
+    rest.chars().count() <= 2 && rest.chars().all(|c| !c.is_alphanumeric() && !c.is_whitespace())
+}
+
+/// The event a kill-feed line is for the player called `nick`, if it is one.
+// ponytail: English verbs only. Other game languages word the feed differently; add their
+// verbs here when someone plays in one.
+pub(crate) fn wt_event(msg: &str, nick: &str) -> Option<&'static str> {
+    if nick.is_empty() {
+        return None;
+    }
+    let at = find_name(msg, nick)?;
+    let low = msg.to_ascii_lowercase();
+    if low.contains("has crashed") {
+        return Some("death");
+    }
+    let first = is_first(&msg[..at]);
+    let killed = low.contains("destroyed") || low.contains("shot down");
+    match (first, killed) {
+        (true, true) => Some("kill"),
+        (false, true) => Some("death"),
+        (true, false) if low.contains("set afire") => Some("set_afire"),
+        _ => None,
+    }
+}
+
+/// Turns War Thunder's kill feed into events. Message ids keep counting across matches.
+#[derive(Default)]
+pub(crate) struct WtTracker {
+    /// The newest message seen. `None` until the first poll, which only sets it, so old
+    /// messages never fire.
+    last_id: Option<u64>,
+    last_kill: Option<Instant>,
+}
+
+impl WtTracker {
+    /// The game stopped answering; the next answer sets the baseline again.
+    pub(crate) fn reset(&mut self) {
+        self.last_id = None;
+        self.last_kill = None;
+    }
+
+    /// The events in one `hudmsg` answer. Two kills within `window` also make a multi-kill.
+    pub(crate) fn on_poll(
+        &mut self,
+        body: &str,
+        nick: &str,
+        now: Instant,
+        window: Duration,
+    ) -> Vec<&'static str> {
+        let json =
+            body.find('{').zip(body.rfind('}')).filter(|(a, b)| a < b).map(|(a, b)| &body[a..=b]);
+        let Some(v) = json.and_then(|j| serde_json::from_str::<Value>(j).ok()) else {
+            return Vec::new();
+        };
+        let msgs: Vec<(u64, &str)> = v["damage"]
+            .as_array()
+            .map(|a| {
+                a.iter().filter_map(|m| Some((m["id"].as_u64()?, m["msg"].as_str()?))).collect()
+            })
+            .unwrap_or_default();
+        let newest = msgs.iter().map(|m| m.0).max();
+        let Some(last) = self.last_id else {
+            self.last_id = Some(newest.unwrap_or(0));
+            return Vec::new();
+        };
+        self.last_id = Some(newest.map_or(last, |n| n.max(last)));
+        let mut out = Vec::new();
+        for (_, msg) in msgs.into_iter().filter(|m| m.0 > last) {
+            let Some(event) = wt_event(msg, nick) else { continue };
+            out.push(event);
+            if event == "kill" {
+                if self.last_kill.is_some_and(|t| now.duration_since(t) <= window) {
+                    out.push("multi_kill");
+                }
+                self.last_kill = Some(now);
+            }
+        }
+        out
+    }
+}
+
+/// One `GET` on War Thunder's local API; the whole answer.
+fn wt_get(path: &str) -> io::Result<String> {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, WT_PORT));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(200))?;
+    stream.set_read_timeout(Some(Duration::from_millis(500)))?;
+    stream.set_write_timeout(Some(Duration::from_millis(500)))?;
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{WT_PORT}\r\nConnection: close\r\n\r\n"
+    )?;
+    let mut out = Vec::new();
+    stream.read_to_end(&mut out)?;
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+// ---------------------------------------------------------------------------
+// Running them
+// ---------------------------------------------------------------------------
+
+/// What a running feed was started with. A feed restarts when this changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Key {
+    events: Vec<String>,
+    before: u32,
+    after: u32,
+    join: u32,
+    /// CS2 only: the secret in the config file.
+    token: String,
+    /// War Thunder only: the player's name.
+    nickname: String,
+}
+
+impl Key {
+    /// What `game`'s feed needs, or `None` when it should not run: auto clips off (globally, for
+    /// the game, or with no event picked), or a War Thunder profile with no name yet.
+    fn for_game(s: &Settings, game: AutoGame) -> Option<Self> {
+        let a = &s.auto_clips;
+        let profile = s.profiles.find(game.exe())?;
+        let events = profile.auto_clips.active_events(game);
+        if !a.enabled || !profile.auto_clips.enabled || !s.dvr.enabled || events.is_empty() {
+            return None;
+        }
+        let nickname = profile.auto_clips.nickname.trim().to_owned();
+        if game == AutoGame::WarThunder && nickname.is_empty() {
+            return None;
+        }
+        Some(Self {
+            events,
+            before: a.before_secs,
+            after: a.after_secs,
+            join: a.join_secs,
+            token: if game == AutoGame::Cs2 { a.cs2_token.clone() } else { String::new() },
+            nickname: if game == AutoGame::WarThunder { nickname } else { String::new() },
+        })
+    }
+
+    /// Sends `id` to the engine if this feed's profile wants it.
+    fn fire(&self, sink: &Sink, id: &'static str) {
+        if self.events.iter().any(|e| e == id) {
+            sink(Command::AutoClip {
+                label: id.to_owned(),
+                at: None,
+                before: Hns::from_secs(i64::from(self.before)),
+                after: Hns::from_secs(i64::from(self.after)),
+            });
+        }
+    }
+}
+
+/// A running source thread. Dropping it stops the thread and waits for it, so a restarted CS2
+/// listener finds its port free.
+struct Feed {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Feed {
+    fn spawn(game: AutoGame, key: Key, sink: Sink) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let thread = thread::Builder::new()
+            .name("zc-auto-clips".into())
+            .spawn(move || match game {
+                AutoGame::Cs2 => {
+                    let mut tracker = Cs2Tracker::default();
+                    serve_cs2(&flag, |body| {
+                        for id in tracker.on_payload(body, &key.token) {
+                            key.fire(&sink, id);
+                        }
+                    });
+                }
+                AutoGame::WarThunder => wt_poll(&flag, &key, &sink),
+            })
+            .map_err(|error| tracing::warn!(%error, "auto clips can't start their thread"))
+            .ok();
+        Self { stop, thread }
+    }
+}
+
+impl Drop for Feed {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            tracing::error!("auto clips thread panicked");
+        }
+    }
+}
+
+/// Polls War Thunder's kill feed until `stop`. A game that isn't running just doesn't answer.
+fn wt_poll(stop: &AtomicBool, key: &Key, sink: &Sink) {
+    // Two kills this close make a multi-kill, even when joining clips is off.
+    let window = Duration::from_secs(u64::from(key.join.max(10)));
+    let mut tracker = WtTracker::default();
+    let mut last_dmg = 0_u64;
+    while !stop.load(Ordering::Relaxed) {
+        match wt_get(&format!("/hudmsg?lastEvt=0&lastDmg={last_dmg}")) {
+            Ok(body) => {
+                for id in tracker.on_poll(&body, &key.nickname, Instant::now(), window) {
+                    key.fire(sink, id);
+                }
+                last_dmg = tracker.last_id.unwrap_or(0);
+            }
+            Err(_) => {
+                tracker.reset();
+                last_dmg = 0;
+            }
+        }
+        // Short sleeps, so a stop is noticed quickly.
+        for _ in 0..(WT_POLL.as_millis() / 50) {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// The running feeds, one per supported game.
+#[derive(Default)]
+pub(crate) struct Feeds {
+    cs2: Option<(Key, Feed)>,
+    wt: Option<(Key, Feed)>,
+}
+
+impl Feeds {
+    /// Starts, stops or restarts each feed so it matches `settings`.
+    pub(crate) fn sync(&mut self, settings: &Settings, sink: &Sink) {
+        for (game, slot) in [(AutoGame::Cs2, &mut self.cs2), (AutoGame::WarThunder, &mut self.wt)] {
+            let want = Key::for_game(settings, game);
+            if slot.as_ref().map(|(k, _)| k) == want.as_ref() {
+                continue;
+            }
+            // Stop the old one first: the CS2 port must be free before the new one binds it.
+            *slot = None;
+            if let Some(key) = want {
+                let feed = Feed::spawn(game, key.clone(), Arc::clone(sink));
+                *slot = Some((key, feed));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cs2(me: &str, who: &str, map: &str, kills: i64, rk: i64, hs: i64, bomb: &str) -> String {
+        format!(
+            r#"{{"provider":{{"steamid":"{me}"}},"map":{{"name":"{map}"}},
+            "round":{{"phase":"live","bomb":"{bomb}"}},
+            "player":{{"steamid":"{who}","state":{{"round_kills":{rk},"round_killhs":{hs}}},
+            "match_stats":{{"kills":{kills},"deaths":1,"mvps":0}}}}}}"#
+        )
+    }
+
+    #[test]
+    fn cs2_kills_build_up_to_multi_kills_and_an_ace() {
+        let mut t = Cs2Tracker::default();
+        assert!(t.on_payload(&cs2("1", "1", "de_dust2", 0, 0, 0, ""), "").is_empty(), "baseline");
+        assert_eq!(t.on_payload(&cs2("1", "1", "de_dust2", 1, 1, 0, ""), ""), ["kill"]);
+        assert_eq!(
+            t.on_payload(&cs2("1", "1", "de_dust2", 2, 2, 1, ""), ""),
+            ["kill", "headshot", "multi_kill"]
+        );
+        assert_eq!(t.on_payload(&cs2("1", "1", "de_dust2", 2, 2, 1, ""), ""), Vec::<&str>::new());
+        assert_eq!(t.on_payload(&cs2("1", "1", "de_dust2", 5, 5, 1, ""), ""), ["kill", "ace"]);
+    }
+
+    #[test]
+    fn cs2_bomb_changes_fire_once_and_ignore_case() {
+        let mut t = Cs2Tracker::default();
+        t.on_payload(&cs2("1", "1", "m", 0, 0, 0, ""), "");
+        assert_eq!(t.on_payload(&cs2("1", "1", "m", 0, 0, 0, "Planted"), ""), ["bomb_planted"]);
+        assert!(t.on_payload(&cs2("1", "1", "m", 0, 0, 0, "planted"), "").is_empty());
+        assert_eq!(t.on_payload(&cs2("1", "1", "m", 0, 0, 0, "defused"), ""), ["bomb_defused"]);
+        assert!(t.on_payload(&cs2("1", "1", "m", 0, 0, 0, "exploded"), "").is_empty());
+    }
+
+    #[test]
+    fn cs2_ignores_spectating_and_resets_on_a_new_map_or_lower_counters() {
+        let mut t = Cs2Tracker::default();
+        t.on_payload(&cs2("1", "1", "a", 3, 0, 0, ""), "");
+        assert!(t.on_payload(&cs2("1", "2", "a", 9, 4, 0, ""), "").is_empty(), "someone else");
+        assert!(t.on_payload(&cs2("1", "1", "a", 9, 0, 0, ""), "").is_empty(), "new baseline");
+        assert!(t.on_payload(&cs2("1", "1", "b", 12, 3, 0, ""), "").is_empty(), "new map");
+        assert!(t.on_payload(&cs2("1", "1", "b", 0, 0, 0, ""), "").is_empty(), "counters down");
+        assert_eq!(t.on_payload(&cs2("1", "1", "b", 1, 1, 0, ""), ""), ["kill"]);
+    }
+
+    #[test]
+    fn cs2_checks_the_token_only_when_the_payload_has_one() {
+        let with = |tok: &str| {
+            cs2("1", "1", "a", 0, 0, 0, "")
+                .replace(r#"{"provider""#, &format!(r#"{{"auth":{{"token":"{tok}"}},"provider""#))
+        };
+        let mut t = Cs2Tracker::default();
+        assert!(t.on_payload(&with("nope"), "secret").is_empty());
+        assert!(t.prev.is_none(), "a wrong token changes nothing");
+        t.on_payload(&with("secret"), "secret");
+        assert!(t.prev.is_some());
+        t.on_payload("not json", "secret");
+        assert!(t.prev.is_some());
+    }
+
+    #[test]
+    fn http_body_is_read_by_content_length() {
+        let req = b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhelloEXTRA";
+        assert_eq!(read_body(&mut &req[..]).unwrap(), "hello");
+        assert!(read_body(&mut &b"GET / HTTP/1.1\r\n"[..]).is_err());
+    }
+
+    #[test]
+    fn wt_kills_need_the_name_first() {
+        let n = "Ace";
+        let hit = "Ace (Spitfire) shot down *foe (Bf 109)";
+        assert_eq!(wt_event(hit, n), Some("kill"));
+        assert_eq!(wt_event("=SQD= Ace (Spitfire) destroyed foe (Bf 109)", n), Some("kill"));
+        assert_eq!(wt_event("\u{22c7}Ace (Spitfire) destroyed foe (Bf 109)", n), Some("kill"));
+        assert_eq!(wt_event("foe (Bf 109) shot down Ace (Spitfire)", n), Some("death"));
+        assert_eq!(wt_event("Ace (Spitfire) has crashed", n), Some("death"));
+        assert_eq!(wt_event("Ace (Spitfire) set afire foe (Bf 109)", n), Some("set_afire"));
+        assert_eq!(wt_event("foe (Bf 109) set afire Ace (Spitfire)", n), None);
+        assert_eq!(wt_event("Acey (Spitfire) destroyed foe (Bf 109)", n), None, "other name");
+        assert_eq!(wt_event("foe destroyed bar", n), None);
+        assert_eq!(wt_event(hit, ""), None);
+    }
+
+    #[test]
+    fn wt_first_poll_sets_the_baseline_and_kills_close_together_make_a_multi_kill() {
+        let msgs = |ids: &[u64]| {
+            let items: Vec<String> = ids
+                .iter()
+                .map(|i| format!(r#"{{"id":{i},"msg":"Ace (P) destroyed foe{i} (Q)"}}"#))
+                .collect();
+            format!("HTTP/1.1 200 OK\r\n\r\n{{\"events\":[],\"damage\":[{}]}}", items.join(","))
+        };
+        let (mut t, now, win) = (WtTracker::default(), Instant::now(), Duration::from_secs(10));
+        assert!(t.on_poll(&msgs(&[1, 2, 3]), "Ace", now, win).is_empty(), "old messages");
+        assert_eq!(t.on_poll(&msgs(&[3]), "Ace", now, win), Vec::<&str>::new());
+        assert_eq!(t.on_poll(&msgs(&[3, 4]), "Ace", now, win), ["kill"]);
+        assert_eq!(
+            t.on_poll(&msgs(&[4, 5]), "Ace", now + Duration::from_secs(4), win),
+            ["kill", "multi_kill"]
+        );
+        assert_eq!(t.on_poll(&msgs(&[6]), "Ace", now + Duration::from_secs(40), win), ["kill"]);
+        t.reset();
+        assert!(t.on_poll(&msgs(&[1]), "Ace", now, win).is_empty(), "baseline again");
+    }
+
+    #[test]
+    fn feeds_run_only_for_games_that_are_on_and_named() {
+        let mut s = Settings::default();
+        assert!(Key::for_game(&s, AutoGame::Cs2).is_none(), "profile switch is off");
+        s.profiles.games[0].auto_clips.enabled = true;
+        let key = Key::for_game(&s, AutoGame::Cs2).unwrap();
+        assert_eq!(key.events, ["multi_kill", "ace", "mvp", "bomb_defused"]);
+        s.auto_clips.enabled = false;
+        assert!(Key::for_game(&s, AutoGame::Cs2).is_none(), "master switch is off");
+        s.auto_clips.enabled = true;
+        assert!(Key::for_game(&s, AutoGame::WarThunder).is_none(), "no aces.exe profile");
+    }
+}

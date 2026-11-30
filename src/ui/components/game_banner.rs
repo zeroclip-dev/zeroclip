@@ -2,16 +2,14 @@
 //!
 //! Displays the active or most recent game with offline artwork (Steam librarycache hero/header,
 //! latest clip thumbnail, or exe icon over a teal-tinted charcoal gradient), a bottom-to-top
-//! contrast scrim so foreground text stays WCAG AA legible over bright artwork, and a live status
-//! chip (`Recording` with elapsed time, `Armed`, or `Idle`).
+//! contrast scrim so foreground text stays WCAG AA legible over bright artwork. Capture status
+//! lives in the title bar, not here.
 
 use gpui::{
     Div, FontWeight, ObjectFit, ParentElement, Styled, StyledImage as _, div, img,
     linear_color_stop, linear_gradient, px, rgb,
 };
-use zc_core::Hns;
 
-use super::status_dot::status_dot;
 use crate::ui::art::ArtSource;
 use crate::ui::{icons, theme};
 
@@ -19,31 +17,12 @@ use crate::ui::{icons, theme};
 /// banner and the Replay Buffer card stay visible inside the minimum `760x500` window.
 pub const BANNER_HEIGHT: f32 = 168.0;
 
-/// Live capture state shown in the banner's top-right status chip.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BannerStatus {
-    /// Actively writing a recording file, with elapsed recording duration.
-    Recording {
-        /// Time elapsed since recording began.
-        elapsed: Hns,
-    },
-    /// DVR buffer is capturing and ready to save on hotkey, with optional session duration.
-    Armed {
-        /// How long the current game session has been active, if a game is detected.
-        elapsed: Option<Hns>,
-    },
-    /// Engine is idle (no active capture).
-    Idle,
-}
-
 /// Content and artwork inputs for [`game_banner`].
 pub struct GameBannerProps {
     /// Primary title (Steam display title, cleaned exe stem, or ready-state title).
     pub title: String,
-    /// Quiet context eyebrow in the top-left pill (e.g. `"Now playing"`, `"Last played"`).
+    /// Quiet context line above the title (e.g. `"Now playing"`, `"Last played"`).
     pub eyebrow: &'static str,
-    /// Live capture / recording state for the status chip.
-    pub status: BannerStatus,
     /// Secondary metadata line (clip count today, session stats, or empty-state hint).
     pub meta: String,
     /// Optional compact counter shown on the bottom right (e.g. `"5 clips"`).
@@ -123,21 +102,6 @@ pub fn game_banner(props: GameBannerProps) -> Div {
     // Crisp 1 px top edge highlight gives the card tactile depth on dark charcoal.
     let top_highlight =
         div().absolute().top_0().left_0().right_0().h(px(1.)).bg(rgb(theme::FG).alpha(0.07));
-
-    let eyebrow_pill = div()
-        .h(px(22.))
-        .px(px(9.))
-        .flex()
-        .flex_row()
-        .items_center()
-        .rounded_full()
-        .bg(rgb(theme::BG).alpha(0.72))
-        .border_1()
-        .border_color(rgb(theme::BORDER))
-        .text_size(px(theme::TEXT_MICRO))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(theme::FG_SOFT))
-        .child(props.eyebrow);
 
     let icon_badge = match &art {
         ArtSource::ExeIcon(path) => Some(
@@ -223,14 +187,7 @@ pub fn game_banner(props: GameBannerProps) -> Div {
         bottom_row = bottom_row.child(
             div()
                 .flex_none()
-                .px(px(9.))
-                .py(px(3.))
-                .rounded_full()
-                .bg(rgb(theme::BG).alpha(0.72))
-                .border_1()
-                .border_color(rgb(theme::BORDER))
-                .text_size(px(theme::TEXT_MICRO))
-                .font_weight(FontWeight::MEDIUM)
+                .text_size(px(theme::TEXT_CAPTION))
                 .text_color(rgb(theme::FG_SOFT))
                 .child(right),
         );
@@ -241,107 +198,16 @@ pub fn game_banner(props: GameBannerProps) -> Div {
         .size_full()
         .flex()
         .flex_col()
-        .justify_between()
+        .justify_end()
+        .gap(px(6.))
         .p_5()
         .child(
             div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(eyebrow_pill)
-                .child(status_chip(props.status)),
+                .text_size(px(theme::TEXT_CAPTION))
+                .text_color(rgb(theme::FG_SOFT))
+                .child(props.eyebrow),
         )
         .child(bottom_row);
 
     banner.child(bottom_scrim).child(left_scrim).child(top_highlight).child(foreground)
-}
-
-fn status_chip_label(status: BannerStatus) -> String {
-    match status {
-        BannerStatus::Recording { elapsed } => {
-            format!("Recording \u{b7} {}", format_elapsed(elapsed))
-        }
-        BannerStatus::Armed { elapsed } => match elapsed {
-            Some(t) if t.as_millis() >= 1_000 => {
-                format!("Armed \u{b7} Session {}", format_elapsed(t))
-            }
-            _ => "Armed".to_owned(),
-        },
-        BannerStatus::Idle => "Idle".to_owned(),
-    }
-}
-
-fn status_chip(status: BannerStatus) -> Div {
-    let label = status_chip_label(status);
-    let (dot, fg, bg, border) = match status {
-        BannerStatus::Recording { .. } => {
-            (theme::DANGER, theme::DANGER, theme::DANGER_SOFT, theme::DANGER_BORDER)
-        }
-        BannerStatus::Armed { .. } => {
-            (theme::BRAND, theme::BRAND, theme::BRAND_SOFT, theme::BRAND_BORDER)
-        }
-        BannerStatus::Idle => {
-            (theme::TEXT_DIM, theme::MUTED_FG, theme::SURFACE_RAISED, theme::BORDER)
-        }
-    };
-    div()
-        .h(px(24.))
-        .px(px(10.))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(6.))
-        .rounded_full()
-        .bg(rgb(bg))
-        .border_1()
-        .border_color(rgb(border))
-        .text_size(px(theme::TEXT_CAPTION))
-        .font_weight(FontWeight::MEDIUM)
-        .font_features(crate::ui::tabular_features())
-        .text_color(rgb(fg))
-        .child(status_dot(rgb(dot)))
-        .child(label)
-}
-
-/// Formats an elapsed recording duration as `MM:SS` (or `H:MM:SS` past one hour).
-#[must_use]
-pub fn format_elapsed(t: Hns) -> String {
-    let secs = t.as_millis().max(0) / 1_000;
-    let hours = secs / 3_600;
-    let mins = (secs % 3_600) / 60;
-    let rem = secs % 60;
-    if hours > 0 { format!("{hours}:{mins:02}:{rem:02}") } else { format!("{mins:02}:{rem:02}") }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn elapsed_formats_as_clock_counter() {
-        assert_eq!(format_elapsed(Hns(-10)), "00:00");
-        assert_eq!(format_elapsed(Hns::from_secs(5)), "00:05");
-        assert_eq!(format_elapsed(Hns::from_secs(95)), "01:35");
-        assert_eq!(format_elapsed(Hns::from_secs(3_661)), "1:01:01");
-    }
-
-    #[test]
-    fn status_chip_labels_session_clock_distinctly_from_buffer_duration() {
-        assert_eq!(status_chip_label(BannerStatus::Idle), "Idle");
-        assert_eq!(status_chip_label(BannerStatus::Armed { elapsed: None }), "Armed");
-        assert_eq!(
-            status_chip_label(BannerStatus::Armed { elapsed: Some(Hns::from_millis(500)) }),
-            "Armed"
-        );
-        assert_eq!(
-            status_chip_label(BannerStatus::Armed { elapsed: Some(Hns::from_secs(8)) }),
-            "Armed \u{b7} Session 00:08"
-        );
-        assert_eq!(
-            status_chip_label(BannerStatus::Recording { elapsed: Hns::from_secs(65) }),
-            "Recording \u{b7} 01:05"
-        );
-    }
 }

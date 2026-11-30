@@ -17,13 +17,13 @@ use zc_core::control::Command;
 use zc_core::hotkey::{Chord, Key};
 use zc_core::media::{Codec, ContainerFormat};
 use zc_core::settings::{
-    AAC_BITRATES_KBPS, CaptureMode, DvrStorage, MIX_GAIN_DB, MicMode, OutputResolution, Settings,
-    StorageLayout, UiMode,
+    AAC_BITRATES_KBPS, AutoClipSettings, CaptureMode, DvrStorage, MIX_GAIN_DB, MicMode,
+    OutputResolution, Settings, StorageLayout, UiMode,
 };
 use zc_video::capture::MonitorInfo;
 
 use super::components::{
-    button::button,
+    button::{button, button_ghost},
     hotkey_field::{
         HotkeyFieldEvent, HotkeyFieldProps, ModifierFlags, RawCapture, handle_listening_key,
         hotkey_field,
@@ -40,7 +40,7 @@ use super::{dvr_megabytes, dvr_ring_megabytes, effective_ceiling, human_duration
 use crate::app::ZeroClipApp;
 use crate::update::UpdateState;
 use simple::{
-    MAX_MINUTES, MIN_MINUTES, QUALITIES, buffer_bitrate_bps, current_quality,
+    MAX_MINUTES, MIN_MINUTES, QUALITIES, bitrate_reference, buffer_bitrate_bps, current_quality,
     minutes_from_buffer_secs, probe_free_space, quality_line, storage_line,
 };
 
@@ -66,19 +66,21 @@ enum SettingsSection {
     #[default]
     Capture,
     Audio,
+    AutoClips,
     Hotkeys,
     Storage,
     Advanced,
 }
 
 impl SettingsSection {
-    const ALL: [Self; 5] =
-        [Self::Capture, Self::Audio, Self::Hotkeys, Self::Storage, Self::Advanced];
+    const ALL: [Self; 6] =
+        [Self::Capture, Self::Audio, Self::AutoClips, Self::Hotkeys, Self::Storage, Self::Advanced];
 
     fn id(self) -> &'static str {
         match self {
             Self::Capture => "nav-capture",
             Self::Audio => "nav-audio",
+            Self::AutoClips => "nav-auto-clips",
             Self::Hotkeys => "nav-hotkeys",
             Self::Storage => "nav-storage",
             Self::Advanced => "nav-advanced",
@@ -89,6 +91,7 @@ impl SettingsSection {
         match self {
             Self::Capture => "Capture",
             Self::Audio => "Audio",
+            Self::AutoClips => "Auto clips",
             Self::Hotkeys => "Hotkeys",
             Self::Storage => "Storage",
             Self::Advanced => "Advanced",
@@ -99,6 +102,7 @@ impl SettingsSection {
         match self {
             Self::Capture => "film",
             Self::Audio => "headphones",
+            Self::AutoClips => "gamepad-2",
             Self::Hotkeys => "sliders-horizontal",
             Self::Storage => "folder-open",
             Self::Advanced => "settings",
@@ -886,8 +890,8 @@ fn view_switch(mode: UiMode, cx: &mut Context<SettingsView>) -> gpui::Div {
 /// Top header bar shared by both Simple and Advanced views.
 fn page_header(mode: UiMode, wide: bool, cx: &mut Context<SettingsView>) -> gpui::Div {
     let subtitle = match mode {
-        UiMode::Simple => "Quick setup for buffer length, quality, and shortcuts.",
-        UiMode::Advanced => "Configure capture, audio, hotkeys, storage, and app preferences.",
+        UiMode::Simple => "Quick setup for buffer length, quality and shortcuts",
+        UiMode::Advanced => "Capture, audio, hotkeys and storage",
     };
     div()
         .px(px(if wide { 24. } else { 16. }))
@@ -1200,9 +1204,10 @@ impl Render for SettingsView {
             let quality_hint = quality_ix.map_or_else(
                 || {
                     format!(
-                        "Custom: {} fps, up to {} Mbps. Pick a preset to replace it, or edit in Advanced.",
+                        "Custom: {} fps, up to {} Mbps: {}. Pick a preset to replace it, or edit in Advanced.",
                         v.fps,
-                        v.max_bitrate_kbps / 1_000
+                        v.max_bitrate_kbps / 1_000,
+                        bitrate_reference(v.max_bitrate_kbps)
                     )
                 },
                 |i| quality_line(&QUALITIES[i]),
@@ -1335,7 +1340,7 @@ impl Render for SettingsView {
         let content_sections: Vec<AnyElement> = match self.section {
             SettingsSection::Capture => {
                 let screen_on = video.capture_mode == CaptureMode::Screen;
-                let mut monitor_opts = labels(["Primary display (default)"]);
+                let mut monitor_opts = labels(["Primary display"]);
                 monitor_opts.extend(d.monitors.iter().map(|m| SharedString::from(m.name.clone())));
                 let monitor_sel = match video.monitor {
                     None => Some(0),
@@ -1396,7 +1401,7 @@ impl Render for SettingsView {
                         },
                         segmented(
                             "capture",
-                            labels(["Game only (default)", "Entire screen"]),
+                            labels(["Game only", "Entire screen"]),
                             Some(usize::from(screen_on)),
                             true,
                             bind!(cx, |d, i: &usize| d.settings.video.capture_mode =
@@ -1433,7 +1438,7 @@ impl Render for SettingsView {
                     "Hardware encoder used by your GPU.",
                     segmented(
                         "codec",
-                        labels(["Auto (best)", "AV1", "HEVC", "H.264"]),
+                        labels(["Auto", "AV1", "HEVC", "H.264"]),
                         codecs.iter().position(|c| *c == video.codec),
                         true,
                         bind!(cx, |d, i: &usize| d.settings.video.codec =
@@ -1483,7 +1488,10 @@ impl Render for SettingsView {
                     ),
                     setting_row(
                         "Maximum bitrate (VBR)",
-                        "Peak bitrate for fast motion and high detail.",
+                        format!(
+                            "Peak bitrate for fast motion and high detail: {}.",
+                            bitrate_reference(video.max_bitrate_kbps)
+                        ),
                         number_stepper(
                             "maxbr",
                             f64::from(video.max_bitrate_kbps),
@@ -1713,6 +1721,131 @@ impl Render for SettingsView {
                         "Master track (track 1)",
                         "The live mix that media players and Discord play by default.",
                         mix_rows,
+                    ),
+                ]
+            }
+
+            SettingsSection::AutoClips => {
+                let a = &d.settings.auto_clips;
+                let on = a.enabled;
+                let labels = |choices: &[u32], zero: &str, clocks: bool| -> Vec<SharedString> {
+                    choices
+                        .iter()
+                        .map(|&c| match c {
+                            0 => zero.to_owned().into(),
+                            c if clocks => crate::ui::clock(c).into(),
+                            c => format!("{c} sec").into(),
+                        })
+                        .collect()
+                };
+                let at = |choices: &[u32], now: u32| choices.iter().position(|&c| c == now);
+                vec![
+                    section_block(
+                        "Auto clips",
+                        "For all supported games. Choose the events for each game in Game profiles.",
+                        vec![toggle_row(
+                            "auto-master",
+                            "Save clips by themselves",
+                            "When a kill, an ace or another event happens, ZeroClip saves it from the replay buffer.",
+                            on,
+                            true,
+                            bind!(cx, |d, v: &bool| d.settings.auto_clips.enabled = *v),
+                        )],
+                    ),
+                    section_block(
+                        "Save length",
+                        format!(
+                            "Each auto clip is about {} long.",
+                            crate::ui::clock(a.before_secs + a.after_secs)
+                        ),
+                        vec![
+                            setting_row(
+                                "Before the event",
+                                "",
+                                segmented(
+                                    "auto-before",
+                                    labels(&AutoClipSettings::BEFORE_CHOICES, "None", true),
+                                    at(&AutoClipSettings::BEFORE_CHOICES, a.before_secs),
+                                    on,
+                                    bind!(cx, |d, i: &usize| {
+                                        d.settings.auto_clips.before_secs =
+                                            AutoClipSettings::BEFORE_CHOICES[*i]
+                                    }),
+                                ),
+                            ),
+                            setting_row(
+                                "After the event",
+                                "",
+                                segmented(
+                                    "auto-after",
+                                    labels(&AutoClipSettings::AFTER_CHOICES, "None", true),
+                                    at(&AutoClipSettings::AFTER_CHOICES, a.after_secs),
+                                    on,
+                                    bind!(cx, |d, i: &usize| {
+                                        d.settings.auto_clips.after_secs =
+                                            AutoClipSettings::AFTER_CHOICES[*i]
+                                    }),
+                                ),
+                            ),
+                        ],
+                    ),
+                    section_block(
+                        "Close events",
+                        "So a streak isn't five clips. Events this close together are saved as one longer clip.",
+                        vec![setting_row(
+                            "Join events within",
+                            "",
+                            segmented(
+                                "auto-join",
+                                labels(&AutoClipSettings::JOIN_CHOICES, "Off", false),
+                                at(&AutoClipSettings::JOIN_CHOICES, a.join_secs),
+                                on,
+                                bind!(cx, |d, i: &usize| {
+                                    d.settings.auto_clips.join_secs =
+                                        AutoClipSettings::JOIN_CHOICES[*i]
+                                }),
+                            ),
+                        )],
+                    ),
+                    section_block(
+                        "When a clip saves",
+                        "What ZeroClip does after an auto clip is saved.",
+                        vec![
+                            toggle_row(
+                                "auto-toast",
+                                "Show a toast",
+                                "Says which event saved it, for example \u{201c}Ace\u{201d}.",
+                                a.toast,
+                                on,
+                                bind!(cx, |d, v: &bool| d.settings.auto_clips.toast = *v),
+                            ),
+                            {
+                                let set = bind!(cx, |d, v: &bool| d.settings.auto_clips.sound = *v);
+                                let sound = a.sound;
+                                setting_row(
+                                    "Play a sound",
+                                    "A three-note chime, different from the one for a manual clip.",
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_3()
+                                        .child(button_ghost("auto-sound-test", "Preview").on_click(
+                                            |_, _, _| {
+                                                zc_win::chime::play(zc_win::chime::Chime::AutoClip)
+                                            },
+                                        ))
+                                        .child({
+                                            let mut sw = toggle("auto-sound", sound, on)
+                                                .aria_label("Play a sound");
+                                            if on {
+                                                sw = sw
+                                                    .on_click(move |_, w, cx| set(&!sound, w, cx));
+                                            }
+                                            sw
+                                        }),
+                                )
+                            },
+                        ],
                     ),
                 ]
             }

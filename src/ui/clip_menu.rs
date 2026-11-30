@@ -11,6 +11,7 @@ use gpui::{
 };
 
 use super::clips::Kind;
+use super::overlay::ToastKind;
 use super::{icons, theme};
 use crate::app::{NoticeLevel, ZeroClipApp};
 
@@ -176,8 +177,55 @@ pub fn layer(
             false,
             |app, path, _, cx| app.open_in_editor(path, false, cx),
         ));
+        items.push(item("menu-share", None, "Share link", false, |_app, path, _, cx| {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "clip".to_string());
+            cx.spawn(async move |this, cx| {
+                let _ = this.update(cx, |app, cx| {
+                    app.notify(NoticeLevel::Info, format!("Uploading {name} to Litterbox…"));
+                    app.show_toast(ToastKind::Sharing { name: name.clone() }, cx);
+                    cx.notify();
+                });
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { zc_destinations::litterbox::upload(&path) })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    match result {
+                        Ok(url) => {
+                            tracing::info!(%url, "share link created");
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.clone()));
+                            app.notify(
+                                NoticeLevel::Info,
+                                format!("Link copied: {url}. It works for 3 days."),
+                            );
+                            app.show_toast(ToastKind::ShareCopied { url }, cx);
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "share upload failed");
+                            let (message, reason) = match error {
+                                zc_destinations::UploadError::TooLarge { .. } => {
+                                    let m = "Clips over 1 GB can't be shared yet. Trim it in the editor first.";
+                                    (m.to_string(), m.to_string())
+                                }
+                                other => (
+                                    format!("Couldn't share {name}: {other}"),
+                                    other.to_string(),
+                                ),
+                            };
+                            app.notify(NoticeLevel::Error, message);
+                            app.show_toast(ToastKind::ShareFailed { reason }, cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }));
         items.push(menu_rule().into_any_element());
-        row_count += 2;
+        row_count += 3;
         sep_count += 1;
     }
     items.push(item(
