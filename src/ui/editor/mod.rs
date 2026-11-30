@@ -1562,7 +1562,7 @@ impl EditorView {
     }
 
     /// Pushes current `solo`, per-track `mix`, and master preview volume to the lock-free
-    /// [`LiveMixState`] read directly by the PCM mixer thread (zero restarts, zero stutter).
+    /// [`LiveMixState`](player::LiveMixState) read directly by the PCM mixer thread (zero restarts, zero stutter).
     fn sync_live_mix(&self) {
         let live = self.player.live_mix();
         live.set_preview_gain(volume_gain(self.volume, self.muted));
@@ -1923,7 +1923,7 @@ impl EditorView {
         cx.notify();
     }
 
-    /// Changes track `t`'s mixer settings immediately via lock-free [`LiveMixState`].
+    /// Changes track `t`'s mixer settings immediately via lock-free [`LiveMixState`](player::LiveMixState).
     fn edit_mix(&mut self, t: usize, cx: &mut Context<Self>, f: impl FnOnce(&mut TrackMix)) {
         if self.mix.len() <= t {
             self.mix.resize(t + 1, TrackMix::default());
