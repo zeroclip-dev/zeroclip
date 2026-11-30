@@ -103,6 +103,8 @@ pub struct ZeroClipApp {
     pub open_apps: ui::components::open_apps::OpenAppsList,
     /// The focus prompt on screen, if a second game asked to take over.
     pub focus_prompt: Option<ui::focus_prompt::FocusPrompt>,
+    /// The game-closed prompt on screen: save the old game's buffer or discard it.
+    pub game_closed: Option<ui::focus_prompt::GameClosedPrompt>,
     /// Footage waiting for Keep / Discard / Later; the first one is on screen.
     pub rescues: Vec<ui::rescue::Rescue>,
     /// Recent log lines, dumped next to a rescue.
@@ -281,6 +283,7 @@ impl ZeroClipApp {
             store,
             open_apps: Default::default(),
             focus_prompt: None,
+            game_closed: None,
             rescues: Vec::new(),
             flight,
             repairs,
@@ -669,6 +672,13 @@ impl ZeroClipApp {
         self.send(Command::FocusChoice(choice));
     }
 
+    /// Answers the game-closed prompt: Save clips the buffer, Discard drops it. Either way the
+    /// engine then starts a fresh buffer.
+    pub fn answer_game_closed(&mut self, choice: zc_core::game_exit::ExitChoice) {
+        self.game_closed = None;
+        self.send(Command::GameClosedChoice(choice));
+    }
+
     /// Tells a player in a game that something failed: the overlay popup, and for an error a
     /// Windows notification when ZeroClip is not the window in front. Repeats are coalesced.
     fn popup(&mut self, level: ui::overlay::AlertLevel, text: &str, cx: &mut gpui::App) {
@@ -755,6 +765,17 @@ impl ZeroClipApp {
                     self.focus_prompt = Some(ui::focus_prompt::FocusPrompt { current, candidate });
                     // ponytail: egui flashed the taskbar here; GPUI has no equivalent yet.
                     // Never raise or activate the window.
+                }
+                EngineEvent::GameClosed { game, duration } => {
+                    // The window may be in the tray, and the player is on the desktop: the
+                    // overlay popup says where the question is. Never raises the window.
+                    let text = format!(
+                        "{} closed: open ZeroClip to save its last {}",
+                        ui::focus_prompt::display_name(&game),
+                        ui::human_duration(duration)
+                    );
+                    self.popup(ui::overlay::AlertLevel::Warning, &text, cx);
+                    self.game_closed = Some(ui::focus_prompt::GameClosedPrompt { game, duration });
                 }
                 EngineEvent::ClipSaving => {
                     self.saving_since = Some(Instant::now());
@@ -870,6 +891,7 @@ impl ZeroClipApp {
 impl Render for ZeroClipApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         ui::focus_prompt::clear_if_left(self);
+        ui::focus_prompt::clear_game_closed(self);
         // A hotkey field that was listening when the user left Settings (by any route) must not
         // leave the global hotkeys suspended. Deferred: the view updates this entity.
         if self.tab != Tab::Settings {

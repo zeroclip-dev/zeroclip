@@ -338,7 +338,13 @@ fn a_clean_game_exit_needs_no_rescue() {
     start_game(&engine, &input);
 
     input.inject(OsEvent::ProcessExited { pid: GAME_PID, exit_code: 0 });
+    // A clean quit with footage asks whether to save it; it never takes the crash-rescue path.
     let mut rescued = false;
+    wait_for(&engine, |e| {
+        rescued |= matches!(e, EngineEvent::RecoveryReady { .. });
+        matches!(e, EngineEvent::GameClosed { .. })
+    });
+    engine.send(Command::GameClosedChoice(zc_core::game_exit::ExitChoice::Discard)).unwrap();
     wait_for(&engine, |e| {
         rescued |= matches!(e, EngineEvent::RecoveryReady { .. });
         matches!(e, EngineEvent::Status(s) if s.game.is_none())
