@@ -690,10 +690,15 @@ mod tests {
         let round = parse_round(&std::fs::read(path).unwrap()).unwrap();
         let me = local_username(&round).expect("recording player not found");
         let kills = local_kills(&round);
-        println!("{me}: round {}, plant {:?}, kills {kills:?}", round.round_number, round.plant);
         assert!(!round.kills.is_empty(), "no kills parsed");
-        for (offset, _) in kills {
-            assert!(offset <= 45 + 180 + 45 + 1, "implausible offset {offset}");
+        for &(offset, _) in &kills {
+            // The message shows what was parsed, so a failing run doubles as a dump.
+            assert!(
+                offset <= 45 + 180 + 45 + 1,
+                "implausible offset {offset}; {me}: round {}, plant {:?}, kills {kills:?}",
+                round.round_number,
+                round.plant
+            );
         }
     }
 }
