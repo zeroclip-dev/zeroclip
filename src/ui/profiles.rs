@@ -1469,7 +1469,7 @@ impl ProfilesView {
             .into_any_element()
     }
 
-    /// "Remove <game>", and its inline confirmation.
+    /// "Remove `<game>`", and its inline confirmation.
     fn remove_area(&mut self, name: &str, cx: &mut Context<Self>) -> gpui::Div {
         let foot = div().mt_auto().pt_6().border_t_1().border_color(rgb(theme::BORDER_SUBTLE));
         if !self.confirm_remove {
