@@ -26,6 +26,11 @@ use crate::watchdog::HealthEvent;
 /// channel types. Must be cheap and non-blocking.
 pub type Emit<T> = Arc<dyn Fn(T) + Send + Sync>;
 
+/// Reads the text in one part of the newest captured frame. The part is `[x, y, width, height]`
+/// as fractions of the frame (0.0 to 1.0). `None` when there is no frame or no text reader.
+/// Blocks for up to a second, so call it from a worker thread, never the engine thread.
+pub type RegionReader = Arc<dyn Fn([f32; 4]) -> Option<String> + Send + Sync>;
+
 /// What to capture.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CaptureTarget {
@@ -124,6 +129,11 @@ pub trait VideoSource: Send {
     /// # Errors
     /// See [`SourceError`].
     fn screenshot(&mut self, path: &Path) -> Result<(), SourceError>;
+
+    /// A reader for text on screen (OCR), valid across restarts of the source. Default: none.
+    fn region_reader(&self) -> Option<RegionReader> {
+        None
+    }
 }
 
 /// An audio track: capture → AAC → packets.

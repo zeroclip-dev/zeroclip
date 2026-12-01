@@ -12,6 +12,8 @@ pub enum AutoGame {
     Cs2,
     /// War Thunder, through its local API.
     WarThunder,
+    /// Deadlock, by reading its kill banner off the captured frames (OCR).
+    Deadlock,
 }
 
 /// One thing that can happen in a game.
@@ -52,6 +54,8 @@ const WT_EVENTS: [EventInfo; 4] = [
     ev("death", "Death", false),
 ];
 
+const DL_EVENTS: [EventInfo; 2] = [ev("kill", "Kill", true), MULTI_KILL];
+
 /// Event ids, most notable first. Decides the title of a clip that joins several events.
 const NOTABLE: [&str; 9] = [
     "ace",
@@ -70,7 +74,9 @@ impl AutoGame {
     #[must_use]
     pub fn from_exe(exe: &str) -> Option<Self> {
         let name = exe_name(exe);
-        [Self::Cs2, Self::WarThunder].into_iter().find(|g| g.exe().eq_ignore_ascii_case(name))
+        [Self::Cs2, Self::WarThunder, Self::Deadlock]
+            .into_iter()
+            .find(|g| g.exe().eq_ignore_ascii_case(name))
     }
 
     /// The executable the game's profile is keyed by.
@@ -79,6 +85,7 @@ impl AutoGame {
         match self {
             Self::Cs2 => "cs2.exe",
             Self::WarThunder => "aces.exe",
+            Self::Deadlock => "project8.exe",
         }
     }
 
@@ -88,6 +95,7 @@ impl AutoGame {
         match self {
             Self::Cs2 => "Counter-Strike 2",
             Self::WarThunder => "War Thunder",
+            Self::Deadlock => "Deadlock",
         }
     }
 
@@ -97,6 +105,7 @@ impl AutoGame {
         match self {
             Self::Cs2 => &CS2_EVENTS,
             Self::WarThunder => &WT_EVENTS,
+            Self::Deadlock => &DL_EVENTS,
         }
     }
 }
@@ -207,6 +216,7 @@ mod tests {
     fn games_are_found_by_exe_name() {
         assert_eq!(AutoGame::from_exe(r"C:\x\CS2.exe"), Some(AutoGame::Cs2));
         assert_eq!(AutoGame::from_exe("aces.exe"), Some(AutoGame::WarThunder));
+        assert_eq!(AutoGame::from_exe("Project8.exe"), Some(AutoGame::Deadlock));
         assert_eq!(AutoGame::from_exe("valorant.exe"), None);
         assert_eq!(AutoGame::from_exe("*"), None);
     }
@@ -216,6 +226,7 @@ mod tests {
         let a = AutoClips::default();
         assert_eq!(a.active_events(AutoGame::Cs2), ["multi_kill", "ace", "mvp", "bomb_defused"]);
         assert_eq!(a.active_events(AutoGame::WarThunder), ["kill", "multi_kill"]);
+        assert_eq!(a.active_events(AutoGame::Deadlock), ["kill", "multi_kill"]);
     }
 
     #[test]

@@ -31,7 +31,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use zc_core::Hns;
 use zc_core::backoff::Backoff;
 use zc_core::media::{Codec, TrackId, TrackInfo, TrackKind};
-use zc_core::ports::{Emit, SourceError, VideoSource, VideoStart};
+use zc_core::ports::{Emit, RegionReader, SourceError, VideoSource, VideoStart};
 use zc_core::sink::SharedSink;
 use zc_core::time::FramePacer;
 use zc_core::watchdog::HealthEvent;
@@ -44,11 +44,22 @@ use crate::capture::{CapturedFrame, WgcCapture, capture_item, hdr_sdr_white};
 use crate::convert::NvConverter;
 use crate::device::create_device;
 use crate::encoder::{EncoderEvent, HwEncoder, probe};
-use crate::screenshot::{save_png, staging_copy};
+use crate::screenshot::{crop_bgra, save_png, staging_copy};
 use crate::tonemap::ToneMapper;
 
 /// A staging copy of one frame, and its size.
 type Shot = Result<(ID3D11Texture2D, (u32, u32)), SourceError>;
+
+/// A cropped copy of a frame in system memory: tightly packed BGRA, width, height.
+type Crop = Result<(Vec<u8>, u32, u32), SourceError>;
+
+/// A wait for a crop of the newest frame (for OCR): the region, and where to send the pixels.
+/// Lives across restarts of the pipeline, so a reader handed out once keeps working.
+#[derive(Debug, Default)]
+struct CropSlot {
+    wanted: AtomicBool,
+    request: Mutex<Option<([f32; 4], SyncSender<Crop>)>>,
+}
 
 /// A GPU copy of the newest accepted frame: the texture, its buffer size, and the
 /// content size within it.
@@ -61,6 +72,8 @@ struct Shared {
     keyframe: AtomicBool,
     screenshot_wanted: AtomicBool,
     screenshot: Mutex<Option<SyncSender<Shot>>>,
+    /// Waits for a crop of the newest frame, served by the encoder thread.
+    crop: Arc<CropSlot>,
     /// Frames WGC delivered, before pacing. For the periodic health log.
     arrived: AtomicU64,
     /// Same, but never reset: the encoder thread watches it for stalls.
@@ -101,6 +114,8 @@ struct Started {
 #[derive(Debug, Default)]
 pub struct GpuVideoSource {
     shared: Arc<Shared>,
+    /// Outlives `shared`, which is replaced on every start.
+    crop: Arc<CropSlot>,
     thread: Option<JoinHandle<()>>,
     gpu: Option<(ID3D11Device, ID3D11DeviceContext)>,
     /// Set by `start` once the encoder exists, cleared by `stop`.
@@ -129,7 +144,7 @@ impl VideoSource for GpuVideoSource {
         health: Emit<HealthEvent>,
     ) -> Result<Codec, SourceError> {
         self.stop();
-        self.shared = Arc::default();
+        self.shared = Arc::new(Shared { crop: Arc::clone(&self.crop), ..Shared::default() });
         let (report, started) = mpsc::sync_channel(1);
         let (config, shared) = (*config, Arc::clone(&self.shared));
         let thread = thread::Builder::new()
@@ -202,6 +217,25 @@ impl VideoSource for GpuVideoSource {
         };
         let (staging, size) = shot?;
         save_png(context, &staging, size, path)
+    }
+
+    fn region_reader(&self) -> Option<RegionReader> {
+        let slot = Arc::clone(&self.crop);
+        Some(Arc::new(move |region: [f32; 4]| -> Option<String> {
+            let (tx, rx) = mpsc::sync_channel(1);
+            *slot.request.lock().ok()? = Some((region, tx));
+            slot.wanted.store(true, Ordering::Release);
+            let Ok(crop) = rx.recv_timeout(Duration::from_millis(500)) else {
+                // Withdraw the request, or a late frame would serve one nobody waits for.
+                slot.wanted.store(false, Ordering::Release);
+                if let Ok(mut request) = slot.request.lock() {
+                    *request = None;
+                }
+                return None;
+            };
+            let (bgra, width, height) = crop.ok()?;
+            crate::ocr::read_text(&bgra, width, height)
+        }))
     }
 }
 
@@ -311,6 +345,17 @@ impl FrameHandler {
             self.hand_off(Ok(slot), time);
         }
         pending_shot
+    }
+
+    /// A pending crop request, with the texture to crop. Taken here so the copy runs outside the
+    /// handler lock, like a screenshot's.
+    fn take_crop(&mut self) -> Option<(ID3D11Texture2D, (u32, u32), [f32; 4], SyncSender<Crop>)> {
+        let (texture, _, content) = self.latest.as_ref()?;
+        if !self.shared.crop.wanted.swap(false, Ordering::Acquire) {
+            return None;
+        }
+        let (region, tx) = self.shared.crop.request.try_lock().ok()?.take()?;
+        Some((texture.clone(), *content, region, tx))
     }
 
     /// Counts a frame lost because the encoder's queue is full, at most once per frame interval.
@@ -505,10 +550,18 @@ fn run(
                     EncoderEvent::DrainComplete | EncoderEvent::Other => {}
                 }
             }
-            let pending_shot = handler.try_lock().ok().and_then(|mut h| h.tick(clock::now()));
+            let (pending_shot, pending_crop) = handler
+                .try_lock()
+                .ok()
+                .map_or((None, None), |mut h| (h.tick(clock::now()), h.take_crop()));
             if let Some((texture, shot_size, tx)) = pending_shot {
                 let shot = staging_copy(&device, &context, &texture).map(|t| (t, shot_size));
                 let _ = tx.try_send(shot);
+            }
+            if let Some((texture, content, region, tx)) = pending_crop {
+                // ponytail: maps on this thread; a tiny region at a few Hz. Move it to the
+                // caller if the GPU wait ever shows up in the encoder's timings.
+                let _ = tx.try_send(crop_bgra(&device, &context, &texture, content, region));
             }
             // ponytail: a 1 ms poll; switch to IMFAsyncCallback/BeginGetEvent if it
             // shows up in profiles.
