@@ -1499,7 +1499,7 @@ impl ProfilesView {
         if i == 0 {
             return s.child(theme::caption(
                 "Saves a clip by itself when something happens in the game. Works in \
-                 Counter-Strike 2 and War Thunder. Add one of them to turn it on.",
+                 Counter-Strike 2, War Thunder and Deadlock. Add one of them to turn it on.",
             ));
         }
         let profile = &snap.profiles.games[i - 1];
@@ -1541,6 +1541,12 @@ impl ProfilesView {
 
         let feed = match game {
             AutoGame::Cs2 => self.cs2_feed(cx),
+            AutoGame::Deadlock => div()
+                .child(theme::caption(
+                    "ZeroClip reads the kill banner off the captured picture, so the game must \
+                     be what ZeroClip records. Windows needs an OCR language installed.",
+                ))
+                .into_any_element(),
             AutoGame::WarThunder => div()
                 .flex()
                 .flex_col()

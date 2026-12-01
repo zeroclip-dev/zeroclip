@@ -13,8 +13,8 @@
 use std::path::Path;
 
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_STAGING, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
 use zc_core::ports::SourceError;
 use zc_win::error::WinResultExt;
@@ -50,6 +50,83 @@ pub fn staging_copy(
         context.CopyResource(&staging, texture);
         Ok(staging)
     }
+}
+
+/// Reads a part of `texture` (BGRA) into system memory, for OCR. `region` is `[x, y, width, height]`
+/// as fractions of `content`, the size of the picture inside the texture. Returns tightly packed
+/// BGRA bytes with the crop's width and height. Blocks until the GPU copy is done.
+///
+/// # Errors
+/// The copy or the mapping failed, or the region is empty.
+pub fn crop_bgra(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    texture: &ID3D11Texture2D,
+    content: (u32, u32),
+    region: [f32; 4],
+) -> Result<(Vec<u8>, u32, u32), SourceError> {
+    let (left, top, width, height) = crop_box(content, region)
+        .ok_or_else(|| SourceError::Other("the OCR region is empty".into()))?;
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: `desc` is a valid out-parameter.
+    unsafe { texture.GetDesc(&mut desc) };
+    desc.Width = width;
+    desc.Height = height;
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+    desc.MiscFlags = 0;
+    let mut staging = None;
+    // SAFETY: a valid descriptor and out-parameter.
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut staging)) }
+        .context("CreateTexture2D (crop)")?;
+    let staging =
+        staging.ok_or_else(|| SourceError::Other("CreateTexture2D returned nothing".into()))?;
+    let source =
+        D3D11_BOX { left, top, front: 0, right: left + width, bottom: top + height, back: 1 };
+    // SAFETY: the box lies inside the texture (`crop_box` clamps it to `content`); a GPU copy
+    // between two textures of the same format on a multithread-protected device.
+    unsafe {
+        context.CopySubresourceRegion(
+            &staging,
+            0,
+            0,
+            0,
+            0,
+            texture,
+            0,
+            Some(std::ptr::from_ref(&source)),
+        );
+    }
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    // SAFETY: `staging` is CPU-readable; Map waits for the GPU copy to finish.
+    unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }.context("Map")?;
+    let (pitch, row) = (mapped.RowPitch as usize, width as usize * 4);
+    if mapped.pData.is_null() || pitch < row {
+        // SAFETY: balances the successful Map above.
+        unsafe { context.Unmap(&staging, 0) };
+        return Err(SourceError::Other("the crop mapped to nothing usable".into()));
+    }
+    // SAFETY: while mapped, `pData` points at `RowPitch` bytes for each of `height` rows.
+    let bytes =
+        unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), pitch * height as usize) };
+    let mut out = Vec::with_capacity(row * height as usize);
+    for line in bytes.chunks_exact(pitch) {
+        out.extend_from_slice(&line[..row]);
+    }
+    // SAFETY: balances the successful Map above; `bytes` isn't used after this.
+    unsafe { context.Unmap(&staging, 0) };
+    Ok((out, width, height))
+}
+
+/// `region` (`[x, y, w, h]`, fractions) as a pixel box `(left, top, width, height)` inside a
+/// `content`-sized picture, clamped to it. `None` when nothing is left.
+fn crop_box(content: (u32, u32), region: [f32; 4]) -> Option<(u32, u32, u32, u32)> {
+    let px = |frac: f32, total: u32| (frac.clamp(0.0, 1.0) * total as f32).round() as u32;
+    let (left, top) = (px(region[0], content.0), px(region[1], content.1));
+    let right = px(region[0] + region[2], content.0);
+    let bottom = px(region[1] + region[3], content.1);
+    (right > left && bottom > top).then(|| (left, top, right - left, bottom - top))
 }
 
 /// Saves the top-left `size` pixels of a BGRA staging texture as a PNG at `path`.
@@ -105,6 +182,14 @@ fn bgra_to_rgba(src: &[u8], row_pitch: usize, width: u32, height: u32) -> Vec<u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crop_box_is_clamped_to_the_picture() {
+        assert_eq!(crop_box((1000, 500), [0.5, 0.0, 0.25, 0.2]), Some((500, 0, 250, 100)));
+        assert_eq!(crop_box((1000, 500), [0.9, 0.9, 0.5, 0.5]), Some((900, 450, 100, 50)));
+        assert_eq!(crop_box((1000, 500), [1.0, 0.0, 0.5, 0.5]), None);
+        assert_eq!(crop_box((1000, 500), [0.0, 0.0, 0.0, 0.5]), None);
+    }
 
     #[test]
     fn bgra_to_rgba_swaps_channels_and_skips_row_padding() {

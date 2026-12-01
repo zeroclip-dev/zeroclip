@@ -2283,7 +2283,8 @@ impl Actor {
             // Fails only while the engine is shutting down.
             let _ = inbox.send(Msg::Command(command));
         });
-        self.feeds.sync(&self.settings, &sink);
+        let reader = self.ports.video.as_ref().and_then(|video| video.region_reader());
+        self.feeds.sync(&self.settings, &sink, reader.as_ref());
     }
 
     /// Starts the clip IO thread, which snapshots the last `window` of the DVR and writes it to a

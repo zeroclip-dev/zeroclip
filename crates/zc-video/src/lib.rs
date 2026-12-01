@@ -28,6 +28,7 @@ pub mod capture;
 pub mod convert;
 pub mod device;
 pub mod encoder;
+mod ocr;
 pub mod screenshot;
 mod source;
 pub mod tonemap;

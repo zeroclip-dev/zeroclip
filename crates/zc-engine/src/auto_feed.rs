@@ -2,7 +2,8 @@
 //! and War Thunder serves its kill feed on a local port that is polled. Both turn what they see
 //! into event ids from [`zc_core::auto_clip`] and hand them to the engine as
 //! [`Command::AutoClip`]. Nothing here touches the game; both are the games' own public
-//! interfaces on 127.0.0.1.
+//! interfaces on 127.0.0.1. Deadlock has no such interface, so its kill banner is read off the
+//! captured frames with OCR (see [`RegionReader`]).
 
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -15,12 +16,26 @@ use serde_json::Value;
 use zc_core::Hns;
 use zc_core::auto_clip::{AutoGame, CS2_PORT};
 use zc_core::control::Command;
+use zc_core::ports::RegionReader;
 use zc_core::settings::Settings;
 
 /// War Thunder's local API port.
 const WT_PORT: u16 = 8111;
 /// How often War Thunder's kill feed is polled.
 const WT_POLL: Duration = Duration::from_millis(500);
+/// How often the Deadlock kill banner region is read.
+const DL_POLL: Duration = Duration::from_millis(300);
+/// Fewest time between two Deadlock kills: a banner stays up for a few seconds, and OCR may drop
+/// out and back in while it does.
+const DL_COOLDOWN: Duration = Duration::from_secs(5);
+// UNVERIFIED, TUNE ME: nobody has checked these against real Deadlock frames. If no clips
+// appear, or the wrong things make them, change the two constants below and nothing else.
+/// Where the kill banner is: `[x, y, width, height]` as fractions of the frame. A guess: the
+/// upper right, where kill-feed lines usually sit.
+const DL_REGION: [f32; 4] = [0.65, 0.05, 0.34, 0.25];
+/// Lower-case words that show the player just got a kill. Matched with letters and digits only,
+/// so spacing and punctuation OCR gets wrong do not matter. Guesses at the banner wording.
+const DL_KEYWORDS: [&str; 3] = ["you killed", "enemy slain", "kill streak"];
 /// The longest request body read from CS2.
 const MAX_BODY: usize = 1 << 20;
 
@@ -317,6 +332,56 @@ fn wt_get(path: &str) -> io::Result<String> {
 }
 
 // ---------------------------------------------------------------------------
+// Deadlock
+// ---------------------------------------------------------------------------
+
+/// `text` with only its lower-case letters and digits.
+fn squash(text: &str) -> String {
+    text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+/// Whether OCR text from the banner region shows a kill.
+pub(crate) fn dl_banner(text: &str) -> bool {
+    let text = squash(text);
+    DL_KEYWORDS.iter().any(|k| text.contains(&squash(k)))
+}
+
+/// Turns the OCR text of Deadlock's kill banner into events. A banner stays up for seconds and is
+/// read several times a second, so only its appearing counts, and kills come at most
+/// [`DL_COOLDOWN`] apart.
+// ponytail: a second kill while the first banner is still up looks the same, so it is missed.
+#[derive(Default)]
+pub(crate) struct DlTracker {
+    shown: bool,
+    last_fire: Option<Instant>,
+    last_kill: Option<Instant>,
+}
+
+impl DlTracker {
+    /// The events one reading caused. Two kills within `window` also make a multi-kill.
+    pub(crate) fn on_text(
+        &mut self,
+        text: &str,
+        now: Instant,
+        window: Duration,
+    ) -> Vec<&'static str> {
+        let shown = dl_banner(text);
+        let appeared = shown && !self.shown;
+        self.shown = shown;
+        if !appeared || self.last_fire.is_some_and(|t| now.duration_since(t) < DL_COOLDOWN) {
+            return Vec::new();
+        }
+        self.last_fire = Some(now);
+        let mut out = vec!["kill"];
+        if self.last_kill.is_some_and(|t| now.duration_since(t) <= window) {
+            out.push("multi_kill");
+        }
+        self.last_kill = Some(now);
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Running them
 // ---------------------------------------------------------------------------
 
@@ -378,7 +443,7 @@ struct Feed {
 }
 
 impl Feed {
-    fn spawn(game: AutoGame, key: Key, sink: Sink) -> Self {
+    fn spawn(game: AutoGame, key: Key, sink: Sink, reader: Option<RegionReader>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
         let thread = thread::Builder::new()
@@ -393,6 +458,7 @@ impl Feed {
                     });
                 }
                 AutoGame::WarThunder => wt_poll(&flag, &key, &sink),
+                AutoGame::Deadlock => dl_poll(&flag, &key, &sink, reader.as_ref()),
             })
             .map_err(|error| tracing::warn!(%error, "auto clips can't start their thread"))
             .ok();
@@ -440,17 +506,43 @@ fn wt_poll(stop: &AtomicBool, key: &Key, sink: &Sink) {
     }
 }
 
+/// Reads Deadlock's kill banner until `stop`. Without a reader (no capture) it does nothing.
+fn dl_poll(stop: &AtomicBool, key: &Key, sink: &Sink, reader: Option<&RegionReader>) {
+    let Some(reader) = reader else { return };
+    let window = Duration::from_secs(u64::from(key.join.max(10)));
+    let mut tracker = DlTracker::default();
+    while !stop.load(Ordering::Relaxed) {
+        let started = Instant::now();
+        let text = reader(DL_REGION).unwrap_or_default();
+        for id in tracker.on_text(&text, Instant::now(), window) {
+            key.fire(sink, id);
+        }
+        // Short sleeps, so a stop is noticed quickly.
+        while started.elapsed() < DL_POLL {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
 /// The running feeds, one per supported game.
 #[derive(Default)]
 pub(crate) struct Feeds {
     cs2: Option<(Key, Feed)>,
     wt: Option<(Key, Feed)>,
+    dl: Option<(Key, Feed)>,
 }
 
 impl Feeds {
     /// Starts, stops or restarts each feed so it matches `settings`.
-    pub(crate) fn sync(&mut self, settings: &Settings, sink: &Sink) {
-        for (game, slot) in [(AutoGame::Cs2, &mut self.cs2), (AutoGame::WarThunder, &mut self.wt)] {
+    pub(crate) fn sync(&mut self, settings: &Settings, sink: &Sink, reader: Option<&RegionReader>) {
+        for (game, slot) in [
+            (AutoGame::Cs2, &mut self.cs2),
+            (AutoGame::WarThunder, &mut self.wt),
+            (AutoGame::Deadlock, &mut self.dl),
+        ] {
             let want = Key::for_game(settings, game);
             if slot.as_ref().map(|(k, _)| k) == want.as_ref() {
                 continue;
@@ -458,7 +550,7 @@ impl Feeds {
             // Stop the old one first: the CS2 port must be free before the new one binds it.
             *slot = None;
             if let Some(key) = want {
-                let feed = Feed::spawn(game, key.clone(), Arc::clone(sink));
+                let feed = Feed::spawn(game, key.clone(), Arc::clone(sink), reader.cloned());
                 *slot = Some((key, feed));
             }
         }
@@ -570,6 +662,30 @@ mod tests {
         assert_eq!(t.on_poll(&msgs(&[6]), "Ace", now + Duration::from_secs(40), win), ["kill"]);
         t.reset();
         assert!(t.on_poll(&msgs(&[1]), "Ace", now, win).is_empty(), "baseline again");
+    }
+
+    #[test]
+    fn dl_banner_matches_keywords_through_ocr_noise() {
+        assert!(dl_banner("YOU  KILLED  Haze"));
+        assert!(dl_banner("xx you-killed\nsomeone"));
+        assert!(dl_banner("Kill Streak!"));
+        assert!(!dl_banner("Haze killed Seven"));
+        assert!(!dl_banner(""));
+    }
+
+    #[test]
+    fn dl_kills_fire_when_the_banner_appears_and_are_debounced() {
+        let (mut t, now, win) = (DlTracker::default(), Instant::now(), Duration::from_secs(10));
+        let secs = |n| now + Duration::from_secs(n);
+        assert!(t.on_text("", now, win).is_empty());
+        assert_eq!(t.on_text("you killed A", secs(1), win), ["kill"]);
+        assert!(t.on_text("you killed A", secs(2), win).is_empty(), "same banner, still up");
+        assert!(t.on_text("", secs(3), win).is_empty());
+        assert!(t.on_text("you killed B", secs(4), win).is_empty(), "inside the cooldown");
+        assert!(t.on_text("", secs(5), win).is_empty());
+        assert_eq!(t.on_text("you killed C", secs(8), win), ["kill", "multi_kill"]);
+        assert!(t.on_text("", secs(9), win).is_empty());
+        assert_eq!(t.on_text("you killed D", secs(30), win), ["kill"], "too long ago");
     }
 
     #[test]
