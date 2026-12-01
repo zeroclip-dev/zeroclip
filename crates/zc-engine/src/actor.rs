@@ -517,6 +517,12 @@ fn wait_for(end: Hns, buffered_to: Hns) -> Duration {
     end.saturating_sub(buffered_to).to_duration().unwrap_or_default()
 }
 
+/// Where an event that happened `ago` before now sits in the DVR's time, when the buffer's newest
+/// footage ends at `video_end`. `None` when the buffer holds nothing from that far back.
+fn past_anchor(video_end: Hns, ago: Hns) -> Option<Hns> {
+    if video_end > ago { Some(video_end - ago) } else { None }
+}
+
 /// The game window capture follows, and its exe file name.
 struct GameCapture {
     hwnd: isize,
@@ -527,6 +533,9 @@ struct GameCapture {
 struct Tracked {
     pid: u32,
     exe: String,
+    /// The exe as the focus event gave it: a full path when the game was tracked from focus,
+    /// else just the file name. Where a game's own files are looked for.
+    path: String,
     /// The tee slot of the session recording this game's profile started. Kept so the
     /// game's exit stops that recording, and not a manual one the user started after stopping it.
     session: Option<SinkId>,
@@ -1118,8 +1127,14 @@ impl Actor {
         // The previous game's session ends with its tracking: only the tracked game's exit is
         // acted on, so nothing else would ever stop it.
         self.stop_session();
-        self.tracked =
-            Some(Tracked { pid, exe: name.to_owned(), session: None, session_pending: false });
+        self.tracked = Some(Tracked {
+            pid,
+            exe: name.to_owned(),
+            path: exe.to_owned(),
+            session: None,
+            session_pending: false,
+        });
+        self.sync_auto_feeds();
         self.status.game = Some(name.to_owned());
         self.remember_recent(name);
         if let Some(input) = self.ports.input.as_mut()
@@ -1401,6 +1416,7 @@ impl Actor {
             self.stop_dead_game_capture(&gone);
         }
         self.tracked = None;
+        self.sync_auto_feeds();
         // A prompt about the game that just exited has nothing left to switch away from.
         self.focus_pending = None;
         self.focus_prompt = None;
@@ -1916,6 +1932,13 @@ impl Actor {
             Command::AutoClip { label, at, before, after } => {
                 self.on_auto_clip(label, at, before, after)
             }
+            Command::AutoClipAgo { label, ago, before, after } => {
+                // A buffer that doesn't reach back that far no longer holds the event.
+                match past_anchor(self.recorder.video_end(), ago) {
+                    Some(at) => self.on_auto_clip(label, Some(at), before, after),
+                    None => tracing::info!(%label, "auto clip event is older than the buffer"),
+                }
+            }
             Command::FocusChoice(choice) => self.on_focus_choice(choice),
             Command::GameClosedChoice(choice) => self.on_exit_choice(choice),
             Command::SetHotkeysSuspended(suspended) => {
@@ -2283,7 +2306,7 @@ impl Actor {
             // Fails only while the engine is shutting down.
             let _ = inbox.send(Msg::Command(command));
         });
-        self.feeds.sync(&self.settings, &sink);
+        self.feeds.sync(&self.settings, self.tracked.as_ref().map(|t| t.path.as_str()), &sink);
     }
 
     /// Starts the clip IO thread, which snapshots the last `window` of the DVR and writes it to a
@@ -2771,6 +2794,27 @@ mod tests {
         assert_eq!((p.start, p.last), (s(78), s(115)));
         assert_eq!(super::wait_for(s(120), s(100)), std::time::Duration::from_secs(20));
         assert_eq!(super::wait_for(s(100), s(120)), std::time::Duration::ZERO, "already past");
+    }
+
+    #[test]
+    fn a_late_reported_event_lands_in_the_past_and_its_clip_is_ready_at_once() {
+        let s = Hns::from_secs;
+        assert_eq!(super::past_anchor(s(300), s(40)), Some(s(260)));
+        assert_eq!(super::past_anchor(s(30), s(40)), None, "buffer is younger than the event");
+        assert_eq!(super::past_anchor(Hns::ZERO, Hns::ZERO), None, "empty buffer");
+        let at = super::past_anchor(s(300), s(40)).unwrap();
+        // 15 s before and 5 s after, with footage up to 300 s already buffered.
+        assert_eq!(super::wait_for(at + s(5), s(300)), std::time::Duration::ZERO);
+        let mut p = super::AutoPending {
+            event: "kill".into(),
+            start: at.saturating_sub(s(15)),
+            end: at + s(5),
+            last: at,
+            due: std::time::Instant::now(),
+        };
+        // A second kill 6 s later, reported at the same time, joins and extends the clip.
+        assert!(p.join("multi_kill".into(), s(266), s(15), s(5), s(10)));
+        assert_eq!((p.event.as_str(), p.start, p.end), ("multi_kill", s(245), s(271)));
     }
 
     #[test]

@@ -1561,6 +1561,10 @@ impl ProfilesView {
                     "The kill feed lists names, so ZeroClip needs yours to find your kills.",
                 ))
                 .into_any_element(),
+            AutoGame::Siege => theme::caption(
+                "ZeroClip reads the round replay Siege saves in its MatchReplay folder a few                  seconds after each round. Turn on match replays in the game's settings.",
+            )
+            .into_any_element(),
         };
 
         let chips = game.events().iter().enumerate().map(|(ix, info)| {

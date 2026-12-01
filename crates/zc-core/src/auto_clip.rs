@@ -12,6 +12,8 @@ pub enum AutoGame {
     Cs2,
     /// War Thunder, through its local API.
     WarThunder,
+    /// Rainbow Six Siege, through the per-round replay files it writes after each round.
+    Siege,
 }
 
 /// One thing that can happen in a game.
@@ -52,6 +54,13 @@ const WT_EVENTS: [EventInfo; 4] = [
     ev("death", "Death", false),
 ];
 
+const SIEGE_EVENTS: [EventInfo; 4] = [
+    ev("kill", "Kill", false),
+    ev("headshot", "Headshot", false),
+    MULTI_KILL,
+    ev("ace", "Ace", true),
+];
+
 /// Event ids, most notable first. Decides the title of a clip that joins several events.
 const NOTABLE: [&str; 9] = [
     "ace",
@@ -70,7 +79,20 @@ impl AutoGame {
     #[must_use]
     pub fn from_exe(exe: &str) -> Option<Self> {
         let name = exe_name(exe);
-        [Self::Cs2, Self::WarThunder].into_iter().find(|g| g.exe().eq_ignore_ascii_case(name))
+        [Self::Cs2, Self::WarThunder, Self::Siege]
+            .into_iter()
+            .find(|g| g.exes().iter().any(|e| e.eq_ignore_ascii_case(name)))
+    }
+
+    /// Every executable name the game runs as. The first is the one its profile is keyed by.
+    #[must_use]
+    pub fn exes(self) -> &'static [&'static str] {
+        match self {
+            Self::Cs2 => &["cs2.exe"],
+            Self::WarThunder => &["aces.exe"],
+            // The BattlEye and Vulkan launchers run as their own executables.
+            Self::Siege => &["RainbowSix.exe", "RainbowSix_Vulkan.exe", "RainbowSix_BE.exe"],
+        }
     }
 
     /// The executable the game's profile is keyed by.
@@ -79,6 +101,7 @@ impl AutoGame {
         match self {
             Self::Cs2 => "cs2.exe",
             Self::WarThunder => "aces.exe",
+            Self::Siege => "RainbowSix.exe",
         }
     }
 
@@ -88,6 +111,7 @@ impl AutoGame {
         match self {
             Self::Cs2 => "Counter-Strike 2",
             Self::WarThunder => "War Thunder",
+            Self::Siege => "Rainbow Six Siege",
         }
     }
 
@@ -97,6 +121,7 @@ impl AutoGame {
         match self {
             Self::Cs2 => &CS2_EVENTS,
             Self::WarThunder => &WT_EVENTS,
+            Self::Siege => &SIEGE_EVENTS,
         }
     }
 }
@@ -207,6 +232,8 @@ mod tests {
     fn games_are_found_by_exe_name() {
         assert_eq!(AutoGame::from_exe(r"C:\x\CS2.exe"), Some(AutoGame::Cs2));
         assert_eq!(AutoGame::from_exe("aces.exe"), Some(AutoGame::WarThunder));
+        assert_eq!(AutoGame::from_exe(r"E:\S\RainbowSix_BE.exe"), Some(AutoGame::Siege));
+        assert_eq!(AutoGame::from_exe("rainbowsix_vulkan.exe"), Some(AutoGame::Siege));
         assert_eq!(AutoGame::from_exe("valorant.exe"), None);
         assert_eq!(AutoGame::from_exe("*"), None);
     }
@@ -216,6 +243,7 @@ mod tests {
         let a = AutoClips::default();
         assert_eq!(a.active_events(AutoGame::Cs2), ["multi_kill", "ace", "mvp", "bomb_defused"]);
         assert_eq!(a.active_events(AutoGame::WarThunder), ["kill", "multi_kill"]);
+        assert_eq!(a.active_events(AutoGame::Siege), ["multi_kill", "ace"]);
     }
 
     #[test]

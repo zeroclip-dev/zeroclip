@@ -1,26 +1,38 @@
 //! Event sources for auto clips: CS2 posts its state to a local port (Game State Integration),
-//! and War Thunder serves its kill feed on a local port that is polled. Both turn what they see
-//! into event ids from [`zc_core::auto_clip`] and hand them to the engine as
-//! [`Command::AutoClip`]. Nothing here touches the game; both are the games' own public
-//! interfaces on 127.0.0.1.
+//! War Thunder serves its kill feed on a local port that is polled, and Rainbow Six Siege writes
+//! a replay file per round that is read once the round is over. They turn what they see into
+//! event ids from [`zc_core::auto_clip`] and hand them to the engine as [`Command::AutoClip`]
+//! (or [`Command::AutoClipAgo`] for Siege's late reports). Nothing here touches the game: CS2
+//! and War Thunder are their own public interfaces on 127.0.0.1, Siege's replays are files the
+//! game saves itself.
 
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use zc_core::Hns;
 use zc_core::auto_clip::{AutoGame, CS2_PORT};
 use zc_core::control::Command;
+use zc_core::r6_replay;
 use zc_core::settings::Settings;
 
 /// War Thunder's local API port.
 const WT_PORT: u16 = 8111;
 /// How often War Thunder's kill feed is polled.
 const WT_POLL: Duration = Duration::from_millis(500);
+/// How often Siege's replay folder is scanned.
+const SIEGE_POLL: Duration = Duration::from_secs(3);
+/// Scans a replay file must stay the same size for before the round counts as over (so ~6 s).
+const SIEGE_STABLE_POLLS: u8 = 2;
+/// The pause between two clips of one round, so the engine has cut the first before the next
+/// arrives (it holds one auto clip at a time).
+const SIEGE_GAP: Duration = Duration::from_secs(3);
 /// The longest request body read from CS2.
 const MAX_BODY: usize = 1 << 20;
 
@@ -317,6 +329,141 @@ fn wt_get(path: &str) -> io::Result<String> {
 }
 
 // ---------------------------------------------------------------------------
+// Rainbow Six Siege
+// ---------------------------------------------------------------------------
+
+/// The events of one round's kills, `(offset secs after the round's timestamp, event id)` in
+/// time order. `kills` are `(offset, headshot)`. Kills within `window` seconds of the one before
+/// make a multi-kill; the round's fifth kill is an ace.
+fn siege_events(kills: &[(u32, bool)], window: u32) -> Vec<(u32, &'static str)> {
+    let mut kills = kills.to_vec();
+    kills.sort_unstable();
+    let mut out = Vec::new();
+    let (mut streak, mut prev) = (0_u32, None::<u32>);
+    for (i, &(at, headshot)) in kills.iter().enumerate() {
+        streak = if prev.is_some_and(|p| at - p <= window) { streak + 1 } else { 1 };
+        prev = Some(at);
+        out.push((at, "kill"));
+        if headshot {
+            out.push((at, "headshot"));
+        }
+        if i == 4 {
+            out.push((at, "ace"));
+        } else if streak >= 2 {
+            out.push((at, "multi_kill"));
+        }
+    }
+    out
+}
+
+/// How long ago an event `offset` seconds into a round that started at unix time `timestamp` was,
+/// at unix time `now`. Never negative: a clock that disagrees with the game's means "just now".
+fn secs_ago(now: i64, timestamp: i64, offset: u32) -> i64 {
+    (now - timestamp - i64::from(offset)).max(0)
+}
+
+/// The `MatchReplay` folder of the Siege install whose exe is at `exe_path`, if that is a full
+/// path to a Siege exe.
+fn siege_replay_dir(exe_path: &str) -> Option<PathBuf> {
+    AutoGame::from_exe(exe_path).filter(|g| *g == AutoGame::Siege)?;
+    let dir = Path::new(exe_path).parent().filter(|d| !d.as_os_str().is_empty())?;
+    Some(dir.join("MatchReplay"))
+}
+
+/// The `.rec` files under `root`, directly or one folder down (Siege puts one folder per match
+/// there), with their sizes. A folder that isn't there yet is just empty.
+fn rec_files(root: &Path) -> Vec<(PathBuf, u64)> {
+    fn push(out: &mut Vec<(PathBuf, u64)>, path: PathBuf) {
+        let is_rec = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("rec"));
+        if let (true, Ok(meta)) = (is_rec, path.metadata()) {
+            out.push((path, meta.len()));
+        }
+    }
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(root) else { return out };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Ok(inner) = std::fs::read_dir(&path) {
+                inner.flatten().for_each(|f| push(&mut out, f.path()));
+            }
+        } else {
+            push(&mut out, path);
+        }
+    }
+    out
+}
+
+/// Reads one finished round and hands its kills to the engine.
+fn siege_round(path: &Path, key: &Key, sink: &Sink, stop: &AtomicBool) {
+    let parsed = std::fs::read(path)
+        .map_err(|e| e.to_string())
+        .and_then(|data| r6_replay::parse_round(&data).map_err(|e| e.to_string()));
+    let round = match parsed {
+        Ok(round) => round,
+        Err(error) => {
+            tracing::warn!(%error, "Siege replay unreadable");
+            return;
+        }
+    };
+    // Two kills this close make a multi-kill, even when joining clips is off.
+    let events = siege_events(&r6_replay::local_kills(&round), key.join.max(10));
+    let mut prev = None::<u32>;
+    for (at, id) in events {
+        if prev.is_some_and(|p| at - p > key.join) {
+            // ponytail: a fixed pause, not a wait for the engine's answer. The engine drops a
+            // clip that arrives while another is still waiting or being written.
+            thread::sleep(SIEGE_GAP);
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+        }
+        prev = Some(at);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_secs()).ok())
+            .unwrap_or(0);
+        key.fire_ago(sink, id, secs_ago(now, round.timestamp, at));
+    }
+}
+
+/// Watches Siege's replay folder until `stop`. Files already there when it starts are old rounds.
+fn siege_poll(stop: &AtomicBool, key: &Key, sink: &Sink) {
+    let Some(root) = key.replay_dir.as_deref() else { return };
+    // Per file: its size and how many scans it has held it, or `None` once the round was handled.
+    let mut seen: HashMap<PathBuf, Option<(u64, u8)>> = HashMap::new();
+    let mut first = true;
+    while !stop.load(Ordering::Relaxed) {
+        for (path, len) in rec_files(root) {
+            let state = match seen.get(&path) {
+                None if first => None,
+                None => Some((len, 0)),
+                Some(None) => None,
+                Some(&Some((prev, n))) if prev == len && len > 0 => {
+                    if n + 1 >= SIEGE_STABLE_POLLS {
+                        siege_round(&path, key, sink, stop);
+                        None
+                    } else {
+                        Some((len, n + 1))
+                    }
+                }
+                Some(_) => Some((len, 0)),
+            };
+            seen.insert(path, state);
+        }
+        first = false;
+        // Short sleeps, so a stop is noticed quickly.
+        for _ in 0..(SIEGE_POLL.as_millis() / 50) {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Running them
 // ---------------------------------------------------------------------------
 
@@ -331,12 +478,15 @@ struct Key {
     token: String,
     /// War Thunder only: the player's name.
     nickname: String,
+    /// Siege only: the `MatchReplay` folder next to the game's exe.
+    replay_dir: Option<PathBuf>,
 }
 
 impl Key {
     /// What `game`'s feed needs, or `None` when it should not run: auto clips off (globally, for
-    /// the game, or with no event picked), or a War Thunder profile with no name yet.
-    fn for_game(s: &Settings, game: AutoGame) -> Option<Self> {
+    /// the game, or with no event picked), a War Thunder profile with no name yet, or Siege when
+    /// the tracked game isn't it (`game_path` is the tracked game's exe path, if it has one).
+    fn for_game(s: &Settings, game: AutoGame, game_path: Option<&str>) -> Option<Self> {
         let a = &s.auto_clips;
         let profile = s.profiles.find(game.exe())?;
         let events = profile.auto_clips.active_events(game);
@@ -347,6 +497,10 @@ impl Key {
         if game == AutoGame::WarThunder && nickname.is_empty() {
             return None;
         }
+        let replay_dir = match game {
+            AutoGame::Siege => Some(siege_replay_dir(game_path?)?),
+            _ => None,
+        };
         Some(Self {
             events,
             before: a.before_secs,
@@ -354,7 +508,20 @@ impl Key {
             join: a.join_secs,
             token: if game == AutoGame::Cs2 { a.cs2_token.clone() } else { String::new() },
             nickname: if game == AutoGame::WarThunder { nickname } else { String::new() },
+            replay_dir,
         })
+    }
+
+    /// Sends `id`, which happened `ago_secs` ago, if this feed's profile wants it.
+    fn fire_ago(&self, sink: &Sink, id: &'static str, ago_secs: i64) {
+        if self.events.iter().any(|e| e == id) {
+            sink(Command::AutoClipAgo {
+                label: id.to_owned(),
+                ago: Hns::from_secs(ago_secs),
+                before: Hns::from_secs(i64::from(self.before)),
+                after: Hns::from_secs(i64::from(self.after)),
+            });
+        }
     }
 
     /// Sends `id` to the engine if this feed's profile wants it.
@@ -393,6 +560,7 @@ impl Feed {
                     });
                 }
                 AutoGame::WarThunder => wt_poll(&flag, &key, &sink),
+                AutoGame::Siege => siege_poll(&flag, &key, &sink),
             })
             .map_err(|error| tracing::warn!(%error, "auto clips can't start their thread"))
             .ok();
@@ -445,13 +613,19 @@ fn wt_poll(stop: &AtomicBool, key: &Key, sink: &Sink) {
 pub(crate) struct Feeds {
     cs2: Option<(Key, Feed)>,
     wt: Option<(Key, Feed)>,
+    siege: Option<(Key, Feed)>,
 }
 
 impl Feeds {
-    /// Starts, stops or restarts each feed so it matches `settings`.
-    pub(crate) fn sync(&mut self, settings: &Settings, sink: &Sink) {
-        for (game, slot) in [(AutoGame::Cs2, &mut self.cs2), (AutoGame::WarThunder, &mut self.wt)] {
-            let want = Key::for_game(settings, game);
+    /// Starts, stops or restarts each feed so it matches `settings`. `game_path` is the tracked
+    /// game's exe path, where its own files are looked for.
+    pub(crate) fn sync(&mut self, settings: &Settings, game_path: Option<&str>, sink: &Sink) {
+        for (game, slot) in [
+            (AutoGame::Cs2, &mut self.cs2),
+            (AutoGame::WarThunder, &mut self.wt),
+            (AutoGame::Siege, &mut self.siege),
+        ] {
+            let want = Key::for_game(settings, game, game_path);
             if slot.as_ref().map(|(k, _)| k) == want.as_ref() {
                 continue;
             }
@@ -573,15 +747,52 @@ mod tests {
     }
 
     #[test]
+    fn siege_kills_make_multi_kills_and_an_ace() {
+        // Kills at 100 s (headshot), 105 s, then 200 s, 203 s, 206 s: five in the round.
+        let kills = [(203, false), (100, true), (206, false), (105, false), (200, false)];
+        assert_eq!(
+            siege_events(&kills, 10),
+            [
+                (100, "kill"),
+                (100, "headshot"),
+                (105, "kill"),
+                (105, "multi_kill"),
+                (200, "kill"),
+                (203, "kill"),
+                (203, "multi_kill"),
+                (206, "kill"),
+                (206, "ace"),
+            ]
+        );
+        assert!(siege_events(&[], 10).is_empty());
+    }
+
+    #[test]
+    fn siege_event_ages_count_back_from_now_and_never_go_negative() {
+        assert_eq!(secs_ago(1_000, 800, 50), 150);
+        assert_eq!(secs_ago(1_000, 800, 500), 0, "clock skew");
+    }
+
+    #[test]
+    fn siege_replays_are_found_next_to_siege_exes_only() {
+        assert_eq!(
+            siege_replay_dir(r"D:\Games\Siege\RainbowSix_Vulkan.exe"),
+            Some(Path::new(r"D:\Games\Siege").join("MatchReplay"))
+        );
+        assert_eq!(siege_replay_dir("RainbowSix.exe"), None, "no folder known");
+        assert_eq!(siege_replay_dir(r"D:\Games\cs2.exe"), None);
+    }
+
+    #[test]
     fn feeds_run_only_for_games_that_are_on_and_named() {
         let mut s = Settings::default();
-        assert!(Key::for_game(&s, AutoGame::Cs2).is_none(), "profile switch is off");
+        assert!(Key::for_game(&s, AutoGame::Cs2, None).is_none(), "profile switch is off");
         s.profiles.games[0].auto_clips.enabled = true;
-        let key = Key::for_game(&s, AutoGame::Cs2).unwrap();
+        let key = Key::for_game(&s, AutoGame::Cs2, None).unwrap();
         assert_eq!(key.events, ["multi_kill", "ace", "mvp", "bomb_defused"]);
         s.auto_clips.enabled = false;
-        assert!(Key::for_game(&s, AutoGame::Cs2).is_none(), "master switch is off");
+        assert!(Key::for_game(&s, AutoGame::Cs2, None).is_none(), "master switch is off");
         s.auto_clips.enabled = true;
-        assert!(Key::for_game(&s, AutoGame::WarThunder).is_none(), "no aces.exe profile");
+        assert!(Key::for_game(&s, AutoGame::WarThunder, None).is_none(), "no aces.exe profile");
     }
 }
