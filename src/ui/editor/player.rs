@@ -1374,7 +1374,7 @@ fn spawn_multi_track_mixer(
 fn deinterleave_tracks(merged: &[f32], tracks: &mut [Vec<f32>]) {
     let stride = tracks.len() * MIX_CHANNELS;
     for (i, frame) in merged.chunks_exact(stride).enumerate() {
-        for (buf, pair) in tracks.iter_mut().zip(frame.chunks_exact(MIX_CHANNELS)) {
+        for (buf, pair) in tracks.iter_mut().zip(frame.as_chunks::<MIX_CHANNELS>().0) {
             buf[i * MIX_CHANNELS..(i + 1) * MIX_CHANNELS].copy_from_slice(pair);
         }
     }
