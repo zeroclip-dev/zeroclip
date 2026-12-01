@@ -73,7 +73,7 @@ pub struct VideoPlayerView {
     ffmpeg: Option<Ffmpeg>,
     duration: Hns,
     /// Moments marked while the clip was recorded, earliest first.
-    bookmarks: Vec<Hns>,
+    bookmarks: Vec<zc_core::bookmarks::Marker>,
     /// The clip has sound to play.
     has_sound: bool,
     /// Labels for each audio stream in the clip (track 0 is Master).
@@ -323,7 +323,7 @@ impl VideoPlayerView {
         self.problem = None;
         self.loading = true;
         self.duration = Hns::ZERO;
-        self.bookmarks = zc_core::bookmarks::load(&path);
+        self.bookmarks = zc_core::bookmarks::load_markers(&path);
         self.has_sound = false;
         self.audio_tracks.clear();
         self.selected_track = 0;
@@ -560,11 +560,11 @@ impl VideoPlayerView {
     fn jump_to_bookmark(&mut self, forward: bool, cx: &mut Context<Self>) {
         let now = self.player.playhead;
         let target = if forward {
-            self.bookmarks.iter().find(|b| **b > now + Hns::from_millis(500))
+            self.bookmarks.iter().map(|b| b.at).find(|b| *b > now + Hns::from_millis(500))
         } else {
-            self.bookmarks.iter().rev().find(|b| **b + Hns::from_secs(1) < now)
+            self.bookmarks.iter().rev().map(|b| b.at).find(|b| *b + Hns::from_secs(1) < now)
         };
-        if let Some(t) = target.copied() {
+        if let Some(t) = target {
             self.seek(t, cx);
         }
     }
@@ -1403,8 +1403,8 @@ impl Render for VideoPlayerView {
             // Bookmark ticks.
             .when(ready, |d| {
                 d.children(self.bookmarks.iter().map(|b| {
-                    let at =
-                        (b.as_secs_f64() / self.duration.as_secs_f64().max(0.001)).clamp(0.0, 1.0);
+                    let at = (b.at.as_secs_f64() / self.duration.as_secs_f64().max(0.001))
+                        .clamp(0.0, 1.0);
                     div()
                         .absolute()
                         .top(px(9.))
@@ -1413,7 +1413,7 @@ impl Render for VideoPlayerView {
                         .w(px(3.))
                         .h(px(12.))
                         .rounded_full()
-                        .bg(rgb(theme::WARN))
+                        .bg(rgb(theme::marker_color(b.kind.as_deref())))
                 }))
             })
             // Subtle hover cursor marker on the rail.
@@ -1450,6 +1450,14 @@ impl Render for VideoPlayerView {
             .children(preview_frac.filter(|_| track_width > 1.0).map(|pf| {
                 let preview_time = Hns::from_secs_f64(self.duration.as_secs_f64() * f64::from(pf));
                 let left = clamped_tooltip_left(pf, track_width);
+                // An event marker under the cursor (within 6 px) is named in the tooltip.
+                let reach = self.duration.as_secs_f64() * 6.0 / f64::from(track_width);
+                let event = self
+                    .bookmarks
+                    .iter()
+                    .filter_map(|m| Some((m, zc_core::auto_clip::event_name(m.kind.as_deref()?)?)))
+                    .find(|(m, _)| (m.at.as_secs_f64() - preview_time.as_secs_f64()).abs() <= reach)
+                    .map(|(_, name)| name);
                 div()
                     .absolute()
                     .top(px(-28.))
@@ -1470,7 +1478,10 @@ impl Render for VideoPlayerView {
                     .font_features(tabular_features())
                     .text_color(rgb(theme::FG))
                     .whitespace_nowrap()
-                    .child(clock(preview_time))
+                    .child(match event {
+                        Some(name) => format!("{} \u{b7} {name}", clock(preview_time)),
+                        None => clock(preview_time),
+                    })
             }));
 
         let seek_aria: SharedString =

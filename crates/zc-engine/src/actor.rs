@@ -13,6 +13,7 @@ use time::OffsetDateTime;
 use time::macros::format_description;
 
 use zc_core::auto_clip;
+use zc_core::bookmarks::Marker;
 use zc_core::control::{Command, EngineEvent, EngineStatus, FocusChoice, MicState};
 use zc_core::dvr::{DvrClip, DvrConfig, DvrError};
 use zc_core::focus_prompt::{
@@ -199,6 +200,7 @@ impl Engine {
             exit_saving: false,
             feeds: Feeds::default(),
             auto_pending: None,
+            events: Vec::new(),
         };
         let thread =
             thread::Builder::new().name("zc-engine".into()).spawn(move || actor.run(&rx))?;
@@ -383,6 +385,10 @@ struct Actor {
     feeds: Feeds,
     /// The auto clip waiting for its footage after the event, if any.
     auto_pending: Option<AutoPending>,
+    /// Recent bookmarks and auto clip events in the DVR's time, for the clips cut from the buffer.
+    /// ponytail: a capture restart that clears the DVR leaves stale entries; the window filter
+    /// drops most, a per-restart clear is the upgrade.
+    events: Vec<Marker>,
 }
 
 /// How long capture stays alive after focus leaves the tracked game before tearing down the
@@ -473,7 +479,7 @@ struct WaitingRescue {
 #[derive(Debug)]
 enum Dump {
     /// A clip: the user's save, or the watchdog's flush (`Actor::flushing` tells them apart).
-    Clip { game: Option<String>, auto: Option<String> },
+    Clip { game: Option<String>, auto: Option<String>, end: Hns },
     /// The tracked game died: its window, rescued to a `recovery-*.tmp` file.
     Rescue { game: String, exit_code: u32 },
 }
@@ -1930,12 +1936,17 @@ impl Actor {
                 self.save_clip();
             }
             Command::AutoClip { label, at, before, after } => {
-                self.on_auto_clip(label, at, before, after)
+                let at = at.unwrap_or_else(|| self.recorder.video_end());
+                self.note_marker(Some(label.clone()), at);
+                self.on_auto_clip(label, Some(at), before, after)
             }
             Command::AutoClipAgo { label, ago, before, after } => {
                 // A buffer that doesn't reach back that far no longer holds the event.
                 match past_anchor(self.recorder.video_end(), ago) {
-                    Some(at) => self.on_auto_clip(label, Some(at), before, after),
+                    Some(at) => {
+                        self.note_marker(Some(label.clone()), at);
+                        self.on_auto_clip(label, Some(at), before, after);
+                    }
                     None => tracing::info!(%label, "auto clip event is older than the buffer"),
                 }
             }
@@ -2052,6 +2063,9 @@ impl Actor {
     /// frame, from the recording's first keyframe.
     fn bookmark(&mut self) {
         let Some(recording) = self.recording.as_ref().filter(|r| r.id.is_some()) else {
+            // No file to mark, but a clip cut from the buffer can still keep it.
+            let video_end = self.recorder.video_end();
+            self.remember_marker(None, video_end);
             self.emit(EngineEvent::Warning(
                 "Bookmarks need a recording: start one, or turn on session recording in the game's profile."
                     .into(),
@@ -2060,15 +2074,44 @@ impl Actor {
         };
         // The file's clock starts at its first keyframe, so count from there on the session
         // timeline. Before the first keyframe the mark is the file's start.
-        let origin = recording.origin.load(std::sync::atomic::Ordering::Relaxed);
-        let at = if origin == i64::MIN {
-            Hns::ZERO
-        } else {
-            self.recorder.video_end().saturating_sub(Hns(origin)).max(Hns::ZERO)
-        };
-        match zc_core::bookmarks::add(&recording.path, at) {
+        let video_end = self.recorder.video_end();
+        let at = self.session_time(recording, video_end);
+        let path = recording.path.clone();
+        self.remember_marker(None, video_end);
+        match zc_core::bookmarks::add(&path, at) {
             Ok(()) => self.emit(EngineEvent::BookmarkAdded { at }),
             Err(e) => self.emit(EngineEvent::Error(format!("Couldn't save the bookmark: {e}"))),
+        }
+    }
+
+    /// `dvr_at` on `recording`'s own clock, which starts at its first keyframe (zero before it).
+    fn session_time(&self, recording: &ActiveRecording, dvr_at: Hns) -> Hns {
+        let origin = recording.origin.load(std::sync::atomic::Ordering::Relaxed);
+        if origin == i64::MIN {
+            Hns::ZERO
+        } else {
+            dvr_at.saturating_sub(Hns(origin)).max(Hns::ZERO)
+        }
+    }
+
+    /// Keeps a marker at `dvr_at` for the clips cut from the buffer.
+    fn remember_marker(&mut self, kind: Option<String>, dvr_at: Hns) {
+        const KEEP: usize = 256;
+        if self.events.len() >= KEEP {
+            self.events.remove(0);
+        }
+        self.events.push(Marker { at: dvr_at, kind });
+    }
+
+    /// An auto clip event at `dvr_at`: kept for buffer clips, and written to the session
+    /// recording's file when one is running.
+    fn note_marker(&mut self, kind: Option<String>, dvr_at: Hns) {
+        self.remember_marker(kind.clone(), dvr_at);
+        if let Some(recording) = self.recording.as_ref().filter(|r| r.id.is_some()) {
+            let marker = Marker { at: self.session_time(recording, dvr_at), kind };
+            if let Err(e) = zc_core::bookmarks::add_marker(&recording.path, &marker) {
+                tracing::warn!(error = %e, "couldn't save an event marker");
+            }
         }
     }
 
@@ -2333,7 +2376,7 @@ impl Actor {
             Duration::ZERO
         };
         let recorder = Arc::clone(&self.recorder);
-        self.spawn_dump(Dump::Clip { game, auto }, move || {
+        self.spawn_dump(Dump::Clip { game, auto, end }, move || {
             if !catch_up.is_zero() {
                 thread::sleep(catch_up);
             }
@@ -2439,8 +2482,8 @@ impl Actor {
         let flushed = std::mem::take(&mut self.flushing);
         match dump {
             Dump::Rescue { game, exit_code } => self.on_rescue_written(game, exit_code, result),
-            Dump::Clip { game, auto } => {
-                self.on_dump_written(flushed, game, auto, result);
+            Dump::Clip { game, auto, end } => {
+                self.on_dump_written(flushed, game, auto, end, result);
                 // The save the user chose for a closed game is written (or failed): start fresh.
                 if self.exit_saving {
                     self.finish_exit();
@@ -2493,11 +2536,20 @@ impl Actor {
         flushed: bool,
         game: Option<String>,
         auto: Option<String>,
+        end: Hns,
         result: Result<(PathBuf, Hns), ClipError>,
     ) {
         match result {
             Ok((path, duration)) => {
                 tracing::info!(path = %path.display(), "clip saved");
+                // The clip is the `duration` of footage that ends at `end`.
+                let start = end.saturating_sub(duration);
+                for m in zc_core::bookmarks::shifted_window(&self.events, start, end) {
+                    if let Err(e) = zc_core::bookmarks::add_marker(&path, &m) {
+                        tracing::warn!(error = %e, "couldn't save a clip marker");
+                        break;
+                    }
+                }
                 if flushed {
                     self.emit(EngineEvent::Warning(format!(
                         "The encoder failed and is restarting; the footage so far was saved to {}.",

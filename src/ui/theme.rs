@@ -83,6 +83,18 @@ pub const WARN_SOFT: u32 = 0x221b0c;
 /// Subtle amber hairline border paired with `WARN_SOFT`.
 pub const WARN_BORDER: u32 = 0x453514;
 
+/// Colour of a timeline marker: amber for a plain bookmark, by family for an auto-clip event id
+/// (kills red, multi-kills and aces teal, deaths muted).
+#[must_use]
+pub fn marker_color(kind: Option<&str>) -> u32 {
+    match kind {
+        None => WARN,
+        Some("kill" | "headshot") => DANGER,
+        Some("death") => FG_SOFT,
+        Some(_) => BRAND,
+    }
+}
+
 /// Recording and destructive actions ONLY.
 pub const DANGER: u32 = 0xf25f5c;
 /// Soft dark-crimson fill (recording status pill, destructive hover).

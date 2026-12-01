@@ -114,7 +114,7 @@ struct Source {
     /// One per audio track; `None` until computed, or if the track has no usable audio.
     waves: Vec<Option<Vec<f32>>>,
     /// Moments marked while the clip was recorded.
-    bookmarks: Vec<Hns>,
+    bookmarks: Vec<zc_core::bookmarks::Marker>,
 }
 
 enum Export {
@@ -590,7 +590,7 @@ impl EditorView {
                 });
                 self.player.set_source_size(&path, info.stream.size);
                 self.sources.push(Source {
-                    bookmarks: zc_core::bookmarks::load(&path),
+                    bookmarks: zc_core::bookmarks::load_markers(&path),
                     path,
                     name,
                     info,
@@ -4177,7 +4177,7 @@ impl EditorView {
         };
 
         let mut lifted = None;
-        let mut bookmark_xs: Vec<f32> = Vec::new();
+        let mut bookmark_xs: Vec<(f32, u32, bool)> = Vec::new();
         for (i, piece) in self.timeline.pieces.iter().enumerate() {
             let (raw_x0, raw_x1) = place(i);
             let selected = self.selected == Some(i);
@@ -4198,10 +4198,11 @@ impl EditorView {
             {
                 let span = piece.span().as_secs_f64().max(0.001);
                 for mark in &src.bookmarks {
-                    if *mark >= piece.a && *mark <= piece.b {
-                        let bx = x0 + ((*mark - piece.a).as_secs_f64() / span) as f32 * (x1 - x0);
+                    if mark.at >= piece.a && mark.at <= piece.b {
+                        let bx = x0 + ((mark.at - piece.a).as_secs_f64() / span) as f32 * (x1 - x0);
                         if bx >= -4.0 && bx <= vw + 4.0 {
-                            bookmark_xs.push(bx);
+                            let kind = mark.kind.as_deref();
+                            bookmark_xs.push((bx, theme::marker_color(kind), kind.is_some()));
                         }
                     }
                 }
@@ -4443,8 +4444,10 @@ impl EditorView {
                     move |bounds, (), window, _| {
                         let ox = bounds.origin.x;
                         let oy = bounds.origin.y;
-                        let col = rgb(theme::WARN);
-                        for &bx in &bookmark_xs {
+                        for &(bx, color, event) in &bookmark_xs {
+                            let col = rgb(color);
+                            // Events get a bigger square head than a plain bookmark's flag.
+                            let head = if event { 8.0 } else { 6.0 };
                             window.paint_quad(fill(
                                 Bounds::new(
                                     point(ox + px(bx - 1.0), oy),
@@ -4453,7 +4456,10 @@ impl EditorView {
                                 col,
                             ));
                             window.paint_quad(fill(
-                                Bounds::new(point(ox + px(bx - 3.0), oy), size(px(6.), px(4.))),
+                                Bounds::new(
+                                    point(ox + px(bx - head / 2.0), oy),
+                                    size(px(head), px(if event { 8. } else { 4. })),
+                                ),
                                 col,
                             ));
                         }
