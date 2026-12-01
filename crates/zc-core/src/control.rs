@@ -29,6 +29,18 @@ pub enum Command {
         /// Footage to keep after it.
         after: Hns,
     },
+    /// Like [`Command::AutoClip`] for an event that happened `ago` before now, reported late (a
+    /// game that only writes its log after the round). The engine places it in the DVR's time.
+    AutoClipAgo {
+        /// The event's id, such as `ace`.
+        label: String,
+        /// How long before this command the event happened.
+        ago: Hns,
+        /// Footage to keep before the event.
+        before: Hns,
+        /// Footage to keep after it.
+        after: Hns,
+    },
     /// Start or stop a manual recording.
     ToggleRecording,
     /// Mark this moment of the running recording.
