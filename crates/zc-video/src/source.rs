@@ -47,7 +47,6 @@ use crate::encoder::{EncoderEvent, HwEncoder, probe};
 use crate::screenshot::{crop_bgra, save_png, staging_copy};
 use crate::tonemap::ToneMapper;
 
-
 type CropJob = (ID3D11Texture2D, (u32, u32), [f32; 4], SyncSender<Crop>);
 /// A staging copy of one frame, and its size.
 type Shot = Result<(ID3D11Texture2D, (u32, u32)), SourceError>;
