@@ -1295,8 +1295,8 @@ impl Render for ClipsView {
                 .min_w_0()
                 .flex_row()
                 .items_center()
+                .flex_wrap()
                 .gap(px(6.))
-                .overflow_x_scroll()
                 .children(per_game)
         });
 

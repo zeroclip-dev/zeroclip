@@ -913,7 +913,9 @@ impl EditorView {
         let cap = Hns::from_secs_f64((piece.span().as_secs_f64() * 4.0).max(10.0));
         let held = self
             .ghost_hold
-            .filter(|h| h.0 == i && h.1 == piece.a && h.2 == piece.b)
+            // ponytail: matched by range, not index, so a reorder keeps the held room; two
+            // pieces with the identical range would share it.
+            .filter(|h| h.1 == piece.a && h.2 == piece.b)
             .map(|h| (h.3, h.4));
         let side = |cut: Hns, hold: Option<Hns>| {
             if let Some(h) = hold {
@@ -3038,6 +3040,7 @@ impl EditorView {
             .child(
                 div().id("editor-clips").flex_1().min_h_0().overflow_y_scroll().child(
                     div()
+                        .w_full()
                         .flex()
                         .flex_row()
                         .flex_wrap()
@@ -3361,7 +3364,8 @@ impl EditorView {
             .child(timecode)
             .child(volume_ctl)
             .child(
-                button_ghost_icon("editor-fullscreen", "fullscreen", "Fullscreen")
+                button_ghost_icon("editor-fullscreen", "fullscreen", "")
+                    .aria_label("Fullscreen (F)")
                     .child(kbd("F"))
                     .on_click(
                         cx.listener(|this, _, window, cx| this.set_fullscreen(true, window, cx)),
