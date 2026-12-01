@@ -1,5 +1,5 @@
-//! Buttons in consistent 32 px height (36 px for `button_hero`) and 8 px radius: `button`
-//! (secondary outline, the default), `button_primary`, `button_hero`, `button_ghost`, and
+//! Buttons in consistent 32 px height (36 px for `button_hero_icon`) and 8 px radius: `button`
+//! (secondary outline, the default), `button_primary`, `button_hero_icon`, `button_ghost`, and
 //! `button_danger`. Add `.on_click(cx.listener(..))` at the call site. `button_icon`,
 //! `button_primary_icon` and `button_ghost_icon` put a 14 px icon before the label.
 
@@ -99,15 +99,7 @@ fn primary(b: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div> {
         .active(|s| s.bg(rgb(theme::PRIMARY_ACTIVE)))
 }
 
-/// Larger 36 px primary CTA reserved for hero-level actions.
-pub fn button_hero(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-) -> gpui::Stateful<gpui::Div> {
-    button_primary(id, label).h(px(theme::CONTROL_H_LG)).px_4().text_size(px(theme::TEXT_HEADING))
-}
-
-/// [`button_hero`] with a leading icon.
+/// Larger 36 px primary CTA with a leading icon, reserved for hero-level actions.
 pub fn button_hero_icon(
     id: impl Into<ElementId>,
     icon: &'static str,

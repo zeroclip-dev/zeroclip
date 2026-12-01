@@ -20,9 +20,7 @@ use zc_core::settings::{DvrStorage, MicMode};
 use super::art::{ArtCache, ArtRequest, clean_game_stem};
 use super::clip_menu::{more_button, on_right_click};
 use super::clips::{ClipFile, Kind, Thumbs, age, display_name};
-use super::components::button::{
-    button, button_danger, button_ghost_icon, button_hero_icon, button_icon,
-};
+use super::components::button::{button_danger, button_ghost_icon, button_hero_icon, button_icon};
 use super::components::card::{card, kbd};
 use super::components::game_banner::{GameBannerProps, game_banner};
 use super::components::page_bg::page_background;
