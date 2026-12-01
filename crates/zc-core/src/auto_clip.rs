@@ -136,7 +136,13 @@ impl AutoGame {
 /// An event's display name, from its id.
 #[must_use]
 pub fn event_name(id: &str) -> Option<&'static str> {
-    CS2_EVENTS.iter().chain(&WT_EVENTS).find(|e| e.id == id).map(|e| e.name)
+    CS2_EVENTS
+        .iter()
+        .chain(&WT_EVENTS)
+        .chain(&DL_EVENTS)
+        .chain(&SIEGE_EVENTS)
+        .find(|e| e.id == id)
+        .map(|e| e.name)
 }
 
 /// The id of the more notable of two events (the first wins a tie).
