@@ -44,6 +44,8 @@ image = { version = "0.25.10", default-features = false, features = ["png"] }
 # `bundled` compiles SQLite into the binary, so there is no sqlite3.dll to ship. It needs
 # the MSVC C compiler, which the README already requires.
 rusqlite = { version = "0.40.2", features = ["bundled"] }
+# Pure-Rust zstd decoder for Siege match replays (.rec).
+ruzstd = "0.9.1"
 semver = "1.0.28"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
