@@ -32,7 +32,7 @@ use image::{Frame, Rgba, RgbaImage};
 use zc_audio::{PCM_CHANNELS, PCM_RATE, PcmPlayer};
 use zc_core::Hns;
 use zc_editor::ffmpeg::{
-    EnvelopePoint, Ffmpeg, SILENT_DB, ffmpeg_time, frames_args, preview_frames_args,
+    EnvelopePoint, Ffmpeg, SILENT_DB, ffmpeg_time, frames_args, preview_frames_args, thumb_args,
 };
 
 /// Default preview frame dimensions (max 720p): cuts pipe bandwidth >2x vs 1080p while keeping
@@ -521,7 +521,7 @@ pub fn mix_audio_chunk_live(
 /// when ffmpeg can't make it.
 pub fn still(ffmpeg: &Ffmpeg, path: &Path, at: Hns, w: u32, h: u32) -> Option<Arc<RenderImage>> {
     let mut cmd = Command::new(&ffmpeg.exe);
-    cmd.args(frames_args(path, at, w, h, 1, Some(1))).stdin(Stdio::null()).stderr(Stdio::null());
+    cmd.args(thumb_args(path, at, w, h)).stdin(Stdio::null()).stderr(Stdio::null());
     no_window(&mut cmd);
     let out = cmd.output().ok()?;
     let buffer = RgbaImage::from_raw(w, h, out.stdout)?;

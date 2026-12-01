@@ -1227,6 +1227,31 @@ pub fn frames_args(
     args
 }
 
+/// One small timeline thumbnail near `at`, as cheap as ffmpeg gets: only keyframes are decoded
+/// (`-skip_frame nokey`, so no decoding forward to the exact frame), on one thread (each decoder
+/// thread holds its own full-size frames: ~150 MB for a 1440p clip with default threads).
+/// The picture is the keyframe at or before `at`, which is plenty for a 72 px slot.
+#[must_use]
+pub fn thumb_args(input: &Path, at: Hns, width: u32, height: u32) -> Vec<OsString> {
+    let mut args = common_args();
+    args.extend(
+        ["-threads", "1", "-skip_frame", "nokey", "-noaccurate_seek", "-ss"].map(OsString::from),
+    );
+    args.push(ffmpeg_time(at).into());
+    args.push("-i".into());
+    args.push(os(input));
+    args.extend(["-an", "-sn", "-map", "0:v:0", "-frames:v", "1", "-vf"].map(OsString::from));
+    args.push(
+        format!(
+            "scale={width}:{height}:force_original_aspect_ratio=decrease:flags=fast_bilinear,\
+             pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black"
+        )
+        .into(),
+    );
+    args.extend(["-pix_fmt", "bgra", "-f", "rawvideo", "pipe:1"].map(OsString::from));
+    args
+}
+
 /// Like [`frames_args`], but scales directly to an aspect-matched preview size capped at 720p
 /// (`scale='min(1280,iw)':-2:flags=fast_bilinear` when width-constrained, or exact `(out_w, out_h)`
 /// when height-constrained) with zero letterbox padding overhead.
