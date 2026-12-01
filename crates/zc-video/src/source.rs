@@ -47,6 +47,8 @@ use crate::encoder::{EncoderEvent, HwEncoder, probe};
 use crate::screenshot::{crop_bgra, save_png, staging_copy};
 use crate::tonemap::ToneMapper;
 
+
+type CropJob = (ID3D11Texture2D, (u32, u32), [f32; 4], SyncSender<Crop>);
 /// A staging copy of one frame, and its size.
 type Shot = Result<(ID3D11Texture2D, (u32, u32)), SourceError>;
 
@@ -349,7 +351,7 @@ impl FrameHandler {
 
     /// A pending crop request, with the texture to crop. Taken here so the copy runs outside the
     /// handler lock, like a screenshot's.
-    fn take_crop(&mut self) -> Option<(ID3D11Texture2D, (u32, u32), [f32; 4], SyncSender<Crop>)> {
+    fn take_crop(&mut self) -> Option<CropJob> {
         let (texture, _, content) = self.latest.as_ref()?;
         if !self.shared.crop.wanted.swap(false, Ordering::Acquire) {
             return None;
