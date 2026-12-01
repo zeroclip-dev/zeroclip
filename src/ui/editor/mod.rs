@@ -17,6 +17,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -425,6 +426,7 @@ impl EditorView {
     /// so reopening a clip reuses previously decoded frames.
     fn reset(&mut self) {
         self.generation += 1;
+        PROJECT.store(self.generation, Ordering::Relaxed);
         if let Export::Running { progress, .. } = &self.export {
             progress.cancel();
         }
@@ -644,7 +646,7 @@ impl EditorView {
         cx.spawn(async move |this, cx| {
             let peaks = cx
                 .background_executor()
-                .spawn(async move { waveform(&ffmpeg, store.as_deref(), &path, track) })
+                .spawn(async move { waveform(&ffmpeg, store.as_deref(), &path, track, generation) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if generation == this.generation
@@ -2501,11 +2503,17 @@ fn desired_thumb_times(a: Hns, span: Hns, width: f32) -> Vec<(f32, Hns)> {
 }
 
 /// Track `track`'s waveform: from the store (track 0 only), else decoded and, for track 0, stored.
+/// [`EditorView::generation`], readable off the UI thread: queued waveform jobs of a project
+/// that was since emptied skip their ffmpeg instead of running it for nothing.
+/// ponytail: one global, fine while there is one editor.
+static PROJECT: AtomicU64 = AtomicU64::new(0);
+
 fn waveform(
     ffmpeg: &Ffmpeg,
     store: Option<&Mutex<Store>>,
     path: &Path,
     track: usize,
+    generation: u64,
 ) -> Option<Vec<f32>> {
     let key = match file_key(path) {
         Ok(key) => key,
@@ -2526,6 +2534,9 @@ fn waveform(
     // ponytail: blocks a background thread while waiting; a task queue if that ever matters.
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if PROJECT.load(Ordering::Relaxed) != generation {
+        return None;
+    }
     let samples = match ffmpeg.track_samples(path, track, SAMPLE_RATE) {
         Ok(samples) => samples,
         Err(error) => {
