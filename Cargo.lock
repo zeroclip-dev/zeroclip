@@ -5965,6 +5965,7 @@ dependencies = [
  "gpui_platform",
  "image",
  "semver",
+ "serde",
  "serde_json",
  "sha2",
  "toml 1.1.6+spec-1.1.0",

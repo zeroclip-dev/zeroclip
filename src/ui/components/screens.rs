@@ -7,7 +7,8 @@ use gpui::{AnyView, App, AppContext, Entity, WeakEntity};
 use crate::app::{Tab, ZeroClipApp};
 use crate::ui::{
     clips::ClipsView, editor::EditorView, home::HomeView, image_viewer::ImageViewerView,
-    profiles::ProfilesView, settings::SettingsView, video_player::VideoPlayerView,
+    links::LinksView, profiles::ProfilesView, settings::SettingsView,
+    video_player::VideoPlayerView,
 };
 
 /// One live view per tab.
@@ -19,6 +20,7 @@ pub struct Screens {
     settings: Entity<SettingsView>,
     player: Entity<VideoPlayerView>,
     viewer: Entity<ImageViewerView>,
+    links: Entity<LinksView>,
 }
 
 impl Screens {
@@ -30,7 +32,8 @@ impl Screens {
             editor: cx.new(|_| EditorView::new(app.clone())),
             settings: cx.new(|_| SettingsView::new(app.clone())),
             player: cx.new(|_| VideoPlayerView::new(app.clone())),
-            viewer: cx.new(|_| ImageViewerView::new(app)),
+            viewer: cx.new(|_| ImageViewerView::new(app.clone())),
+            links: cx.new(|_| LinksView::new(app)),
         }
     }
 
@@ -59,6 +62,11 @@ impl Screens {
         &self.viewer
     }
 
+    /// The Shared links screen, opened from the Clips toolbar.
+    pub fn links(&self) -> &Entity<LinksView> {
+        &self.links
+    }
+
     /// The view shown for `tab`.
     pub fn view(&self, tab: Tab) -> AnyView {
         match tab {
@@ -69,6 +77,7 @@ impl Screens {
             Tab::Settings => self.settings.clone().into(),
             Tab::Player => self.player.clone().into(),
             Tab::Viewer => self.viewer.clone().into(),
+            Tab::Links => self.links.clone().into(),
         }
     }
 }

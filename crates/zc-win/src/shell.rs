@@ -25,6 +25,18 @@ pub fn reveal(path: &Path) -> io::Result<()> {
         .map(drop)
 }
 
+/// Opens an https link in the default browser. Explorer hands a URL to the default handler, and
+/// the argument is passed without a shell, so `&` and friends in the query stay literal.
+///
+/// # Errors
+/// The link isn't a plain https URL, or Explorer couldn't be started.
+pub fn open_url(url: &str) -> io::Result<()> {
+    if !url.starts_with("https://") || url.contains(char::is_whitespace) {
+        return Err(io::Error::other("only https links can be opened"));
+    }
+    std::process::Command::new("explorer").arg(url).spawn().map(drop)
+}
+
 /// Moves `path` to the Recycle Bin, so a mistaken delete can be undone from Explorer.
 /// [SHFileOperationW](https://learn.microsoft.com/windows/win32/api/shellapi/nf-shellapi-shfileoperationw)
 /// with `FOF_ALLOWUNDO` is what Explorer itself uses.

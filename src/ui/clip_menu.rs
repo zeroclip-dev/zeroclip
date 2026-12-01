@@ -201,6 +201,7 @@ pub fn layer(
                                 NoticeLevel::Info,
                                 format!("Link copied: {url}. It works for 3 days."),
                             );
+                            app.record_share(name.clone(), url.clone(), cx);
                             app.show_toast(ToastKind::ShareCopied { url }, cx);
                         }
                         Err(error) => {

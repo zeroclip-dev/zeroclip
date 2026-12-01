@@ -13,6 +13,7 @@ mod game_names;
 mod logging;
 mod paths;
 mod settings_store;
+mod share_links;
 mod tray;
 mod ui;
 mod update;

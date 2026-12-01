@@ -27,7 +27,7 @@ use zc_core::display::format_size;
 use zc_core::game_name::clean_exe_name;
 
 use super::{icons, theme};
-use crate::app::{NoticeLevel, ZeroClipApp};
+use crate::app::{NoticeLevel, Tab, ZeroClipApp};
 
 /// Minimum width of a clip card before a column drops.
 const CARD_MIN_W: f32 = 200.0;
@@ -1133,6 +1133,7 @@ impl Render for ClipsView {
         };
         let focus = self.focus.get_or_insert_with(|| cx.focus_handle()).clone();
         let dir = entity.read(cx).output_dir();
+        let link_count = entity.read(cx).share_links.len();
         // The listing lives on the app (other screens invalidate it), so it is re-read here,
         // lazily, the first time the tab is shown after a change.
         entity.update(cx, |app, _| {
@@ -1205,6 +1206,32 @@ impl Render for ClipsView {
                     .child(theme::caption(count_text).text_color(rgb(theme::MUTED_FG))),
             )
             .child(div().flex_1().min_w(px(8.)))
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(button_ghost_icon("clips-links", "link", "Shared links").on_click(
+                        cx.listener(|this, _, _, cx| {
+                            let _ = this.app.update(cx, |app, cx| {
+                                app.tab = Tab::Links;
+                                let links = app.screens.links().clone();
+                                links.update(cx, |links, cx| links.open(cx));
+                                cx.notify();
+                            });
+                        }),
+                    ))
+                    .when(link_count > 0, |d| {
+                        d.child(
+                            div()
+                                .text_size(px(theme::TEXT_CAPTION))
+                                .text_color(rgb(theme::MUTED_FG))
+                                .child(link_count.to_string()),
+                        )
+                    }),
+            )
             .child(text_field(
                 "clips-search",
                 &focus,

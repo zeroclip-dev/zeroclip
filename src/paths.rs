@@ -12,6 +12,7 @@ use directories::{ProjectDirs, UserDirs};
 /// | settings | `%APPDATA%\ZeroClip\config\settings.toml` |
 /// | logs | `%LOCALAPPDATA%\ZeroClip\data\logs\` |
 /// | metadata database | `%LOCALAPPDATA%\ZeroClip\data\zeroclip.db` |
+/// | shared links | `%LOCALAPPDATA%\ZeroClip\data\share_links.json` |
 /// | recordings (default) | `<Videos>\ZeroClip\` |
 #[derive(Clone, Debug)]
 pub struct AppPaths {
@@ -23,6 +24,8 @@ pub struct AppPaths {
     pub icons_dir: PathBuf,
     /// Game titles found for executables, so each is looked up once.
     pub game_names_file: PathBuf,
+    /// The links shared to Litterbox, for the Shared links screen.
+    pub share_links_file: PathBuf,
     /// The metadata database (waveform cache).
     pub db_file: PathBuf,
     /// Where recordings go unless the settings say otherwise.
@@ -42,6 +45,7 @@ impl AppPaths {
             logs_dir: project.data_local_dir().join("logs"),
             icons_dir: project.data_local_dir().join("icons"),
             game_names_file: project.data_local_dir().join("game_names.json"),
+            share_links_file: project.data_local_dir().join("share_links.json"),
             db_file: project.data_local_dir().join("zeroclip.db"),
             default_output_dir: videos.join("ZeroClip"),
         })

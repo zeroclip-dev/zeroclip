@@ -13,6 +13,7 @@ use zc_engine::{Engine, EngineConfig, EngineHandle};
 use zc_mux::repair::{Repaired, repair_partial};
 
 use crate::paths::AppPaths;
+use crate::share_links::{self, ShareLinks};
 use crate::tray::{self, TrayCommand};
 use crate::ui;
 use crate::ui::components::screens::Screens;
@@ -30,6 +31,8 @@ pub enum Tab {
     Player,
     /// Not in the top bar: reached by viewing a screenshot.
     Viewer,
+    /// Not in the top bar: reached from the Clips toolbar.
+    Links,
 }
 
 impl Tab {
@@ -45,6 +48,7 @@ impl Tab {
             Tab::Settings => "settings",
             Tab::Player => "play",
             Tab::Viewer => "image",
+            Tab::Links => "link",
         }
     }
 
@@ -57,6 +61,7 @@ impl Tab {
             Tab::Settings => "Settings",
             Tab::Player => "Player",
             Tab::Viewer => "Viewer",
+            Tab::Links => "Shared links",
         }
     }
 }
@@ -93,6 +98,8 @@ pub struct ZeroClipApp {
     /// Newest first.
     pub notices: VecDeque<Notice>,
     pub clips: ui::clips::ClipList,
+    /// Links shared to Litterbox, newest first; saved to `paths.share_links_file`.
+    pub share_links: ShareLinks,
     /// The clip the right-click menu is open for, and where it was opened. Any screen sets it
     /// through [`Self::open_clip_menu`]; the shell draws it (`ui/clip_menu.rs`).
     pub clip_menu: Option<(PathBuf, Point<Pixels>)>,
@@ -267,6 +274,8 @@ impl ZeroClipApp {
             }
         };
 
+        let share_links = ShareLinks::load(&paths.share_links_file);
+
         Ok(Self {
             screens: Screens::new(cx.weak_entity(), cx),
             engine,
@@ -284,6 +293,7 @@ impl ZeroClipApp {
             update: UpdateState::None,
             saving_since: None,
             clips: ui::clips::ClipList::default(),
+            share_links,
             clip_menu: None,
             menu_focus: cx.focus_handle(),
             store,
@@ -492,6 +502,20 @@ impl ZeroClipApp {
     pub fn send(&mut self, command: Command) {
         if let Err(e) = self.engine.send(command) {
             self.notify(NoticeLevel::Error, e.to_string());
+        }
+    }
+
+    /// Remembers a link just shared (it lives 72 h) and saves the list.
+    pub fn record_share(&mut self, name: String, url: String, cx: &mut Context<Self>) {
+        self.share_links.add(name, url, share_links::now_secs());
+        self.save_share_links();
+        cx.notify();
+    }
+
+    /// Writes the shared links list to disk, logging a failure.
+    pub fn save_share_links(&self) {
+        if let Err(error) = self.share_links.save(&self.paths.share_links_file) {
+            tracing::warn!(%error, "couldn't save the shared links");
         }
     }
 

@@ -10,6 +10,7 @@ pub mod focus_prompt;
 pub mod home;
 pub mod icons;
 pub mod image_viewer;
+pub mod links;
 pub mod overlay;
 pub mod profiles;
 pub mod rescue;

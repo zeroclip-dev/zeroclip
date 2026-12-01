@@ -15,6 +15,9 @@ use crate::UploadError;
 /// Litterbox's size cap.
 pub const MAX_BYTES: u64 = 1_000_000_000;
 
+/// How long Litterbox keeps a file: the `time=72h` sent by [`upload`].
+pub const LIFETIME_SECS: u64 = 72 * 3600;
+
 const API_URL: &str = "https://litterbox.catbox.moe/resources/internals/api.php";
 
 /// Uploads `path` and returns the 72-hour link. Blocking: call it off the UI thread.
@@ -30,18 +33,13 @@ pub fn upload(path: &Path) -> Result<String, UploadError> {
     }
     let name = upload_name(path);
 
-    let mut cmd = Command::new("curl.exe");
+    let mut cmd = curl();
     cmd.args(["--silent", "--show-error", "--max-time", "1800", "-F", "reqtype=fileupload", "-F"])
+        // `time=72h` is LIFETIME_SECS.
         .args(["time=72h", "-F"])
         // `filename=` replaces the name sent to Litterbox; the file on disk keeps its own.
         .arg(format!("fileToUpload=@\"{shown}\";filename=\"{name}\""))
         .arg(API_URL);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // CREATE_NO_WINDOW: no console window flashes while curl runs.
-        cmd.creation_flags(0x0800_0000);
-    }
 
     let out = cmd.output().map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
@@ -62,6 +60,55 @@ pub fn upload(path: &Path) -> Result<String, UploadError> {
         }));
     }
     parse_response(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// `curl.exe` without a console window.
+fn curl() -> Command {
+    let mut cmd = Command::new("curl.exe");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW: no console window flashes while curl runs.
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
+}
+
+/// Whether a shared link still works.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkCheck {
+    /// The server serves the file.
+    Live,
+    /// The server says it is gone (expired or deleted).
+    Gone,
+    /// No usable answer: offline, timed out, or an odd status.
+    Unknown,
+}
+
+/// Asks the server whether `url` is still served, with a HEAD request. Blocking: call it off the
+/// UI thread.
+pub fn check(url: &str) -> LinkCheck {
+    // Only https links, which also means nothing curl could read as an option.
+    if !url.starts_with("https://") {
+        return LinkCheck::Unknown;
+    }
+    let out = curl()
+        .args(["--silent", "--head", "--max-time", "10", "-o", "NUL", "-w", "%{http_code}"])
+        .args(["--url", url])
+        .output();
+    match out {
+        Ok(out) => classify(String::from_utf8_lossy(&out.stdout).trim()),
+        Err(_) => LinkCheck::Unknown,
+    }
+}
+
+/// Maps the HTTP status curl printed (`000` when it got no answer).
+fn classify(status: &str) -> LinkCheck {
+    match status {
+        "200" => LinkCheck::Live,
+        "404" | "410" => LinkCheck::Gone,
+        _ => LinkCheck::Unknown,
+    }
 }
 
 /// The file name sent to Litterbox. Its server answers "500 Internal Server Error" to a name with
@@ -129,6 +176,22 @@ mod tests {
         assert_eq!(name("日本語.mkv"), "clip.mkv");
         assert_eq!(name("noext"), "noext.mp4");
         assert_eq!(name("odd.m·p4"), "odd.mp4");
+    }
+
+    #[test]
+    fn status_codes_are_classified() {
+        assert_eq!(classify("200"), LinkCheck::Live);
+        assert_eq!(classify("404"), LinkCheck::Gone);
+        assert_eq!(classify("410"), LinkCheck::Gone);
+        assert_eq!(classify("500"), LinkCheck::Unknown);
+        assert_eq!(classify("000"), LinkCheck::Unknown);
+        assert_eq!(classify("garbage"), LinkCheck::Unknown);
+    }
+
+    #[test]
+    fn non_https_urls_are_not_checked() {
+        assert_eq!(check("http://litter.catbox.moe/a.mp4"), LinkCheck::Unknown);
+        assert_eq!(check("--version"), LinkCheck::Unknown);
     }
 
     #[test]
