@@ -200,7 +200,7 @@ impl Engine {
             exit_saving: false,
             feeds: Feeds::default(),
             auto_pending: None,
-            events: Vec::new(),
+            markers: Vec::new(),
         };
         let thread =
             thread::Builder::new().name("zc-engine".into()).spawn(move || actor.run(&rx))?;
@@ -388,7 +388,7 @@ struct Actor {
     /// Recent bookmarks and auto clip events in the DVR's time, for the clips cut from the buffer.
     /// ponytail: a capture restart that clears the DVR leaves stale entries; the window filter
     /// drops most, a per-restart clear is the upgrade.
-    events: Vec<Marker>,
+    markers: Vec<Marker>,
 }
 
 /// How long capture stays alive after focus leaves the tracked game before tearing down the
@@ -2097,10 +2097,10 @@ impl Actor {
     /// Keeps a marker at `dvr_at` for the clips cut from the buffer.
     fn remember_marker(&mut self, kind: Option<String>, dvr_at: Hns) {
         const KEEP: usize = 256;
-        if self.events.len() >= KEEP {
-            self.events.remove(0);
+        if self.markers.len() >= KEEP {
+            self.markers.remove(0);
         }
-        self.events.push(Marker { at: dvr_at, kind });
+        self.markers.push(Marker { at: dvr_at, kind });
     }
 
     /// An auto clip event at `dvr_at`: kept for buffer clips, and written to the session
@@ -2544,7 +2544,7 @@ impl Actor {
                 tracing::info!(path = %path.display(), "clip saved");
                 // The clip is the `duration` of footage that ends at `end`.
                 let start = end.saturating_sub(duration);
-                for m in zc_core::bookmarks::shifted_window(&self.events, start, end) {
+                for m in zc_core::bookmarks::shifted_window(&self.markers, start, end) {
                     if let Err(e) = zc_core::bookmarks::add_marker(&path, &m) {
                         tracing::warn!(error = %e, "couldn't save a clip marker");
                         break;

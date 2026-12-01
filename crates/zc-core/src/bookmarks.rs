@@ -20,6 +20,7 @@ pub fn sidecar(video: &Path) -> PathBuf {
 /// A moment on a video's timeline: a plain bookmark (`kind` is `None`) or an auto-clip event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Marker {
+    /// Position from the start of the video.
     pub at: Hns,
     /// The auto-clip event id, see [`crate::auto_clip::event_name`].
     pub kind: Option<String>,
