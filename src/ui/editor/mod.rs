@@ -14,7 +14,7 @@ pub mod player;
 mod thumb_cache;
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -213,6 +213,10 @@ pub struct EditorView {
     thumb_cache: ThumbCache<Arc<RenderImage>>,
     /// Keys currently being decoded on a background thread so we never spawn duplicates.
     thumb_in_flight: HashSet<ThumbKey>,
+    /// Thumbnails waiting for the one decode worker, newest request first.
+    thumb_queue: VecDeque<(Hns, ThumbKey)>,
+    /// Whether the thumbnail worker runs: one ffmpeg at a time, however often the view asks.
+    thumb_worker: bool,
     /// Thumbnails ffmpeg gave nothing for: not asked again (cleared with the project).
     thumb_failed: HashSet<ThumbKey>,
     /// Last time `ensure_visible_thumbs` scanned and the layout signature of that scan.
@@ -365,6 +369,8 @@ impl EditorView {
             mix_sliders: Vec::new(),
             thumb_cache: ThumbCache::default(),
             thumb_in_flight: HashSet::new(),
+            thumb_queue: VecDeque::new(),
+            thumb_worker: false,
             thumb_failed: HashSet::new(),
             last_thumb_scan: None,
             last_thumb_layout: (0, 0, 0, 0, 0),
@@ -456,6 +462,8 @@ impl EditorView {
         self.export = Export::Idle;
         self.paused_on_blur = false;
         self.thumb_in_flight.clear();
+        self.thumb_queue.clear();
+        self.thumb_worker = false;
         self.thumb_failed.clear();
         self.last_thumb_scan = None;
         self.last_thumb_layout = (0, 0, 0, 0, 0);
@@ -698,11 +706,29 @@ impl EditorView {
                 pending.push((key.timestamp().min(last), key));
             }
         }
-        if pending.is_empty() {
+        // Newest first: what the view asks for now beats an older, maybe scrolled-away request.
+        for job in pending.into_iter().rev() {
+            self.thumb_queue.push_front(job);
+        }
+        // Zooming or panning rescans every frame; one worker keeps that to one ffmpeg at a time.
+        if self.thumb_queue.is_empty() || self.thumb_worker {
             return;
         }
+        self.thumb_worker = true;
         cx.spawn(async move |this, cx| {
-            for (at, key) in pending {
+            loop {
+                let job = this.update(cx, |this, _| {
+                    // A new project reset the queue and the flag; this worker is done.
+                    if generation != this.generation {
+                        return None;
+                    }
+                    let job = this.thumb_queue.pop_front();
+                    if job.is_none() {
+                        this.thumb_worker = false;
+                    }
+                    job
+                });
+                let Some((at, key)) = job.ok().flatten() else { break };
                 let (ffmpeg_c, path) = (ffmpeg.clone(), key.path.clone());
                 let image = cx
                     .background_executor()
@@ -2475,6 +2501,11 @@ fn waveform(
         tracing::debug!("waveform cache hit");
         return Some(peaks);
     }
+    // One waveform decode at a time: adding several multi-track clips would otherwise start an
+    // ffmpeg (and a whole track of samples in memory) per track at once.
+    // ponytail: blocks a background thread while waiting; a task queue if that ever matters.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let samples = match ffmpeg.track_samples(path, track, SAMPLE_RATE) {
         Ok(samples) => samples,
         Err(error) => {
