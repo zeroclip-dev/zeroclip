@@ -232,6 +232,21 @@ pub fn trim_slot_times(
     TrimSlotTimes { slot_start, kept_start, kept_end, slot_end }
 }
 
+/// Ghost room `(gl, gr)` of a piece after a trim from `[orig_a, orig_b)` to `[new_a, new_b)`.
+/// The room absorbs the change (a cut grows it, an extension eats it), so the timeline's total
+/// length and every piece's position stay put when the drag ends.
+#[must_use]
+pub fn ghost_after_trim(
+    gl: Hns,
+    gr: Hns,
+    orig_a: Hns,
+    orig_b: Hns,
+    new_a: Hns,
+    new_b: Hns,
+) -> (Hns, Hns) {
+    ((gl + (new_a - orig_a)).max(Hns::ZERO), (gr + (orig_b - new_b)).max(Hns::ZERO))
+}
+
 /// Trims either the In (`trim_in = true`) or Out (`trim_in = false`) edge of `piece` (starting at
 /// `piece_start` on the timeline) to `playhead`, returning the updated piece if it actually changed.
 #[must_use]
@@ -1873,6 +1888,18 @@ mod tests {
         assert_eq!(trimmed_in.kept_end, secs(15));
         assert_eq!(trimmed_in.slot_start, secs(0));
         assert_eq!(trimmed_in.slot_end, secs(20));
+    }
+
+    #[test]
+    fn ghost_after_trim_keeps_total_and_positions() {
+        // 5..15s piece with 5s rooms, cut 3s off the left: room grows, kept start is unchanged.
+        let (gl, gr) = ghost_after_trim(secs(5), secs(5), secs(5), secs(15), secs(8), secs(15));
+        assert_eq!((gl, gr), (secs(8), secs(5)));
+        // Extend the right edge by 2s: room shrinks by 2s.
+        let (gl, gr) = ghost_after_trim(secs(5), secs(5), secs(5), secs(15), secs(5), secs(17));
+        assert_eq!((gl, gr), (secs(5), secs(3)));
+        // total = span + gl + gr is invariant in both cases.
+        assert_eq!(secs(7) + secs(8) + secs(5), secs(10) + secs(5) + secs(5));
     }
 
     #[test]

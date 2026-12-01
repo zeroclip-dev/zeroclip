@@ -194,6 +194,9 @@ pub struct EditorView {
     finishing: bool,
     /// A piece edge being dragged.
     trim: Option<TrimDrag>,
+    /// Ghost room kept after a trim so the scale doesn't jump on release: `(piece index, a, b,
+    /// gl, gr)`, valid only while that piece still has exactly `a..b`.
+    ghost_hold: Option<(usize, Hns, Hns, Hns, Hns)>,
     /// "Close the editor?" is showing.
     confirm_close: bool,
     /// Whether the choice is kept for next time.
@@ -354,6 +357,7 @@ impl EditorView {
             finishing: false,
             confirm_close: false,
             trim: None,
+            ghost_hold: None,
             remember: false,
             finish: FinishChoice::Ask,
             solo: None,
@@ -907,15 +911,29 @@ impl EditorView {
         };
         let Some(source) = self.sources.get(piece.source) else { return (Hns::ZERO, Hns::ZERO) };
         let cap = Hns::from_secs_f64((piece.span().as_secs_f64() * 4.0).max(10.0));
-        let side = |cut: Hns| {
-            if cut < Hns::from_millis(200) { Hns::ZERO } else { cut.min(cap) }
+        let held = self
+            .ghost_hold
+            .filter(|h| h.0 == i && h.1 == piece.a && h.2 == piece.b)
+            .map(|h| (h.3, h.4));
+        let side = |cut: Hns, hold: Option<Hns>| {
+            if let Some(h) = hold {
+                h.min(cut)
+            } else if cut < Hns::from_millis(200) {
+                Hns::ZERO
+            } else {
+                cut.min(cap)
+            }
         };
         // A side cut straight from its neighbour (a split) gets no gray room: it would look like a
         // gap between the two halves.
         let (seam_l, seam_r) = self.timeline.seams(i);
         (
-            if seam_l { Hns::ZERO } else { side(piece.a) },
-            if seam_r { Hns::ZERO } else { side((source.info.duration - piece.b).max(Hns::ZERO)) },
+            if seam_l { Hns::ZERO } else { side(piece.a, held.map(|h| h.0)) },
+            if seam_r {
+                Hns::ZERO
+            } else {
+                side((source.info.duration - piece.b).max(Hns::ZERO), held.map(|h| h.1))
+            },
         )
     }
 
@@ -1204,7 +1222,14 @@ impl EditorView {
             }
         }
         let edited_audio = self.drag.as_ref().is_some_and(|d| d.before.is_none());
-        let trimmed = self.trim.take().is_some_and(|t| t.before.is_none());
+        let trim = self.trim.take();
+        let trimmed = trim.as_ref().is_some_and(|t| t.before.is_none());
+        if let Some(t) = trim.filter(|t| t.before.is_none())
+            && let Some(p) = self.timeline.pieces.get(t.index)
+        {
+            let (gl, gr) = model::ghost_after_trim(t.gl, t.gr, t.orig.a, t.orig.b, p.a, p.b);
+            self.ghost_hold = Some((t.index, p.a, p.b, gl, gr));
+        }
         if trimmed {
             // The trim may have shortened the timeline under the playhead.
             self.player.playhead = self.player.playhead.min(self.timeline.total());
@@ -1663,7 +1688,12 @@ impl EditorView {
         let Some(t) = self.trim.as_mut() else { return };
         let Some(source) = self.sources.get(t.orig.source) else { return };
         let by = Hns::from_ticks((f64::from(f32::from(ev.position.x) - t.x0) * t.per_px) as i64);
-        let (a, b) = if t.left { (t.orig.a + by, t.orig.b) } else { (t.orig.a, t.orig.b + by) };
+        // Extending is limited to the visible ghost room, so the piece never overlaps a neighbour.
+        let (a, b) = if t.left {
+            ((t.orig.a + by).max(t.orig.a - t.gl), t.orig.b)
+        } else {
+            (t.orig.a, (t.orig.b + by).min(t.orig.b + t.gr))
+        };
         let trimmed = t.orig.trimmed(a, b, source.info.duration);
         let changed = trimmed != t.orig;
         let idx = t.index;
