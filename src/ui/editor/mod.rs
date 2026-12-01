@@ -2537,7 +2537,9 @@ fn waveform(
     if PROJECT.load(Ordering::Relaxed) != generation {
         return None;
     }
-    let samples = match ffmpeg.track_samples(path, track, SAMPLE_RATE) {
+    // Killed mid-decode once the project is emptied, so the next clip's waveforms don't wait.
+    let stale = || PROJECT.load(Ordering::Relaxed) != generation;
+    let samples = match ffmpeg.track_samples(path, track, SAMPLE_RATE, &stale) {
         Ok(samples) => samples,
         Err(error) => {
             tracing::debug!(%error, track, "waveform: no usable audio");

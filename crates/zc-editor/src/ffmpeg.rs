@@ -263,15 +263,15 @@ impl Ffmpeg {
     /// See [`FfmpegError`]. A video codec other than H.264, HEVC or AV1 is `Failed`.
     pub fn probe(&self, path: &Path) -> Result<ProbeInfo, FfmpegError> {
         let ffprobe = self.exe.with_file_name(PROBE_EXE);
-        let streams = run_for(&ffprobe, &stream_args(path), Some(PROBE_LIMIT))?;
+        let streams = run_for(&ffprobe, &stream_args(path), Some(PROBE_LIMIT), None)?;
         let (stream, duration, start) = parse_streams(&String::from_utf8_lossy(&streams))
             .map_err(|stderr| FfmpegError::Failed { stderr })?;
-        let packets = run_for(&ffprobe, &keyframe_args(path), Some(PROBE_LIMIT))?;
+        let packets = run_for(&ffprobe, &keyframe_args(path), Some(PROBE_LIMIT), None)?;
         let keyframes = parse_keyframes(&String::from_utf8_lossy(&packets), start);
         let audio_names = parse_audio_names(&String::from_utf8_lossy(&streams));
         // A second, small query: the format section of the first one would blur which `duration`
         // belongs to which stream. An unreadable span just means that track gets the whole clip.
-        let spans = run_for(&ffprobe, &audio_span_args(path), Some(PROBE_LIMIT))
+        let spans = run_for(&ffprobe, &audio_span_args(path), Some(PROBE_LIMIT), None)
             .map(|out| parse_audio_spans(&String::from_utf8_lossy(&out)))
             .unwrap_or_default();
         let audio_spans = (0..usize::from(stream.audio_tracks))
@@ -393,7 +393,7 @@ impl Ffmpeg {
     /// # Errors
     /// See [`FfmpegError`].
     pub fn audio_samples(&self, path: &Path, sample_rate: u32) -> Result<Vec<f32>, FfmpegError> {
-        self.track_samples(path, 0, sample_rate)
+        self.track_samples(path, 0, sample_rate, &|| false)
     }
 
     /// Like [`Self::audio_samples`] for audio track `track` (0-based), for a per-track waveform.
@@ -405,6 +405,7 @@ impl Ffmpeg {
         path: &Path,
         track: usize,
         sample_rate: u32,
+        stop: &dyn Fn() -> bool,
     ) -> Result<Vec<f32>, FfmpegError> {
         let mut args = common_args();
         args.push("-i".into());
@@ -414,7 +415,7 @@ impl Ffmpeg {
         args.extend(["-ac", "1", "-ar"].map(OsString::from));
         args.push(sample_rate.to_string().into());
         args.extend(["-f", "f32le", "-"].map(OsString::from));
-        let bytes = run(&self.exe, &args)?;
+        let bytes = run_for(&self.exe, &args, None, Some(stop))?;
         Ok(f32_samples(&bytes))
     }
 }
@@ -452,15 +453,21 @@ fn search_path(name: &str) -> Option<PathBuf> {
 /// Runs `exe` with `args` and returns its stdout. Non-zero exit is `Failed` with the last
 /// lines of stderr.
 fn run(exe: &Path, args: &[OsString]) -> Result<Vec<u8>, FfmpegError> {
-    run_for(exe, args, None)
+    run_for(exe, args, None, None)
 }
 
 /// How long a probe may take before it is killed: a hung or stuck file must not hold a reader
 /// thread (and the clip's tab) forever.
 const PROBE_LIMIT: Duration = Duration::from_secs(60);
 
-/// [`run`], killing the process and failing when it is still going after `limit`.
-fn run_for(exe: &Path, args: &[OsString], limit: Option<Duration>) -> Result<Vec<u8>, FfmpegError> {
+/// [`run`], killing the process and failing when it is still going after `limit`, or as soon as
+/// `stop` returns true ([`FfmpegError::Cancelled`]).
+fn run_for(
+    exe: &Path,
+    args: &[OsString],
+    limit: Option<Duration>,
+    stop: Option<&dyn Fn() -> bool>,
+) -> Result<Vec<u8>, FfmpegError> {
     let mut cmd = Command::new(exe);
     cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
@@ -471,10 +478,10 @@ fn run_for(exe: &Path, args: &[OsString], limit: Option<Duration>) -> Result<Vec
         // https://learn.microsoft.com/windows/win32/procthread/process-creation-flags
         cmd.creation_flags(0x0800_0000);
     }
-    let Some(limit) = limit else {
+    if limit.is_none() && stop.is_none() {
         let out = cmd.output()?;
         return finish(out.status.success(), out.stdout, &out.stderr);
-    };
+    }
     let mut child = cmd.spawn()?;
     // Both pipes are drained on threads, or a chatty process would fill one and never exit.
     // The bytes come back over a channel so a pipe held open by a stray grandchild (a shim's real
@@ -497,7 +504,12 @@ fn run_for(exe: &Path, args: &[OsString], limit: Option<Duration>) -> Result<Vec
         if let Some(status) = child.try_wait()? {
             break Some(status);
         }
-        if started.elapsed() >= limit {
+        if stop.is_some_and(|stop| stop()) {
+            kill_tree(&mut child);
+            let _ = child.wait();
+            return Err(FfmpegError::Cancelled);
+        }
+        if limit.is_some_and(|limit| started.elapsed() >= limit) {
             kill_tree(&mut child);
             let _ = child.wait();
             break None;
@@ -510,7 +522,8 @@ fn run_for(exe: &Path, args: &[OsString], limit: Option<Duration>) -> Result<Vec
     match status {
         Some(status) => finish(status.success(), stdout, &stderr),
         None => {
-            Err(FfmpegError::Failed { stderr: format!("timed out after {} s", limit.as_secs()) })
+            let secs = limit.map_or(0, |l| l.as_secs());
+            Err(FfmpegError::Failed { stderr: format!("timed out after {secs} s") })
         }
     }
 }
@@ -1617,6 +1630,17 @@ mod tests {
 
     fn strs(args: &[OsString]) -> Vec<String> {
         args.iter().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_for_kills_the_process_once_stop_says_so() {
+        // ~30 s of pings, unless `stop` ends it.
+        let args = ["/c", "ping", "-n", "30", "127.0.0.1"].map(OsString::from);
+        let started = Instant::now();
+        let result = run_for(Path::new("cmd"), &args, None, Some(&|| true));
+        assert!(matches!(result, Err(FfmpegError::Cancelled)), "{result:?}");
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[test]

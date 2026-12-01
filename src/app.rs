@@ -625,9 +625,11 @@ impl ZeroClipApp {
         if self.quitting || !self.settings.app.close_to_tray || self.tray.is_none() {
             return true;
         }
+        // Not while a recording is written: trimmed pages fault back in on its hot path.
+        let trim = !self.status.recording;
         cx.spawn(async move |this, cx| {
             let hidden = zc_win::main_window::set_shown(false);
-            if hidden.is_ok() {
+            if hidden.is_ok() && trim {
                 zc_win::memory::trim_working_set();
             }
             if let Err(error) = hidden {
