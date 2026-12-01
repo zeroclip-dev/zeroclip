@@ -75,6 +75,12 @@ There are also hotkeys for screenshots, bookmarks and push-to-talk. To change an
 - **Separate audio tracks.** Game sound, your microphone (always on or push-to-talk) and a full
   mix are kept on separate tracks, so you can turn your voice down later. On Windows 11 it can
   also record specific apps, such as Discord, on their own track.
+- **Auto clips.** In Counter-Strike 2, War Thunder, Rainbow Six Siege and Deadlock, ZeroClip
+  saves a clip by itself when you get a kill or another moment you pick. It reads what the game
+  shares (in Deadlock, the kill banner on screen) and never touches the game itself.
+- **Share links.** Right-click a clip and choose **Share link** to upload it to
+  [Litterbox](https://litterbox.catbox.moe) and copy a link to it. The file is deleted after
+  3 days. **Shared links** in the Clips tab lists your links and when each one expires.
 - **Clip library.** Browse clips and screenshots, filter by game, and play them in the built-in
   player.
 - **Editor.** Trim, split, reorder, add black gaps, and set the volume of each track. Exports
@@ -86,8 +92,6 @@ There are also hotkeys for screenshots, bookmarks and push-to-talk. To change an
 - **Updates itself, when you say so.** It tells you when a new version is out. It installs only
   when you click, never while you're recording, and checks the download first. You can turn
   this off in Settings.
-
-**Coming later:** one-click sharing to Discord and YouTube.
 
 **Good to know:** web browsers and Discord play only the first audio track (the full mix). To
 hear the separate game and mic tracks, use a player such as VLC.
