@@ -123,6 +123,13 @@ fn working_set() -> Result<(usize, usize), SourceError> {
     Ok((min, max))
 }
 
+/// Hands this process's cold pages back to Windows (`SetProcessWorkingSetSize(-1, -1)`): the
+/// window's UI memory once it hides to the tray. Hot pages (capture, encode) fault straight back,
+/// locked DVR pages stay put, and nothing is freed, only made trimmable.
+pub fn trim_working_set() {
+    let _ = set_working_set(usize::MAX, usize::MAX);
+}
+
 /// Sets the process's minimum and maximum working-set sizes, in bytes.
 fn set_working_set(min: usize, max: usize) -> Result<(), SourceError> {
     // SAFETY: `current_process` is this process's pseudo-handle. The two sizes are plain integers.

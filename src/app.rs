@@ -626,7 +626,11 @@ impl ZeroClipApp {
             return true;
         }
         cx.spawn(async move |this, cx| {
-            if let Err(error) = zc_win::main_window::set_shown(false) {
+            let hidden = zc_win::main_window::set_shown(false);
+            if hidden.is_ok() {
+                zc_win::memory::trim_working_set();
+            }
+            if let Err(error) = hidden {
                 let _ = this.update(cx, |app, cx| {
                     app.notify(
                         NoticeLevel::Error,
