@@ -3016,6 +3016,11 @@ mod tests {
         let status = wait_for(&engine, |e| matches!(e, EngineEvent::Status(_)));
         let EngineEvent::Status(status) = status else { unreachable!() };
         assert!(!status.capturing);
+        // The wake fires just after the event is queued, so give it a moment.
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        while wakes.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
         assert!(wakes.load(Ordering::Relaxed) > 0, "UI must be woken for every event");
         engine.shutdown();
     }
