@@ -4104,7 +4104,6 @@ impl EditorView {
             .h(px(VIDEO_LANE_HEIGHT))
             .bg(rgb(theme::SURFACE_INSET))
             .overflow_hidden()
-            .cursor_pointer()
             .child(canvas(move |b, _, _| bounds.set(b), |_, (), _, _| {}).absolute().size_full())
             .on_mouse_down(
                 MouseButton::Left,
@@ -4137,6 +4136,15 @@ impl EditorView {
                     cx.stop_propagation();
                 }),
             );
+
+        let reorderable = self.timeline.pieces.len() >= 2;
+        video_lane = if self.moving.as_ref().is_some_and(|m| m.active) {
+            video_lane.cursor_grabbing()
+        } else if reorderable {
+            video_lane.cursor_grab()
+        } else {
+            video_lane.cursor_pointer()
+        };
 
         let mut lifted = None;
         let mut bookmark_xs: Vec<f32> = Vec::new();
@@ -5044,6 +5052,24 @@ impl EditorView {
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.release(cx)))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.release(cx)));
 
+        let drag_hint = reorderable.then(|| {
+            let dot = || div().size(px(2.)).rounded_full().bg(rgb(theme::MUTED_FG));
+            let col = || div().flex().flex_col().gap(px(2.)).child(dot()).child(dot()).child(dot());
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap(px(6.))
+                .child(div().flex().flex_row().gap(px(2.)).child(col()).child(col()))
+                .child(
+                    div()
+                        .text_size(px(theme::TEXT_MICRO))
+                        .text_color(rgb(theme::MUTED_FG))
+                        .child("Drag a clip to reorder"),
+                )
+        });
+
         let scrollbar = (self.zoom > model::MIN_ZOOM + 0.01 && cw > vw).then(|| {
             let max_pan = (cw - vw).max(1.0);
             let thumb_w = (vw * (vw / cw)).clamp(28.0, vw);
@@ -5116,8 +5142,19 @@ impl EditorView {
             .border_color(rgb(theme::BORDER))
             .child(toolbar)
             .child(head)
-            .child(strip)
-            .children(scrollbar)
+            // Inset on both sides so the pieces sit centred in the card; the lane measures itself,
+            // so hit-testing, trim, drag and the playhead follow the inset without any offset.
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .px_2()
+                    .child(strip)
+                    .children(drag_hint)
+                    .children(scrollbar),
+            )
             // The shortcut hints only show while the pointer is over the timeline.
             .child(
                 muted(
