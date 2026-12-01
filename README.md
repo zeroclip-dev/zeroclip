@@ -22,19 +22,23 @@ Free for personal use, Windows only.
 
 ![Clips: library grouped by game](assets/screenshots/clips.png)
 
-**Profiles.** Choose how much to keep and whether to record the whole session, per game.
+**Player.** Markers on the timeline show kills and bookmarks, so you can jump straight to them.
 
-![Profiles: buffer length and whole-session recording per game](assets/screenshots/profiles.png)
+![Player: clip playback with kill and bookmark markers on the timeline](assets/screenshots/player.png)
 
-**Editor.** Preview a clip, then trim, split, reorder and mix its tracks without re-encoding.
+**Editor.** Trim, split, reorder and mix a clip's tracks without re-encoding. The timeline shows
+thumbnails and each track's waveform.
 
-![Editor: preview, timeline, waveform and per-track volume](assets/screenshots/editor.png)
+![Editor: preview, timeline with two pieces, waveforms and per-track volume](assets/screenshots/editor.png)
 
-The timeline shows thumbnails and the audio waveform, with per-track volume and one-click export.
+**Profiles.** Per game: how much to keep, whether to record the whole session, and which moments
+save a clip on their own.
 
-**Settings.** Capture source, codec, resolution, frame rate, audio, hotkeys and storage.
+![Profiles: buffer length, whole-session recording and auto clips per game](assets/screenshots/profiles.png)
 
-![Settings: capture options](assets/screenshots/settings.png)
+**Settings.** The simple view covers clip length, quality, storage and hotkeys. Advanced has the rest.
+
+![Settings: clip length, quality preset, resolution and output folder](assets/screenshots/settings.png)
 
 ## Get started
 
