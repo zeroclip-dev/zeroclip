@@ -802,7 +802,13 @@ impl EditorView {
             let Some(source) = self.sources.get(piece.source) else { continue };
             let start = self.to_disp(self.timeline.start_of(i));
             let piece_w = (xd(start + piece.span()) - xd(start)).max(0.0);
-            for (_, target) in desired_thumb_times(piece.a, piece.span(), piece_w) {
+            let vx0 = model::disp_to_viewport_x(start, total, width, self.zoom, self.pan_x);
+            for (x, target) in desired_thumb_times(piece.a, piece.span(), piece_w) {
+                // Only slots on screen: zoomed in, the rest of the timeline is thousands of px.
+                let vx = vx0 + x;
+                if vx + THUMB_W < 0.0 || vx > width {
+                    continue;
+                }
                 let key = ThumbKey::new(source.path.clone(), target);
                 if self.thumb_cache.get(&key).is_none()
                     && !self.thumb_in_flight.contains(&key)
@@ -813,8 +819,17 @@ impl EditorView {
                 }
             }
         }
+        // What was queued for an earlier view is stale now; what is on screen replaces it.
+        self.drop_thumb_queue();
         if !missing.is_empty() {
             self.queue_thumb_keys(self.generation, ffmpeg, missing, cx);
+        }
+    }
+
+    /// Forgets queued (not yet decoding) thumbnails; the worker stops when the queue is empty.
+    fn drop_thumb_queue(&mut self) {
+        for (_, key) in self.thumb_queue.drain(..) {
+            self.thumb_in_flight.remove(&key);
         }
     }
 
@@ -1084,6 +1099,8 @@ impl EditorView {
     /// Stops playback, picture and sound. Called when the user leaves the Editor tab.
     pub fn pause(&mut self, cx: &mut Context<Self>) {
         self.focus_pending = true;
+        // Leaving the editor: no thumbnails for a timeline nobody sees.
+        self.drop_thumb_queue();
         if self.player.playing {
             self.player.pause();
             cx.notify();

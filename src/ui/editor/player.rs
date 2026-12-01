@@ -591,11 +591,8 @@ impl Drop for Decoder {
     fn drop(&mut self) {
         // Killed here, so quitting never leaves ffmpeg running; only the wait (which can take a
         // moment while scrubbing drops one decoder per frame) is moved off the UI thread.
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
+        if let Some(child) = self.child.take() {
+            end_child(child);
         }
     }
 }
@@ -659,17 +656,17 @@ fn source_elapsed(played: Hns, rate: f64) -> f64 {
 }
 
 /// Reaps killed decoder child processes on a background thread without stalling the UI.
-fn reap_decoders(mut decoders: Vec<Child>) {
-    if decoders.is_empty() {
-        return;
-    }
-    for dec in &mut decoders {
-        let _ = dec.kill();
-    }
+fn reap_decoders(decoders: Vec<Child>) {
+    decoders.into_iter().for_each(end_child);
+}
+
+/// Ends a decoder off the UI thread. The whole tree goes: with a shim on PATH, killing only the
+/// shim left the real ffmpeg decoding on (seen in profiling: ffmpeg busy a minute after editing).
+fn end_child(mut child: Child) {
     std::thread::spawn(move || {
-        for dec in &mut decoders {
-            let _ = dec.wait();
-        }
+        zc_editor::ffmpeg::kill_pid_tree(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
     });
 }
 
@@ -700,18 +697,11 @@ impl AudioPlayback {
         if let Some(abort) = &self.current_abort {
             abort.store(true, Ordering::Relaxed);
         }
-        let Self { pcm, mut decoders, job_tx, .. } = self;
+        let Self { pcm, decoders, job_tx, .. } = self;
         drop(job_tx);
-        for dec in &mut decoders {
-            let _ = dec.kill();
-        }
-        std::thread::spawn(move || {
-            // Dropping the player stops the device and joins its thread.
-            drop(pcm);
-            for dec in &mut decoders {
-                let _ = dec.wait();
-            }
-        });
+        reap_decoders(decoders);
+        // Dropping the player stops the device and joins its thread.
+        std::thread::spawn(move || drop(pcm));
     }
 }
 

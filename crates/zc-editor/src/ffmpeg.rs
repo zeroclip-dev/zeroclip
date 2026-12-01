@@ -628,7 +628,9 @@ fn run_with_progress(
 }
 
 /// Kills `pid` and its child processes on Windows.
-fn kill_pid_tree(pid: u32) {
+/// Kills process `pid` and everything it started (a Chocolatey/Scoop shim runs the real ffmpeg
+/// as a child). Blocking: it runs `taskkill`, so call it off the UI thread.
+pub fn kill_pid_tree(pid: u32) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
