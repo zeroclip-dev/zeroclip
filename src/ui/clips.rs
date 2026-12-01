@@ -700,7 +700,8 @@ pub fn grid_card_width(avail_w: f32) -> f32 {
     let avail_w = avail_w.max(320.0);
     let cols = (((avail_w + CARD_GAP) / (CARD_MIN_W + CARD_GAP)) as usize).clamp(2, 5);
     // The hair off keeps float rounding from wrapping the last card of a row.
-    (avail_w - CARD_GAP * (cols - 1) as f32) / cols as f32 - 0.01
+    // Floored: layout rounds to whole pixels, and a rounded-up card wraps the row's last one.
+    ((avail_w - CARD_GAP * (cols - 1) as f32) / cols as f32).floor()
 }
 
 /// The 16:9 picture of a card `card_w` wide, for [`clip_card`].
@@ -1303,7 +1304,7 @@ impl Render for ClipsView {
         let filters = div()
             .flex()
             .flex_row()
-            .items_center()
+            .items_start()
             .gap_3()
             .child(segmented(
                 "clips-kind",

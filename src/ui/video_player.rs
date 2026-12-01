@@ -1457,7 +1457,8 @@ impl Render for VideoPlayerView {
                     .iter()
                     .filter_map(|m| Some((m, zc_core::auto_clip::event_name(m.kind.as_deref()?)?)))
                     .find(|(m, _)| (m.at.as_secs_f64() - preview_time.as_secs_f64()).abs() <= reach)
-                    .map(|(_, name)| name);
+                    // The marker's own time, not the cursor's, so it matches where a jump lands.
+                    .map(|(m, name)| (m.at, name));
                 div()
                     .absolute()
                     .top(px(-28.))
@@ -1479,7 +1480,7 @@ impl Render for VideoPlayerView {
                     .text_color(rgb(theme::FG))
                     .whitespace_nowrap()
                     .child(match event {
-                        Some(name) => format!("{} \u{b7} {name}", clock(preview_time)),
+                        Some((at, name)) => format!("{} \u{b7} {name}", clock(at)),
                         None => clock(preview_time),
                     })
             }));

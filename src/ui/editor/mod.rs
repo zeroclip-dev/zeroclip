@@ -570,7 +570,10 @@ impl EditorView {
                 let index = self.sources.len();
                 let name =
                     path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-                self.checkpoint();
+                // The first clip opens the project; undo starts after it.
+                if !self.timeline.pieces.is_empty() {
+                    self.checkpoint();
+                }
                 for piece in &mut self.timeline.pieces {
                     piece.tracks.truncate(tracks);
                 }
