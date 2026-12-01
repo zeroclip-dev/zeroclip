@@ -94,7 +94,7 @@ impl Ffmpeg {
                 beside_current_exe(EXE).or_else(|| search_path(EXE)).ok_or(FfmpegError::NotFound)?
             }
         };
-        Ok(Self { exe })
+        Ok(Self { exe: shim_target(&exe).unwrap_or(exe) })
     }
 
     /// Stream-copies `[start, end)` of `input` into `output`. `start` must already be
@@ -627,10 +627,56 @@ fn run_with_progress(
     finish(status.success(), Vec::new(), &stderr).map(drop)
 }
 
+/// The real ffmpeg behind a package-manager shim, so every run is one process, not two (a shim
+/// starts the real exe as a child, and killing the shim leaves that child decoding). Scoop writes
+/// `<name>.shim` beside the shim; a Chocolatey shim names its target in `--shimgen-help`, asked
+/// once per path and remembered. `None` for a plain ffmpeg.
+fn shim_target(exe: &Path) -> Option<PathBuf> {
+    static SEEN: std::sync::Mutex<Vec<(PathBuf, Option<PathBuf>)>> =
+        std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, target)) = seen.iter().find(|(p, _)| p == exe) {
+        return target.clone();
+    }
+    let target = scoop_shim_target(exe).or_else(|| choco_shim_target(exe)).filter(|t| t.is_file());
+    seen.push((exe.to_path_buf(), target.clone()));
+    target
+}
+
+fn scoop_shim_target(exe: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(exe.with_extension("shim")).ok()?;
+    text.lines()
+        .find_map(|l| l.trim().strip_prefix("path")?.trim_start().strip_prefix('='))
+        .map(|v| PathBuf::from(v.trim().trim_matches('"')))
+}
+
+fn choco_shim_target(exe: &Path) -> Option<PathBuf> {
+    // Only Chocolatey's bin folder holds shimgen shims; a real ffmpeg is never asked.
+    let lower = exe.to_string_lossy().to_ascii_lowercase();
+    if !lower.contains("chocolatey") {
+        return None;
+    }
+    let mut cmd = Command::new(exe);
+    cmd.arg("--shimgen-help").stdin(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let out = cmd.output().ok()?;
+    parse_shimgen_target(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// The ` Target: '<path>'` line of `--shimgen-help`.
+fn parse_shimgen_target(help: &str) -> Option<PathBuf> {
+    help.lines()
+        .find_map(|l| l.trim().strip_prefix("Target:"))
+        .map(|v| PathBuf::from(v.trim().trim_matches('\'')))
+        .filter(|p| !p.as_os_str().is_empty())
+}
+
 /// Kills `pid` and its child processes on Windows.
-/// Kills process `pid` and everything it started (a Chocolatey/Scoop shim runs the real ffmpeg
-/// as a child). Blocking: it runs `taskkill`, so call it off the UI thread.
-pub fn kill_pid_tree(pid: u32) {
+fn kill_pid_tree(pid: u32) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -2238,5 +2284,20 @@ start_time=0.250000
         assert!(s.windows(2).any(|w| w == ["-ss", "2.0000000"]));
         assert!(s.iter().any(|a| a.contains("fast_bilinear")));
         assert!(s.iter().any(|a| a.contains("scale='min(1280,iw)':-2:flags=fast_bilinear")));
+    }
+}
+
+#[cfg(test)]
+mod shim_tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_target_from_shimgen_help() {
+        let help = " Target: 'C:\\choco\\lib\\ffmpeg\\bin\\ffmpeg.exe'\n Target exists: 'True'\n";
+        assert_eq!(
+            parse_shimgen_target(help),
+            Some(PathBuf::from(r"C:\choco\lib\ffmpeg\bin\ffmpeg.exe"))
+        );
+        assert_eq!(parse_shimgen_target("ffmpeg version 7.1"), None);
     }
 }
