@@ -29,7 +29,8 @@ const WT_PORT: u16 = 8111;
 /// How often War Thunder's kill feed is polled.
 const WT_POLL: Duration = Duration::from_millis(500);
 /// How often the Deadlock kill banner region is read.
-const DL_POLL: Duration = Duration::from_millis(300);
+// Once a second: the banner stays up for seconds, and OCR is the costliest thing a feed does.
+const DL_POLL: Duration = Duration::from_secs(1);
 /// Fewest time between two Deadlock kills: a banner stays up for a few seconds, and OCR may drop
 /// out and back in while it does.
 const DL_COOLDOWN: Duration = Duration::from_secs(5);
