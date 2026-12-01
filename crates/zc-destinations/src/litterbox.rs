@@ -28,11 +28,13 @@ pub fn upload(path: &Path) -> Result<String, UploadError> {
     if shown.contains('"') {
         return Err(UploadError::Rejected("the file name contains a double quote".into()));
     }
+    let name = upload_name(path);
 
     let mut cmd = Command::new("curl.exe");
     cmd.args(["--silent", "--show-error", "--max-time", "1800", "-F", "reqtype=fileupload", "-F"])
         .args(["time=72h", "-F"])
-        .arg(format!("fileToUpload=@\"{shown}\""))
+        // `filename=` replaces the name sent to Litterbox; the file on disk keeps its own.
+        .arg(format!("fileToUpload=@\"{shown}\";filename=\"{name}\""))
         .arg(API_URL);
     #[cfg(windows)]
     {
@@ -60,6 +62,30 @@ pub fn upload(path: &Path) -> Result<String, UploadError> {
         }));
     }
     parse_response(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// The file name sent to Litterbox. Its server answers "500 Internal Server Error" to a name with
+/// a non-ASCII character, and auto clips are called "Auto · Kill …", so every character that
+/// isn't an ASCII letter, digit, `-` or `_` becomes `-`. The extension is kept when it is plain.
+fn upload_name(path: &Path) -> String {
+    let clean = |text: &str| -> String {
+        let mut out = String::new();
+        for c in text.chars() {
+            let c = if c.is_ascii_alphanumeric() || c == '_' { c } else { '-' };
+            // One dash for a run of replaced characters ("Auto · Kill" is not "Auto---Kill").
+            if c != '-' || !out.ends_with('-') {
+                out.push(c);
+            }
+        }
+        out.trim_matches('-').to_owned()
+    };
+    let stem = path.file_stem().map(|s| clean(&s.to_string_lossy())).unwrap_or_default();
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric()))
+        .unwrap_or_else(|| "mp4".to_owned());
+    format!("{}.{ext}", if stem.is_empty() { "clip" } else { &stem })
 }
 
 /// Litterbox replies with the bare URL on success and an error text otherwise.
@@ -90,6 +116,19 @@ mod tests {
     fn error_text_is_rejected() {
         assert!(matches!(parse_response("<html>oops</html>"), Err(UploadError::Rejected(_))));
         assert!(matches!(parse_response("https://x.moe/a b"), Err(UploadError::Rejected(_))));
+    }
+
+    #[test]
+    fn upload_name_is_ascii_and_keeps_the_extension() {
+        let name = |p: &str| upload_name(Path::new(p));
+        assert_eq!(
+            name(r"C:\clips\Auto · Kill 2026-11-30 (edited).MP4"),
+            "Auto-Kill-2026-11-30-edited.mp4"
+        );
+        assert_eq!(name("plain.mp4"), "plain.mp4");
+        assert_eq!(name("日本語.mkv"), "clip.mkv");
+        assert_eq!(name("noext"), "noext.mp4");
+        assert_eq!(name("odd.m·p4"), "odd.mp4");
     }
 
     #[test]
