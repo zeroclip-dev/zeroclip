@@ -2913,12 +2913,14 @@ impl EditorView {
                 }
                 _ => "Export".to_owned(),
             };
-            let mut export_btn = button_primary_if("header-export", export_label, !running)
+            let mut export_btn = button_primary_if("header-export", "", !running)
+                .aria_label(export_label.clone())
                 .font_features(tabular_features())
                 .child(
                     icon("download", if running { theme::TEXT_DIM } else { theme::PRIMARY_FG })
                         .size(px(14.)),
-                );
+                )
+                .child(export_label);
             if !running {
                 export_btn = export_btn
                     .child(kbd("Ctrl+S"))
@@ -3781,12 +3783,13 @@ impl EditorView {
             .and_then(|p| self.sources.get(p.source))
             .and_then(|s| model::keyframe_interval_label(&s.info.keyframes));
 
-        let mut split_btn = button_enabled("tl-split", "Split", can_split)
+        let mut split_btn = button_enabled("tl-split", "", can_split)
             .aria_label("Split at playhead (S)")
             .child(
                 icon("scissors", if can_split { theme::FG_SOFT } else { theme::TEXT_DIM })
                     .size(px(14.)),
             )
+            .child("Split")
             .child(kbd("S"))
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 if this.hover_split != *hovered {
@@ -3798,12 +3801,13 @@ impl EditorView {
             split_btn = split_btn.on_click(cx.listener(|this, _, _, cx| this.split(cx)));
         }
 
-        let mut del_btn = button_enabled("tl-delete", "Delete", can_delete)
+        let mut del_btn = button_enabled("tl-delete", "", can_delete)
             .aria_label("Delete selected piece, point, or range (Del)")
             .child(
                 icon("trash-2", if can_delete { theme::FG_SOFT } else { theme::TEXT_DIM })
                     .size(px(14.)),
             )
+            .child("Delete")
             .child(kbd("Del"));
         if can_delete {
             del_btn = del_btn
@@ -5194,7 +5198,7 @@ impl EditorView {
             // The shortcut hints only show while the pointer is over the timeline.
             .child(
                 muted(
-                    "Ruler/lanes scrub \u{00b7} Drag video piece to reorder \u{00b7} Double-click or Alt+Click envelope to add point \u{00b7} Shift+drag silences stretch \u{00b7} Ctrl+Wheel zooms",
+                    "Ruler/lanes scrub \u{00b7} Double-click or Alt+Click envelope to add point \u{00b7} Shift+drag silences stretch \u{00b7} Ctrl+Wheel zooms",
                 )
                 .id("editor-timeline-help")
                 .opacity(0.)
@@ -5319,6 +5323,7 @@ impl EditorView {
                             .min_w_0()
                             .px_2()
                             .text_size(px(theme::TEXT_CAPTION))
+                            .opacity(if can_later { 1.0 } else { 0.45 })
                             .on_click(cx.listener(|this, _, _, cx| this.join_selected(cx))),
                     )
             })

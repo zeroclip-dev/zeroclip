@@ -1693,7 +1693,7 @@ impl Render for VideoPlayerView {
 
         let bookmarks_group = (!self.bookmarks.is_empty()).then(|| {
             let prev = if ready {
-                button("player-mark-prev", "\u{25c2} Bookmark")
+                button_icon("player-mark-prev", "chevron-left", "Bookmark")
                     .aria_label("Previous bookmark")
                     .h(px(theme::CONTROL_H_LG))
                     .px_3()
@@ -1701,10 +1701,13 @@ impl Render for VideoPlayerView {
                     .whitespace_nowrap()
                     .on_click(cx.listener(|this, _, _, cx| this.jump_to_bookmark(false, cx)))
             } else {
-                disabled_transport("player-mark-prev", "\u{25c2} Bookmark", "Previous bookmark")
+                disabled_transport("player-mark-prev", "", "Previous bookmark")
+                    .child(icon("chevron-left", theme::TEXT_DIM).size(px(14.)))
+                    .child("Bookmark")
             };
             let next = if ready {
-                button("player-mark-next", "Bookmark \u{25b8}")
+                button("player-mark-next", "Bookmark")
+                    .child(icon("chevron-right", theme::FG).size(px(14.)))
                     .aria_label("Next bookmark")
                     .h(px(theme::CONTROL_H_LG))
                     .px_3()
@@ -1712,7 +1715,8 @@ impl Render for VideoPlayerView {
                     .whitespace_nowrap()
                     .on_click(cx.listener(|this, _, _, cx| this.jump_to_bookmark(true, cx)))
             } else {
-                disabled_transport("player-mark-next", "Bookmark \u{25b8}", "Next bookmark")
+                disabled_transport("player-mark-next", "Bookmark", "Next bookmark")
+                    .child(icon("chevron-right", theme::TEXT_DIM).size(px(14.)))
             };
             div()
                 .flex()

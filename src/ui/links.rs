@@ -254,6 +254,7 @@ impl Render for LinksView {
                     })
                     .child(
                         button_icon("links-clear", "trash-2", "Clear expired")
+                            .when(links.is_empty(), |b| b.opacity(0.45).cursor_default())
                             .flex_none()
                             .whitespace_nowrap()
                             .on_click(cx.listener(|this, _, _, cx| this.clear_expired(cx))),

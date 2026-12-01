@@ -1698,7 +1698,7 @@ fn table_row(
         .child(div().flex_1().min_w_0().child(name))
         .child(div().w(px(76.)).flex_none().child(size))
         .child(div().w(px(96.)).flex_none().child(saved))
-        .child(div().w(px(212.)).flex_none().flex().justify_end().children(action))
+        .child(div().w(px(300.)).flex_none().flex().justify_end().children(action))
 }
 
 pub fn age(when: SystemTime) -> String {

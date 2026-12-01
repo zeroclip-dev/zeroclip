@@ -16,7 +16,10 @@ use gpui::{
 use zc_core::display::{civil_from_days, format_size, month_abbr};
 
 use super::clips::{ClipFile, age};
-use super::components::{button::button, card::kbd};
+use super::components::{
+    button::{button, button_icon},
+    card::kbd,
+};
 use super::icons::icon;
 use super::theme;
 use crate::app::{NoticeLevel, Tab, ZeroClipApp};
@@ -273,11 +276,10 @@ impl Render for ImageViewerView {
             current.as_ref().map(|f| format_meta(f.modified, f.size_bytes).into());
 
         let show_in_folder_btn = current.as_ref().map(|_| {
-            button("viewer-reveal", "Show in folder")
+            button_icon("viewer-reveal", "folder-open", "Show in folder")
                 .aria_label("Show screenshot in folder")
                 .flex_none()
                 .whitespace_nowrap()
-                .child(icon("folder-open", theme::FG_SOFT).size(px(14.)))
                 .on_click(cx.listener(|this, _, _, cx| this.reveal_current(cx)))
         });
 
@@ -288,7 +290,7 @@ impl Render for ImageViewerView {
             } else {
                 icon("copy", theme::FG_SOFT).size(px(14.))
             };
-            button("viewer-copy", label)
+            button("viewer-copy", "")
                 .aria_label("Copy screenshot file path")
                 .flex_none()
                 .whitespace_nowrap()
@@ -298,14 +300,14 @@ impl Render for ImageViewerView {
                         .text_color(rgb(theme::FG))
                 })
                 .child(glyph)
+                .child(label)
                 .on_click(cx.listener(|this, _, _, cx| this.copy_current_path(cx)))
         });
 
-        let close_btn = button("viewer-close", "Close")
+        let close_btn = button_icon("viewer-close", "x", "Close")
             .aria_label("Close screenshot viewer")
             .flex_none()
             .whitespace_nowrap()
-            .child(icon("x", theme::FG_SOFT).size(px(14.)))
             .on_click(cx.listener(|this, _, _, cx| this.close(cx)));
 
         let header = div()

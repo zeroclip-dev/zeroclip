@@ -1578,7 +1578,7 @@ impl ProfilesView {
                 ))
                 .into_any_element(),
             AutoGame::Siege => theme::caption(
-                "ZeroClip reads the round replay Siege saves in its MatchReplay folder a few                  seconds after each round. Turn on match replays in the game's settings.",
+                "ZeroClip reads the round replay Siege saves in its MatchReplay folder a few seconds after each round. Turn on match replays in the game's settings.",
             )
             .into_any_element(),
         };

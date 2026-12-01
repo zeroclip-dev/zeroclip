@@ -1388,6 +1388,8 @@ impl Render for SettingsView {
                         .text_size(px(theme::TEXT_BODY))
                         .text_color(rgb(theme::TEXT_DIM))
                         .cursor_default()
+                        .gap_2()
+                        .child(icon("refresh", theme::TEXT_DIM).size(px(14.)))
                         .child("Refresh")
                         .into_any_element()
                 };
@@ -2081,7 +2083,7 @@ impl Render for SettingsView {
             .collect();
 
         let scroll_content = div()
-            .id("settings-scroll")
+            .id(("settings-scroll", self.section as usize))
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
