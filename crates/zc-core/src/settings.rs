@@ -425,6 +425,9 @@ pub struct DvrSettings {
     pub storage: DvrStorage,
     /// Folder of the ring file in [`DvrStorage::Disk`] mode. `None` is the recordings folder.
     pub ring_dir: Option<PathBuf>,
+    /// Saving again within this many seconds of the last save extends that clip into one file
+    /// with a bookmark at each save. 0 is off.
+    pub merge_window_secs: u32,
 }
 
 impl Default for DvrSettings {
@@ -434,6 +437,7 @@ impl Default for DvrSettings {
             ram_ceiling_mib: 1_024,
             storage: DvrStorage::default(),
             ring_dir: None,
+            merge_window_secs: 0,
         }
     }
 }

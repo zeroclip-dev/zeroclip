@@ -1547,6 +1547,16 @@ impl Render for SettingsView {
                                 if *i == 0 { DvrStorage::Ram } else { DvrStorage::Disk }),
                         ),
                     ),
+                    setting_row(
+                        "Merge saves within",
+                        "Saving again within this many seconds extends the previous clip into one file with a bookmark at each save. 0 turns it off.",
+                        number_stepper(
+                            "merge-secs",
+                            f64::from(dvr.merge_window_secs),
+                            stepper(0., 300., 5., " s", true),
+                            bind!(cx, |d, v: &f64| d.settings.dvr.merge_window_secs = *v as u32),
+                        ),
+                    ),
                 ];
                 if dvr.storage == DvrStorage::Disk {
                     let dir = ring_dir_text(&d, &default_dir);
@@ -2062,7 +2072,8 @@ impl Render for SettingsView {
                                 "encode-threads",
                                 f64::from(d.settings.editor.encode_threads),
                                 stepper(0., 64., 1., "", !d.settings.editor.gpu_encode),
-                                bind!(cx, |d, v: &f64| d.settings.editor.encode_threads = *v as u32),
+                                bind!(cx, |d, v: &f64| d.settings.editor.encode_threads =
+                                    *v as u32),
                             ),
                         ),
                         setting_row(

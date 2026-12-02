@@ -1087,7 +1087,9 @@ pub fn trim_exact_args(
         return Err(FfmpegError::Failed { stderr: "empty selection".into() });
     }
     let Some(video) = video_encode_args(codec) else {
-        return Err(FfmpegError::Failed { stderr: "AV1 clips can only be cut on a keyframe".into() });
+        return Err(FfmpegError::Failed {
+            stderr: "AV1 clips can only be cut on a keyframe".into(),
+        });
     };
     let mut args = common_args();
     args.push("-ss".into());
@@ -1142,7 +1144,9 @@ pub fn gap_args(spec: &GapSpec, output: &Path) -> Result<Vec<OsString>, FfmpegEr
         return Err(FfmpegError::Failed { stderr: "empty gap".into() });
     }
     let Some(video) = video_encode_args(spec.codec) else {
-        return Err(FfmpegError::Failed { stderr: "a gap can't be made beside an AV1 clip".into() });
+        return Err(FfmpegError::Failed {
+            stderr: "a gap can't be made beside an AV1 clip".into(),
+        });
     };
     let secs = ffmpeg_time(spec.duration);
     let (fps_num, fps_den) = if spec.fps.0 == 0 || spec.fps.1 == 0 { (30, 1) } else { spec.fps };

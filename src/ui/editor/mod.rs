@@ -125,6 +125,15 @@ enum Export {
     Failed(String),
 }
 
+/// An export waiting for the running one. Owns a snapshot of the sources, so timeline edits made
+/// after queueing it do not change what it writes.
+struct QueuedJob {
+    label: String,
+    jobs: Vec<(Vec<PiecePlan>, PathBuf)>,
+    sources: Vec<PathBuf>,
+    infos: Vec<StreamInfo>,
+}
+
 /// Undo/Redo snapshot keeping pieces together with their mixer and solo configuration.
 #[derive(Clone)]
 struct HistorySnapshot {
@@ -191,6 +200,10 @@ pub struct EditorView {
     /// Thumbnails for the clip picker of the empty editor.
     clip_thumbs: Thumbs,
     export: Export,
+    /// Output files of the running export, so later names do not collide with them.
+    running_outputs: Vec<PathBuf>,
+    /// Exports requested while one is running; each starts when the one before it finishes.
+    queued: Vec<QueuedJob>,
     /// The "what now?" choice is showing.
     finishing: bool,
     /// A piece edge being dragged.
@@ -359,6 +372,8 @@ impl EditorView {
             ticking: false,
             clip_thumbs: Thumbs::default(),
             export: Export::Idle,
+            running_outputs: Vec::new(),
+            queued: Vec::new(),
             finishing: false,
             confirm_close: false,
             trim: None,
@@ -462,6 +477,8 @@ impl EditorView {
         self.sel = None;
         self.sel_anchor = None;
         self.export = Export::Idle;
+        self.queued.clear();
+        self.running_outputs.clear();
         self.paused_on_blur = false;
         self.thumb_in_flight.clear();
         self.thumb_queue.clear();
@@ -2146,7 +2163,7 @@ impl EditorView {
 
     /// Done: asks what to do unless a choice was remembered.
     fn done(&mut self, cx: &mut Context<Self>) {
-        if self.timeline.pieces.is_empty() || matches!(self.export, Export::Running { .. }) {
+        if self.timeline.pieces.is_empty() {
             return;
         }
         match self.finish {
@@ -2186,7 +2203,7 @@ impl EditorView {
             first.parent().unwrap_or_else(|| Path::new("")),
             &model::stem_of(first),
             "edited",
-            Path::exists,
+            |p| p.exists() || self.is_claimed(p),
         );
         match self.plans(&all) {
             Ok(plans) => self.run_jobs("Saving.", vec![(plans, output)], cx),
@@ -2197,9 +2214,6 @@ impl EditorView {
     /// Saves each non-gap piece in `which` as its own file next to its clip. The timeline is
     /// untouched, so editing carries on.
     fn extract(&mut self, which: &[usize], cx: &mut Context<Self>) {
-        if matches!(self.export, Export::Running { .. }) {
-            return;
-        }
         let non_gap: Vec<usize> = which
             .iter()
             .copied()
@@ -2224,7 +2238,7 @@ impl EditorView {
                 source.parent().unwrap_or_else(|| Path::new("")),
                 &model::stem_of(source),
                 &tag,
-                |p| p.exists() || taken.iter().any(|t| t == p),
+                |p| p.exists() || self.is_claimed(p) || taken.iter().any(|t| t == p),
             );
             taken.push(output.clone());
             jobs.push((vec![plan], output));
@@ -2237,27 +2251,64 @@ impl EditorView {
         cx.notify();
     }
 
-    /// Cancels an active export, killing its ffmpeg child process and deleting partial outputs.
+    /// Cancels the active export, killing its ffmpeg child process and deleting partial outputs.
+    /// Exports still waiting in the queue are dropped too.
     fn cancel_export(&mut self, cx: &mut Context<Self>) {
         if let Export::Running { progress, .. } = &self.export {
             progress.cancel();
+            let dropped = std::mem::take(&mut self.queued).len();
+            if dropped > 0 {
+                let _ = self.app.update(cx, |app, cx| {
+                    app.notify(NoticeLevel::Info, format!("Cancelled {dropped} queued export(s)."));
+                    cx.notify();
+                });
+            }
             cx.notify();
         }
     }
 
-    /// Runs each job (its plans joined into its output file) one after another in the background,
-    /// streaming live progress and supporting cancellation.
+    /// Whether `path` is an output of the running or a queued export that may not exist yet.
+    fn is_claimed(&self, path: &Path) -> bool {
+        self.running_outputs.iter().any(|p| p == path)
+            || self.queued.iter().flat_map(|q| &q.jobs).any(|(_, out)| out == path)
+    }
+
+    /// Snapshots the sources, then starts the jobs now or queues them behind a running export.
     fn run_jobs(
         &mut self,
         label: &str,
         jobs: Vec<(Vec<PiecePlan>, PathBuf)>,
         cx: &mut Context<Self>,
     ) {
-        let Some(ffmpeg) = self.ffmpeg.clone() else { return };
         let sources: Vec<PathBuf> = self.sources.iter().map(|s| s.path.clone()).collect();
         let infos: Vec<StreamInfo> = self.sources.iter().map(|s| s.info.stream).collect();
+        if matches!(self.export, Export::Running { .. }) {
+            let _ = self.app.update(cx, |app, cx| {
+                app.notify(NoticeLevel::Info, format!("Queued: {}", label.trim_end_matches('.')));
+                cx.notify();
+            });
+            self.queued.push(QueuedJob { label: label.to_owned(), jobs, sources, infos });
+            cx.notify();
+        } else {
+            self.start_job(label.to_owned(), jobs, sources, infos, cx);
+        }
+    }
+
+    /// Runs each job (its plans joined into its output file) one after another in the background,
+    /// streaming live progress and supporting cancellation. When it ends, the next queued export
+    /// (if any) starts.
+    fn start_job(
+        &mut self,
+        label: String,
+        jobs: Vec<(Vec<PiecePlan>, PathBuf)>,
+        sources: Vec<PathBuf>,
+        infos: Vec<StreamInfo>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ffmpeg) = self.ffmpeg.clone() else { return };
         let progress = Arc::new(ExportProgress::new());
-        self.export = Export::Running { label: label.to_owned(), progress: Arc::clone(&progress) };
+        self.export = Export::Running { label, progress: Arc::clone(&progress) };
+        self.running_outputs = jobs.iter().map(|(_, out)| out.clone()).collect();
         let generation = self.generation;
         cx.notify();
 
@@ -2270,8 +2321,10 @@ impl EditorView {
                 let pct = (poll_progress.fraction() * 100.0).round() as i32;
                 let keep = this
                     .update(cx, |this, cx| {
+                        // Stops once this job is over, even if a queued one took its place.
                         if this.generation != generation
-                            || !matches!(this.export, Export::Running { .. })
+                            || !matches!(&this.export, Export::Running { progress, .. }
+                                if Arc::ptr_eq(progress, &poll_progress))
                         {
                             return false;
                         }
@@ -2324,6 +2377,7 @@ impl EditorView {
                 {
                     if generation == this.generation {
                         this.export = Export::Idle;
+                        this.running_outputs.clear();
                     }
                     let _ = this.app.update(cx, |app, cx| {
                         app.notify(NoticeLevel::Info, "Export cancelled.");
@@ -2341,6 +2395,11 @@ impl EditorView {
                 this.report_export(&export, cx);
                 if generation == this.generation {
                     this.export = export;
+                    this.running_outputs.clear();
+                    if !this.queued.is_empty() {
+                        let next = this.queued.remove(0);
+                        this.start_job(next.label, next.jobs, next.sources, next.infos, cx);
+                    }
                 }
                 cx.notify();
             });
@@ -2948,8 +3007,8 @@ impl EditorView {
         });
         let mut actions = div().flex().flex_row().items_center().gap_2();
         if has_pieces && self.editing {
-            let can_undo = !self.undo.is_empty() && !running;
-            let can_redo = !self.redo.is_empty() && !running;
+            let can_undo = !self.undo.is_empty();
+            let can_redo = !self.redo.is_empty();
             let mut undo_btn = button_enabled("editor-undo", "Undo", can_undo);
             if can_undo {
                 undo_btn =
@@ -2975,22 +3034,26 @@ impl EditorView {
             ));
             let export_label = match &self.export {
                 Export::Running { progress, .. } => {
-                    format!("Exporting {:.0}%", (progress.fraction() * 100.0).clamp(0.0, 100.0))
+                    let queued = match self.queued.len() {
+                        0 => String::new(),
+                        n => format!(" +{n}"),
+                    };
+                    format!(
+                        "Exporting {:.0}%{queued}",
+                        (progress.fraction() * 100.0).clamp(0.0, 100.0)
+                    )
                 }
                 _ => "Export".to_owned(),
             };
-            let mut export_btn = button_primary_if("header-export", "", !running)
+            // Stays clickable while exporting: another export is queued behind the running one.
+            let mut export_btn = button_primary_if("header-export", "", true)
                 .aria_label(export_label.clone())
                 .font_features(tabular_features())
-                .child(
-                    icon("download", if running { theme::TEXT_DIM } else { theme::PRIMARY_FG })
-                        .size(px(14.)),
-                )
-                .child(export_label);
+                .child(icon("download", theme::PRIMARY_FG).size(px(14.)))
+                .child(export_label)
+                .on_click(cx.listener(|this, _, _, cx| this.done(cx)));
             if !running {
-                export_btn = export_btn
-                    .child(kbd("Ctrl+S"))
-                    .on_click(cx.listener(|this, _, _, cx| this.done(cx)));
+                export_btn = export_btn.child(kbd("Ctrl+S"));
             }
             actions = actions.child(export_btn);
         }
@@ -3821,7 +3884,6 @@ impl EditorView {
             }
         };
 
-        let running = matches!(self.export, Export::Running { .. });
         let joinable_seams: Vec<bool> = self
             .timeline
             .pieces
@@ -3830,19 +3892,17 @@ impl EditorView {
             .collect();
 
         // Single-row timeline toolbar: [Split (S)] [Delete (Del)] [+ Add clip] | [+ Gap] | Zoom [- 100% + Fit]
-        let can_split = !running
-            && self.timeline.locate(self.player.playhead).is_some_and(|(i, _)| {
-                let piece = &self.timeline.pieces[i];
-                self.timeline
-                    .can_split_at(self.player.playhead, &self.sources[piece.source].info.keyframes)
-            });
-        let can_delete = !running
-            && (self.selected_point.is_some()
-                || self.selected.is_some()
-                || self.sel.filter(|(a, b)| a != b).is_some()
-                || self.range.filter(|r| r.2 != r.3).is_some());
-        let joinable_sel = !running
-            && self.selected.is_some_and(|i| joinable_seams.get(i).copied().unwrap_or(false));
+        let can_split = self.timeline.locate(self.player.playhead).is_some_and(|(i, _)| {
+            let piece = &self.timeline.pieces[i];
+            self.timeline
+                .can_split_at(self.player.playhead, &self.sources[piece.source].info.keyframes)
+        });
+        let can_delete = self.selected_point.is_some()
+            || self.selected.is_some()
+            || self.sel.filter(|(a, b)| a != b).is_some()
+            || self.range.filter(|r| r.2 != r.3).is_some();
+        let joinable_sel =
+            self.selected.is_some_and(|i| joinable_seams.get(i).copied().unwrap_or(false));
         let keyframe_badge_text = self
             .selected
             .and_then(|i| self.timeline.pieces.get(i))

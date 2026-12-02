@@ -89,6 +89,8 @@ pub enum EngineEvent {
         game: Option<String>,
         /// The id of the event that made this an auto clip, if one did.
         auto: Option<String>,
+        /// Whether it replaced the previous clip ("Merge saves within" in Settings).
+        merged: bool,
     },
     /// A bookmark was added to the running recording, `at` into it.
     BookmarkAdded {

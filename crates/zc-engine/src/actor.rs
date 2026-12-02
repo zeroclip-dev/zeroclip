@@ -29,6 +29,7 @@ use zc_core::ports::{
 use zc_core::profile::{
     GameProfile, ProfileSet, WindowClamp, clamp_window, effective_ram_ceiling, exe_name,
 };
+use zc_core::save_merge::{LastSave, MergePlan, merge_plan};
 use zc_core::settings::{CaptureMode, DvrStorage, MicMode, Settings, StorageLayout};
 use zc_core::sink::{SharedSink, SinkId};
 use zc_core::watchdog::{HealthEvent, Watchdog, WatchdogAction, WatchdogConfig, WatchdogState};
@@ -201,6 +202,7 @@ impl Engine {
             feeds: Feeds::default(),
             auto_pending: None,
             markers: Vec::new(),
+            last_save: None,
         };
         let thread =
             thread::Builder::new().name("zc-engine".into()).spawn(move || actor.run(&rx))?;
@@ -389,6 +391,8 @@ struct Actor {
     /// ponytail: a capture restart that clears the DVR leaves stale entries; the window filter
     /// drops most, a per-restart clear is the upgrade.
     markers: Vec<Marker>,
+    /// The last clip the user saved, for [`merge_plan`] to extend.
+    last_save: Option<LastSave>,
 }
 
 /// How long capture stays alive after focus leaves the tracked game before tearing down the
@@ -479,9 +483,17 @@ struct WaitingRescue {
 #[derive(Debug)]
 enum Dump {
     /// A clip: the user's save, or the watchdog's flush (`Actor::flushing` tells them apart).
-    Clip { game: Option<String>, auto: Option<String>, end: Hns },
+    Clip { game: Option<String>, auto: Option<String>, end: Hns, merge: Option<Merge> },
     /// The tracked game died: its window, rescued to a `recovery-*.tmp` file.
     Rescue { game: String, exit_code: u32 },
+}
+
+/// A user save: the save moments the clip holds, and the file it replaces when it merged.
+struct Merge {
+    /// The previous clip, deleted once this one is written.
+    prev: Option<PathBuf>,
+    /// Save moments in stream time, earliest first.
+    saves: Vec<Hns>,
 }
 
 /// An auto clip waiting for the footage after its event, all in the DVR's own time. Events that
@@ -2289,7 +2301,19 @@ impl Actor {
             return false;
         };
         self.emit(EngineEvent::ClipSaving);
-        self.spawn_clip("clip".into(), self.status.buffer_window, video, None, None)
+        let end = self.recorder.video_end();
+        let oldest = end.saturating_sub(self.recorder.buffered());
+        // ponytail: a stat on the actor thread; a file deleted after this check just fails the
+        // later remove, which is ignored.
+        let prev = self.last_save.as_ref().filter(|l| l.path.exists());
+        let plan = merge_plan(prev, end, self.settings.dvr.merge_window_secs, oldest);
+        let (window, merge) = match (plan, prev) {
+            (MergePlan::Extend { from, saves }, Some(prev)) => {
+                (end - from, Merge { prev: Some(prev.path.clone()), saves })
+            }
+            _ => (self.status.buffer_window, Merge { prev: None, saves: vec![end] }),
+        };
+        self.spawn_clip("clip".into(), window, video, Some(end), None, Some(merge))
     }
 
     /// Starts the auto clip an event asks for, or joins the event to the one already waiting. The
@@ -2339,7 +2363,7 @@ impl Actor {
         }
         let end = pending.end.min(self.recorder.video_end());
         let label = auto_clip::file_label(&pending.event);
-        self.spawn_clip(label, end - pending.start, video, Some(end), Some(pending.event));
+        self.spawn_clip(label, end - pending.start, video, Some(end), Some(pending.event), None);
     }
 
     /// Starts and stops the game event sources to match the settings.
@@ -2364,6 +2388,7 @@ impl Actor {
         video: TrackInfo,
         end: Option<Hns>,
         auto: Option<String>,
+        merge: Option<Merge>,
     ) -> bool {
         let game = self.active_game_name();
         let (tracks, cfg) = self.dump_output(video, Some(window), game.as_deref());
@@ -2376,11 +2401,21 @@ impl Actor {
             Duration::ZERO
         };
         let recorder = Arc::clone(&self.recorder);
-        self.spawn_dump(Dump::Clip { game, auto, end }, move || {
+        let prev = merge.as_ref().and_then(|m| m.prev.clone());
+        self.spawn_dump(Dump::Clip { game, auto, end, merge }, move || {
             if !catch_up.is_zero() {
                 thread::sleep(catch_up);
             }
-            save_clip_file(&recorder, window, end, &cfg, &tracks, &label)
+            let written = save_clip_file(&recorder, window, end, &cfg, &tracks, &label)?;
+            // The merged clip replaces the previous one, but only once it is fully written and
+            // really on disk. On IO thread, like the write.
+            if let Some(prev) = prev
+                && std::fs::metadata(&written.0).is_ok_and(|m| m.len() > 0)
+            {
+                let _ = std::fs::remove_file(&prev);
+                let _ = std::fs::remove_file(zc_core::bookmarks::sidecar(&prev));
+            }
+            Ok(written)
         })
     }
 
@@ -2463,7 +2498,7 @@ impl Actor {
                 // The whole buffer, not the profile's window: the ring may hold more, and all of
                 // it is about to be cleared.
                 self.flushing =
-                    self.spawn_clip("recovered".into(), Hns(i64::MAX), video, None, None);
+                    self.spawn_clip("recovered".into(), Hns(i64::MAX), video, None, None, None);
                 (!self.flushing).then_some(HealthEvent::Flushed)
             }
             _ => Some(HealthEvent::Flushed),
@@ -2482,8 +2517,8 @@ impl Actor {
         let flushed = std::mem::take(&mut self.flushing);
         match dump {
             Dump::Rescue { game, exit_code } => self.on_rescue_written(game, exit_code, result),
-            Dump::Clip { game, auto, end } => {
-                self.on_dump_written(flushed, game, auto, end, result);
+            Dump::Clip { game, auto, end, merge } => {
+                self.on_dump_written(flushed, game, auto, end, merge, result);
                 // The save the user chose for a closed game is written (or failed): start fresh.
                 if self.exit_saving {
                     self.finish_exit();
@@ -2537,6 +2572,7 @@ impl Actor {
         game: Option<String>,
         auto: Option<String>,
         end: Hns,
+        merge: Option<Merge>,
         result: Result<(PathBuf, Hns), ClipError>,
     ) {
         match result {
@@ -2550,13 +2586,26 @@ impl Actor {
                         break;
                     }
                 }
+                let mut merged = false;
+                if let Some(Merge { prev, saves }) = merge {
+                    merged = prev.is_some();
+                    // A merged clip bookmarks every save it holds; a plain one needs none.
+                    for at in saves.iter().filter(|_| merged) {
+                        let marker = Marker { at: at.saturating_sub(start), kind: None };
+                        if let Err(e) = zc_core::bookmarks::add_marker(&path, &marker) {
+                            tracing::warn!(error = %e, "couldn't save a save marker");
+                            break;
+                        }
+                    }
+                    self.last_save = Some(LastSave { start, at: end, path: path.clone(), saves });
+                }
                 if flushed {
                     self.emit(EngineEvent::Warning(format!(
                         "The encoder failed and is restarting; the footage so far was saved to {}.",
                         path.display()
                     )));
                 }
-                self.emit(EngineEvent::ClipSaved { path, duration, game, auto });
+                self.emit(EngineEvent::ClipSaved { path, duration, game, auto, merged });
             }
             // An empty buffer has nothing to rescue, so the flush says nothing about it.
             Err(ClipError::NothingBuffered) if flushed => {}

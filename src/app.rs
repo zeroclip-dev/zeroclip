@@ -872,7 +872,7 @@ impl ZeroClipApp {
                     self.saving_since = Some(Instant::now());
                     self.show_toast(ToastKind::Saving, cx);
                 }
-                EngineEvent::ClipSaved { path, duration, game, auto } => {
+                EngineEvent::ClipSaved { path, duration, game, auto, merged } => {
                     self.saving_since = None;
                     self.tag_game(&path, game.as_deref());
                     if !self.finish_clip(path.clone(), cx) {
@@ -881,7 +881,11 @@ impl ZeroClipApp {
                     self.announce_clip(duration, auto.as_deref(), cx);
                     self.notify(
                         NoticeLevel::Info,
-                        format!("Saved a {duration} clip: {}", path.display()),
+                        if merged {
+                            format!("Merged into previous clip: {}", path.display())
+                        } else {
+                            format!("Saved a {duration} clip: {}", path.display())
+                        },
                     );
                 }
                 EngineEvent::BookmarkAdded { at } => {

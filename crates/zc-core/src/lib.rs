@@ -48,6 +48,7 @@ pub mod ports;
 pub mod profile;
 pub mod r6_replay;
 pub mod ring;
+pub mod save_merge;
 pub mod settings;
 pub mod sink;
 pub mod testing;
