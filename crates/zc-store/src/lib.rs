@@ -209,8 +209,8 @@ impl Store {
             return Ok(None);
         }
         let mut peaks = Vec::with_capacity(buckets);
-        for chunk in b.chunks_exact(4) {
-            let value = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        for chunk in b.as_chunks::<4>().0 {
+            let value = f32::from_le_bytes(*chunk);
             if !value.is_finite() {
                 return Ok(None);
             }
