@@ -489,6 +489,7 @@ enum Dump {
 }
 
 /// A user save: the save moments the clip holds, and the file it replaces when it merged.
+#[derive(Debug)]
 struct Merge {
     /// The previous clip, deleted once this one is written.
     prev: Option<PathBuf>,
