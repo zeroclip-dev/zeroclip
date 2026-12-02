@@ -333,7 +333,7 @@ impl AppSettings {
 }
 
 /// The editor's external tools.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EditorSettings {
     /// Full path to `ffmpeg.exe`. `None` looks next to ZeroClip, then on `PATH`. A path that
@@ -343,6 +343,22 @@ pub struct EditorSettings {
     pub finish: FinishChoice,
     /// The audio track the preview plays (0 is Master). Remembered between sessions.
     pub listen_track: u8,
+    /// Re-encode exact cuts on the GPU (NVIDIA, AMD or Intel) when one works, else the CPU.
+    pub gpu_encode: bool,
+    /// CPU encoder thread cap for exports; `0` lets the encoder choose.
+    pub encode_threads: u32,
+}
+
+impl Default for EditorSettings {
+    fn default() -> Self {
+        Self {
+            ffmpeg_path: None,
+            finish: FinishChoice::default(),
+            listen_track: 0,
+            gpu_encode: true,
+            encode_threads: 0,
+        }
+    }
 }
 
 /// Video player playback preferences, remembered across clips and restarts.
@@ -427,9 +443,9 @@ impl Default for DvrSettings {
 #[serde(rename_all = "lowercase")]
 pub enum DvrStorage {
     /// Pre-allocated, page-locked RAM.
-    #[default]
     Ram,
     /// A fixed-size ring file on disk; only a small staging area stays in RAM.
+    #[default]
     Disk,
 }
 
@@ -880,8 +896,8 @@ mod tests {
     }
 
     #[test]
-    fn dvr_storage_defaults_to_ram_and_loads_from_older_files() {
-        assert_eq!(Settings::default().dvr.storage, DvrStorage::Ram);
+    fn dvr_storage_defaults_to_disk_and_loads_from_older_files() {
+        assert_eq!(Settings::default().dvr.storage, DvrStorage::Disk);
         let older: Settings = toml::from_str(
             "[dvr]
 enabled = true
@@ -889,7 +905,7 @@ ram_ceiling_mib = 512
 ",
         )
         .unwrap();
-        assert_eq!(older.dvr.storage, DvrStorage::Ram);
+        assert_eq!(older.dvr.storage, DvrStorage::Disk);
         assert_eq!(older.dvr.ring_dir, None);
         let disk: Settings = toml::from_str(
             "[dvr]

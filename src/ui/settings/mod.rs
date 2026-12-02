@@ -2047,6 +2047,24 @@ impl Render for SettingsView {
                             "Full path to ffmpeg.exe (ffprobe.exe beside it). Leave empty to search next to ZeroClip, then PATH.",
                             f_ffmpeg,
                         ),
+                        toggle_row(
+                            "gpu-encode",
+                            "Encode on GPU",
+                            "Frame-exact cuts use your NVIDIA, AMD or Intel video encoder when one works, so the CPU stays free. Off uses the CPU (slower, slightly smaller files).",
+                            d.settings.editor.gpu_encode,
+                            true,
+                            bind!(cx, |d, v: &bool| d.settings.editor.gpu_encode = *v),
+                        ),
+                        setting_row(
+                            "CPU encode threads",
+                            "Cap on CPU threads when encoding on the CPU. 0 lets the encoder use every core.",
+                            number_stepper(
+                                "encode-threads",
+                                f64::from(d.settings.editor.encode_threads),
+                                stepper(0., 64., 1., "", !d.settings.editor.gpu_encode),
+                                bind!(cx, |d, v: &f64| d.settings.editor.encode_threads = *v as u32),
+                            ),
+                        ),
                         setting_row(
                             "ffmpeg download",
                             "ZeroClip doesn't ship ffmpeg. This fetches the pinned GPL build from its upstream publisher, beside ZeroClip.",

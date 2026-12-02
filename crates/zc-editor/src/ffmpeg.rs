@@ -936,6 +936,73 @@ fn common_args() -> Vec<OsString> {
         .collect()
 }
 
+/// The GPU encoder vendor ffmpeg can actually use here (`nvenc`, `amf` or `qsv`), once probed.
+static GPU: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
+/// CPU encoder thread cap; `0` lets the encoder choose.
+static THREADS: AtomicU32 = AtomicU32::new(0);
+
+/// Sets how exports re-encode video (only exact cuts and gaps re-encode; stream copies don't).
+/// With `gpu`, probes NVIDIA, AMD then Intel encoders in the background and uses the first that
+/// works, falling back to the CPU until then or if none does. `threads` caps CPU encoding (`0` =
+/// auto).
+pub fn set_encode(exe: Option<&Path>, gpu: bool, threads: u32) {
+    THREADS.store(threads, Ordering::Relaxed);
+    if let Ok(mut g) = GPU.lock() {
+        *g = None;
+    }
+    let Some(exe) = exe.filter(|_| gpu).map(Path::to_path_buf) else { return };
+    std::thread::spawn(move || {
+        let found = ["nvenc", "amf", "qsv"].into_iter().find(|v| {
+            let mut args = common_args();
+            args.extend(
+                ["-f", "lavfi", "-i", "color=c=black:s=256x256:r=30:d=0.2", "-c:v"]
+                    .map(OsString::from),
+            );
+            args.push(format!("h264_{v}").into());
+            args.extend(["-f", "null", "-"].map(OsString::from));
+            run(&exe, &args).is_ok()
+        });
+        if let Ok(mut g) = GPU.lock() {
+            *g = found;
+        }
+    });
+}
+
+/// Video encoder arguments for `codec`: the probed GPU encoder if any, else libx264/libx265.
+/// `None` for AV1, which can't be encoded here.
+fn video_encode_args(codec: Codec) -> Option<Vec<OsString>> {
+    let hevc = match codec {
+        Codec::Hevc => true,
+        Codec::H264 => false,
+        Codec::Av1 => return None,
+    };
+    let gpu = GPU.lock().ok().and_then(|g| *g);
+    let (name, quality): (String, &[&str]) = match gpu {
+        Some(v) => (
+            format!("{}_{v}", if hevc { "hevc" } else { "h264" }),
+            match v {
+                "nvenc" => &["-rc", "vbr", "-cq", "16", "-b:v", "0", "-preset", "p4"],
+                "amf" => &["-rc", "cqp", "-qp_i", "16", "-qp_p", "16", "-quality", "quality"],
+                _ => &["-global_quality", "16", "-preset", "veryfast"],
+            },
+        ),
+        None => (
+            (if hevc { "libx265" } else { "libx264" }).into(),
+            &["-crf", "16", "-preset", "veryfast"],
+        ),
+    };
+    let mut a = vec!["-c:v".to_owned(), name];
+    a.extend(quality.iter().map(|s| (*s).to_owned()));
+    let threads = THREADS.load(Ordering::Relaxed);
+    if gpu.is_none() && threads > 0 {
+        a.extend(["-threads".to_owned(), threads.to_string()]);
+    }
+    if hevc {
+        a.extend(["-tag:v".to_owned(), "hvc1".to_owned()]);
+    }
+    Some(a.into_iter().map(OsString::from).collect())
+}
+
 fn os(path: &Path) -> OsString {
     input_arg(path)
 }
@@ -1019,14 +1086,8 @@ pub fn trim_exact_args(
     if end <= start {
         return Err(FfmpegError::Failed { stderr: "empty selection".into() });
     }
-    let video: &[&str] = match codec {
-        Codec::Hevc => &["-c:v", "libx265", "-crf", "16", "-preset", "veryfast", "-tag:v", "hvc1"],
-        Codec::H264 => &["-c:v", "libx264", "-crf", "16", "-preset", "veryfast"],
-        Codec::Av1 => {
-            return Err(FfmpegError::Failed {
-                stderr: "AV1 clips can only be cut on a keyframe".into(),
-            });
-        }
+    let Some(video) = video_encode_args(codec) else {
+        return Err(FfmpegError::Failed { stderr: "AV1 clips can only be cut on a keyframe".into() });
     };
     let mut args = common_args();
     args.push("-ss".into());
@@ -1080,14 +1141,8 @@ pub fn gap_args(spec: &GapSpec, output: &Path) -> Result<Vec<OsString>, FfmpegEr
     if spec.duration <= Hns::ZERO || spec.size.0 == 0 || spec.size.1 == 0 {
         return Err(FfmpegError::Failed { stderr: "empty gap".into() });
     }
-    let video: &[&str] = match spec.codec {
-        Codec::Hevc => &["-c:v", "libx265", "-crf", "16", "-preset", "veryfast", "-tag:v", "hvc1"],
-        Codec::H264 => &["-c:v", "libx264", "-crf", "16", "-preset", "veryfast"],
-        Codec::Av1 => {
-            return Err(FfmpegError::Failed {
-                stderr: "a gap can't be made beside an AV1 clip".into(),
-            });
-        }
+    let Some(video) = video_encode_args(spec.codec) else {
+        return Err(FfmpegError::Failed { stderr: "a gap can't be made beside an AV1 clip".into() });
     };
     let secs = ffmpeg_time(spec.duration);
     let (fps_num, fps_den) = if spec.fps.0 == 0 || spec.fps.1 == 0 { (30, 1) } else { spec.fps };

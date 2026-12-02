@@ -253,6 +253,7 @@ impl ZeroClipApp {
         })
         .detach();
 
+        apply_encode(&settings);
         // No ffmpeg anywhere and none configured: ask the user to download it (ZeroClip does not
         // ship ffmpeg, it is GPL). Nothing is fetched until they press Download in Settings.
         if settings.editor.ffmpeg_path.is_none() && zc_editor::ffmpeg::Ffmpeg::locate(None).is_err()
@@ -557,6 +558,7 @@ impl ZeroClipApp {
                 format!("Couldn't change start with Windows: {error:#}"),
             );
         }
+        apply_encode(&settings);
         self.draft = ui::settings::Draft::from_settings(&settings);
         self.settings = settings.clone();
         self.clips.invalidate(); // the output folder may have changed
@@ -1170,4 +1172,14 @@ mod tests {
         assert!(scan.notices.iter().any(|n| n.text.contains("d4.mp4.partial")));
         assert_eq!(scan.rescues, vec![sub.join("recovery-2.mp4.tmp")]);
     }
+}
+
+/// Tells the editor's ffmpeg wrapper whether to encode on the GPU and how many CPU threads to use.
+fn apply_encode(s: &Settings) {
+    let exe = zc_editor::ffmpeg::Ffmpeg::locate(s.editor.ffmpeg_path.as_deref()).ok();
+    zc_editor::ffmpeg::set_encode(
+        exe.as_ref().map(|f| f.exe.as_path()),
+        s.editor.gpu_encode,
+        s.editor.encode_threads,
+    );
 }
