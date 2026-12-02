@@ -81,7 +81,7 @@ impl Cs2Tracker {
     /// The events one payload caused. `token` is the secret in our config file.
     pub(crate) fn on_payload(&mut self, body: &str, token: &str) -> Vec<&'static str> {
         let Ok(v) = serde_json::from_str::<Value>(body) else { return Vec::new() };
-        if v["auth"]["token"].as_str().is_some_and(|t| t != token) {
+        if !token.is_empty() && v["auth"]["token"].as_str() != Some(token) {
             return Vec::new();
         }
         let (Some(me), Some(who)) =
@@ -340,7 +340,7 @@ fn wt_get(path: &str) -> io::Result<String> {
         "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{WT_PORT}\r\nConnection: close\r\n\r\n"
     )?;
     let mut out = Vec::new();
-    stream.read_to_end(&mut out)?;
+    stream.take(MAX_BODY as u64).read_to_end(&mut out)?;
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
@@ -459,6 +459,18 @@ fn rec_files(root: &Path) -> Vec<(PathBuf, u64)> {
     out
 }
 
+/// Sleeps for `duration` in 50 ms slices, returning `true` early if `stop` is raised.
+fn sleep_stop(stop: &AtomicBool, duration: Duration) -> bool {
+    let steps = (duration.as_millis() / 50).max(1);
+    for _ in 0..steps {
+        if stop.load(Ordering::Relaxed) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    stop.load(Ordering::Relaxed)
+}
+
 /// Reads one finished round and hands its kills to the engine.
 fn siege_round(path: &Path, key: &Key, sink: &Sink, stop: &AtomicBool) {
     let parsed = std::fs::read(path)
@@ -475,13 +487,8 @@ fn siege_round(path: &Path, key: &Key, sink: &Sink, stop: &AtomicBool) {
     let events = siege_events(&r6_replay::local_kills(&round), key.join.max(10));
     let mut prev = None::<u32>;
     for (at, id) in events {
-        if prev.is_some_and(|p| at - p > key.join) {
-            // ponytail: a fixed pause, not a wait for the engine's answer. The engine drops a
-            // clip that arrives while another is still waiting or being written.
-            thread::sleep(SIEGE_GAP);
-            if stop.load(Ordering::Relaxed) {
-                return;
-            }
+        if prev.is_some_and(|p| at - p > key.join) && sleep_stop(stop, SIEGE_GAP) {
+            return;
         }
         prev = Some(at);
         let now = SystemTime::now()
@@ -519,11 +526,8 @@ fn siege_poll(stop: &AtomicBool, key: &Key, sink: &Sink) {
         }
         first = false;
         // Short sleeps, so a stop is noticed quickly.
-        for _ in 0..(SIEGE_POLL.as_millis() / 50) {
-            if stop.load(Ordering::Relaxed) {
-                return;
-            }
-            thread::sleep(Duration::from_millis(50));
+        if sleep_stop(stop, SIEGE_POLL) {
+            return;
         }
     }
 }
@@ -553,7 +557,7 @@ impl Key {
     /// the tracked game isn't it (`game_path` is the tracked game's exe path, if it has one).
     fn for_game(s: &Settings, game: AutoGame, game_path: Option<&str>) -> Option<Self> {
         let a = &s.auto_clips;
-        let profile = s.profiles.find(game.exe())?;
+        let profile = game.exes().iter().find_map(|exe| s.profiles.find(exe))?;
         let events = profile.auto_clips.active_events(game);
         if !a.enabled || !profile.auto_clips.enabled || !s.dvr.enabled || events.is_empty() {
             return None;
@@ -665,11 +669,8 @@ fn wt_poll(stop: &AtomicBool, key: &Key, sink: &Sink) {
             }
         }
         // Short sleeps, so a stop is noticed quickly.
-        for _ in 0..(WT_POLL.as_millis() / 50) {
-            if stop.load(Ordering::Relaxed) {
-                return;
-            }
-            thread::sleep(Duration::from_millis(50));
+        if sleep_stop(stop, WT_POLL) {
+            return;
         }
     }
 }
@@ -783,15 +784,20 @@ mod tests {
     }
 
     #[test]
-    fn cs2_checks_the_token_only_when_the_payload_has_one() {
-        let with = |tok: &str| {
-            cs2("1", "1", "a", 0, 0, 0, "")
-                .replace(r#"{"provider""#, &format!(r#"{{"auth":{{"token":"{tok}"}},"provider""#))
-        };
+    fn cs2_rejects_missing_null_non_string_and_wrong_tokens() {
+        let base = cs2("1", "1", "a", 0, 0, 0, "");
+        let with =
+            |auth: &str| base.replace(r#"{"provider""#, &format!(r#"{{"auth":{auth},"provider""#));
         let mut t = Cs2Tracker::default();
-        assert!(t.on_payload(&with("nope"), "secret").is_empty());
+        assert!(t.on_payload(&base, "secret").is_empty());
+        assert!(t.prev.is_none(), "missing auth object must be rejected");
+        assert!(t.on_payload(&with(r#"{"token":null}"#), "secret").is_empty());
+        assert!(t.prev.is_none(), "null token must be rejected");
+        assert!(t.on_payload(&with(r#"{"token":12345}"#), "secret").is_empty());
+        assert!(t.prev.is_none(), "non-string token must be rejected");
+        assert!(t.on_payload(&with(r#"{"token":"nope"}"#), "secret").is_empty());
         assert!(t.prev.is_none(), "a wrong token changes nothing");
-        t.on_payload(&with("secret"), "secret");
+        t.on_payload(&with(r#"{"token":"secret"}"#), "secret");
         assert!(t.prev.is_some());
         t.on_payload("not json", "secret");
         assert!(t.prev.is_some());
@@ -914,5 +920,17 @@ mod tests {
         assert!(Key::for_game(&s, AutoGame::Cs2, None).is_none(), "master switch is off");
         s.auto_clips.enabled = true;
         assert!(Key::for_game(&s, AutoGame::WarThunder, None).is_none(), "no aces.exe profile");
+
+        // Siege profiles keyed by RainbowSix_Vulkan.exe or RainbowSix_BE.exe are found too.
+        s.profiles.games.retain(|g| !g.exe.eq_ignore_ascii_case("RainbowSix.exe"));
+        let mut vulkan = zc_core::profile::GameProfile {
+            exe: "RainbowSix_Vulkan.exe".into(),
+            ..Default::default()
+        };
+        vulkan.auto_clips.enabled = true;
+        s.profiles.upsert(vulkan);
+        let siege =
+            Key::for_game(&s, AutoGame::Siege, Some(r"D:\Games\Siege\RainbowSix_Vulkan.exe"));
+        assert!(siege.is_some(), "Siege Vulkan profile must match AutoGame::Siege");
     }
 }

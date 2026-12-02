@@ -51,10 +51,11 @@ impl CompressorParams {
     /// every `ratio` dB of input yields 1 dB of output.
     #[must_use]
     pub fn output_level_db(&self, input_db: f32) -> f32 {
+        let ratio = if self.ratio.is_finite() { self.ratio.max(1.0) } else { 1.0 };
         if input_db <= self.threshold_db {
             input_db + self.makeup_db
         } else {
-            self.threshold_db + (input_db - self.threshold_db) / self.ratio + self.makeup_db
+            self.threshold_db + (input_db - self.threshold_db) / ratio + self.makeup_db
         }
     }
 }
@@ -74,7 +75,8 @@ pub struct Compressor {
 impl Compressor {
     /// A compressor with `params`.
     #[must_use]
-    pub fn new(params: CompressorParams) -> Self {
+    pub fn new(mut params: CompressorParams) -> Self {
+        params.ratio = if params.ratio.is_finite() { params.ratio.max(1.0) } else { 1.0 };
         let coeff = |ms: f32| (-1.0 / (ms * 0.001 * params.sample_rate as f32)).exp();
         Self {
             params,
@@ -95,7 +97,14 @@ impl Compressor {
     pub fn process(&mut self, samples: &mut [f32]) {
         let p = self.params;
         for frame in samples.chunks_exact_mut(usize::from(p.channels.max(1))) {
-            let peak = frame.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+            let mut peak = 0.0f32;
+            for s in frame.iter_mut() {
+                if !s.is_finite() {
+                    *s = 0.0;
+                } else {
+                    peak = peak.max(s.abs());
+                }
+            }
             let target = if peak <= 1e-9 {
                 0.0
             } else {
@@ -164,5 +173,19 @@ mod tests {
     #[test]
     fn compressor_adds_no_latency() {
         assert_eq!(Compressor::new(CompressorParams::default()).latency(), Hns::ZERO);
+    }
+
+    #[test]
+    fn compressor_guards_non_finite_samples_and_clamps_ratio() {
+        let mut c = Compressor::new(CompressorParams { ratio: 0.0, ..Default::default() });
+        assert_eq!(c.params().ratio, 1.0);
+        let mut samples = vec![f32::NAN, 0.5, f32::INFINITY, f32::NEG_INFINITY, 0.25, 0.25];
+        c.process(&mut samples);
+        assert!(samples.iter().all(|s| s.is_finite()), "non-finite sample leaked: {samples:?}");
+        assert_eq!(samples[0], 0.0);
+        assert_eq!(samples[2], 0.0);
+        assert_eq!(samples[3], 0.0);
+        // Subsequent valid audio still processes cleanly (envelope was not poisoned).
+        assert!(samples[4] > 0.0 && samples[5] > 0.0);
     }
 }

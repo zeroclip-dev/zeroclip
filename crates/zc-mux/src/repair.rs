@@ -188,14 +188,26 @@ pub fn repair_partial(partial: &Path) -> io::Result<Repaired> {
             file.set_len(kept_bytes)?;
             file.sync_all()?;
         }
-        // A file that stops on a fragment boundary, which is the usual crash, has no index yet.
-        if whole.index_end.is_none() {
-            append_index(&mut file, whole.fragments_end);
-        }
-        // The length goes in the file's mehd, so Media Foundation reports it. A failure only costs
-        // that, since the file still plays.
-        if let Err(error) = set_duration_in(&mut file, whole.fragments_end) {
-            warn!(%error, "could not set the length of a repaired recording");
+        // Walk the fragments once for both the missing mfra index and the mehd duration.
+        match walk_fragments(&mut file, whole.fragments_end) {
+            Ok(walk) => {
+                // A file that stops on a fragment boundary, which is the usual crash, has no index yet.
+                if whole.index_end.is_none() {
+                    append_index_from_walk(&mut file, whole.fragments_end, &walk);
+                }
+                // The length goes in the file's mehd, so Media Foundation reports it. A failure
+                // only costs that, since the file still plays.
+                if let Err(error) = write_duration_in(&mut file, whole.fragments_end, walk.duration)
+                {
+                    warn!(%error, "could not set the length of a repaired recording");
+                }
+            }
+            Err(error) => {
+                if whole.index_end.is_none() {
+                    warn!(%error, "could not index a repaired recording; it will report no duration");
+                }
+                warn!(%error, "could not set the length of a repaired recording");
+            }
         }
         (kept_bytes, file_len)
     };
@@ -204,11 +216,13 @@ pub fn repair_partial(partial: &Path) -> io::Result<Repaired> {
     Ok(Repaired::Truncated { path, kept_bytes, dropped_bytes: file_len.saturating_sub(kept_bytes) })
 }
 
-/// Writes an `mfra` index after the fragments that end at `end`, so that Media Foundation reports
-/// a duration. The index is best effort: if it cannot be built or written, the file keeps its
-/// fragments without one, which still plays in VLC, and the reason is logged.
-fn append_index(file: &mut File, end: u64) {
-    let written = index_trailer(file, end).and_then(|trailer| {
+/// Writes an `mfra` index built from `walk` after the fragments that end at `end`, so that Media
+/// Foundation reports a duration. The index is best effort: if it cannot be built or written, the
+/// file keeps its fragments without one, which still plays in VLC, and the reason is logged.
+fn append_index_from_walk(file: &mut File, end: u64, walk: &Walk) {
+    let indexes: Vec<(u32, &[RandomAccessEntry])> =
+        walk.tracks.iter().map(|(&track_id, entries)| (track_id, entries.as_slice())).collect();
+    let written = mfra(&indexes).and_then(|trailer| {
         file.seek(SeekFrom::Start(end))?;
         file.write_all(&trailer)?;
         file.sync_all()
@@ -260,14 +274,6 @@ fn walk_fragments<R: Read + Seek>(r: &mut R, end: u64) -> io::Result<Walk> {
     Ok(Walk { tracks, duration })
 }
 
-/// Builds the `mfra` index of the fragments that end at `end`. See [`walk_fragments`].
-fn index_trailer<R: Read + Seek>(r: &mut R, end: u64) -> io::Result<Vec<u8>> {
-    let walk = walk_fragments(r, end)?;
-    let indexes: Vec<(u32, &[RandomAccessEntry])> =
-        walk.tracks.iter().map(|(&track_id, entries)| (track_id, entries.as_slice())).collect();
-    mfra(&indexes)
-}
-
 /// Sets the length of the fragmented file at `path` in its `mehd`, so that Media Foundation
 /// reports the whole length, not the start of its last fragment (ISO/IEC 14496-12 §8.8.2). The
 /// length is where the latest sample of any track ends. A file with no `mehd` is left as it is.
@@ -279,18 +285,18 @@ pub fn set_fragment_duration(path: &Path) -> io::Result<()> {
     let Some(whole) = whole_parts(&mut file)? else {
         return Ok(());
     };
-    set_duration_in(&mut file, whole.fragments_end)
+    let walk = walk_fragments(&mut file, whole.fragments_end)?;
+    write_duration_in(&mut file, whole.fragments_end, walk.duration)
 }
 
-/// Writes the length of the fragments that end at `end` into the file's `mehd`, if it has one,
-/// and syncs the file.
-fn set_duration_in(file: &mut File, end: u64) -> io::Result<()> {
+/// Writes `duration` into the file's `mehd` (inside the init segment before `end`), if it has
+/// one, and syncs the file.
+fn write_duration_in(file: &mut File, end: u64, duration: u64) -> io::Result<()> {
     let Some(at) = mehd_duration_offset(file, end)? else {
         return Ok(());
     };
-    let walk = walk_fragments(file, end)?;
     file.seek(SeekFrom::Start(at))?;
-    file.write_all(&walk.duration.to_be_bytes())?;
+    file.write_all(&duration.to_be_bytes())?;
     file.sync_all()
 }
 

@@ -281,7 +281,7 @@ impl DiskRing {
                 return Ok(());
             }
             if len > index.capacity {
-                return Err(io::Error::other("a GOP is larger than the ring file"));
+                return Err(io::Error::other(GopTooLarge { bytes: len, capacity: index.capacity }));
             }
             let at = if index.write_at + len > index.capacity { 0 } else { index.write_at };
             // Evict before writing, so a reader that finds its record still here knows no write
@@ -307,6 +307,18 @@ impl DiskRing {
         }
         Ok(())
     }
+}
+
+/// A single GOP is larger than the entire ring file and can never fit.
+#[derive(Debug, thiserror::Error)]
+#[error("a {bytes}-byte GOP is larger than the {capacity}-byte ring file")]
+struct GopTooLarge {
+    bytes: u64,
+    capacity: u64,
+}
+
+fn is_gop_too_large(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<GopTooLarge>())
 }
 
 /// A record was overwritten after packets of the clip were already written, so the clip would
@@ -393,6 +405,9 @@ impl DiskClip {
         {
             // The persister fell behind and staging evicted a GOP it hadn't written.
             tracing::warn!(gap = ?(first.meta.pts - ring_end), "DVR clip jumps in time between the ring and staging");
+        }
+        if self.staged.packets.is_empty() && !written && !self.plan.records.is_empty() {
+            return Err(io::Error::other(Lapped));
         }
         for packet in &self.staged.packets {
             span.add(packet.meta);
@@ -537,9 +552,19 @@ impl PersistState {
             let Some(gop) = recorder.next_gop(after, PERSIST_LAG) else { return Ok(written) };
             match gop {
                 GopCopy::Ready { clip, end, epoch } => {
-                    ring.append(epoch, &clip, &mut self.scratch, pacer)?;
-                    self.done = Some((end, epoch));
-                    written += 1;
+                    match ring.append(epoch, &clip, &mut self.scratch, pacer) {
+                        Ok(()) => {
+                            self.done = Some((end, epoch));
+                            written += 1;
+                        }
+                        Err(error) if is_gop_too_large(&error) => {
+                            // An oversized GOP can never fit; skip it rather than retrying it
+                            // every poll forever.
+                            self.skip_lost(ring, end, epoch);
+                            return Err(error);
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
                 // The staging area was lapped or cleared under the copy. Skip the GOP.
                 GopCopy::Lost { end, epoch } => self.skip_lost(ring, end, epoch),
@@ -885,5 +910,61 @@ mod tests {
         })
         .unwrap();
         assert_intact(&DvrClip { packets });
+    }
+
+    #[test]
+    fn snapshot_until_before_oldest_staged_reads_from_disk_ring_only() {
+        let scratch = Scratch::new("until-disk-only");
+        let mut pair = Pair::new(&scratch, 8_000_000);
+        // 30 s into 400 KB staging (~6 s): oldest staged is around 24 s, while disk holds 0..24 s.
+        pair.feed(30);
+        let end = Hns::from_secs(12);
+        let window = Hns::from_secs(5);
+        let disk_clip = pair.disk.snapshot_until(window, end).unwrap();
+        let ram_clip = pair.ram.snapshot_until(window, end).unwrap();
+        assert_intact(&disk_clip);
+        assert_eq!(disk_clip, ram_clip);
+
+        // Also test cutting mid-GOP strictly before staging.
+        let mid_end = Hns::from_millis(10_500);
+        let disk_mid = pair.disk.snapshot_until(Hns::from_secs(3), mid_end).unwrap();
+        let ram_mid = pair.ram.snapshot_until(Hns::from_secs(3), mid_end).unwrap();
+        assert_intact(&disk_mid);
+        assert_eq!(disk_mid, ram_mid);
+
+        // `until` before the very first disk record still returns Empty.
+        assert_eq!(pair.disk.snapshot_until(Hns::from_secs(5), Hns::ZERO), Err(DvrError::Empty));
+    }
+
+    #[test]
+    fn oversized_gop_is_skipped_instead_of_spinning_forever() {
+        let scratch = Scratch::new("oversized-gop");
+        // Ring holds 150 KB (~1.3 normal 108 KB GOPs), while staging holds 500 KB.
+        let staging = DvrConfig { video_bytes: 500_000, audio_bytes: 200_000 };
+        let mut pair = Pair::with_staging(&scratch, 150_000, staging);
+        // Second 0: normal (~108 KB). Second 1: huge (~240 KB, > 150 KB ring). Seconds 2..5: normal.
+        pair.feed(1);
+        pair.stream = pair.stream.clone().frame_bytes(3_500);
+        for p in pair.stream.take_secs(1) {
+            pair.disk.push(p.view());
+        }
+        pair.stream = pair.stream.clone().frame_bytes(1_000);
+        for _ in 0..3 {
+            for p in pair.stream.take_secs(1) {
+                pair.disk.push(p.view());
+            }
+        }
+        // First step hits the oversized GOP and skips it (returns GopTooLarge once).
+        let err = pair
+            .state
+            .step(&pair.disk, &pair.ring, WritePacer::unlimited())
+            .expect_err("oversized GOP fails once");
+        assert!(is_gop_too_large(&err), "{err}");
+        // Next step advances past the skipped GOP and persists the normal GOPs that follow.
+        let written = pair
+            .state
+            .step(&pair.disk, &pair.ring, WritePacer::unlimited())
+            .expect("subsequent GOPs succeed without spinning");
+        assert!(written >= 1, "wrote normal GOPs after skipping oversized one");
     }
 }

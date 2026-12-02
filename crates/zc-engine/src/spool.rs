@@ -70,20 +70,22 @@ impl PacketWriter for SpoolWriter {
     // Never allocates, never blocks on I/O, and holds the lock only for one copy.
     fn write(&mut self, packet: PacketRef<'_>) -> Result<(), SinkError> {
         let mut state = self.spool.lock();
+        let mut keyframe_resume = false;
         if state.skip_until_keyframe {
             if packet.meta.track != TrackId::Video || !packet.meta.keyframe {
                 return Ok(());
             }
             state.skip_until_keyframe = false;
-            if self.origin.load(Ordering::Relaxed) == i64::MIN {
-                self.origin.store(packet.meta.pts.ticks(), Ordering::Relaxed);
-            }
+            keyframe_resume = true;
         }
         if !state.ring.push(packet) {
             // Only the first dropped packet is reported. The rest up to the next keyframe
             // are dropped silently, so one overflow is one error.
             state.skip_until_keyframe = true;
             return Err(SinkError::Full);
+        }
+        if keyframe_resume && self.origin.load(Ordering::Relaxed) == i64::MIN {
+            self.origin.store(packet.meta.pts.ticks(), Ordering::Relaxed);
         }
         drop(state);
         self.spool.ready.notify_one();
@@ -179,7 +181,7 @@ pub fn drain(
             "a recording is written to a .partial file",
         ));
     }
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(256 << 10);
     let mut first_video: Option<Hns> = None;
     let mut last_video_end = Hns::ZERO;
     while let Some(meta) = reader.next(&mut buf) {
@@ -261,7 +263,7 @@ mod tests {
 
     /// Pops one packet without blocking, as the IO thread would, and returns its frame number.
     fn pop_frame(reader: &SpoolReader) -> Option<u32> {
-        let mut buf = Vec::new();
+        let mut buf = Vec::with_capacity(256 << 10);
         reader.spool.lock().ring.pop_front_into(&mut buf)?;
         Some(SyntheticStream::sequence_number(&buf))
     }
@@ -319,7 +321,7 @@ mod tests {
         assert!(rejected > 0, "the spool must overflow for this test to mean anything");
 
         drop(writer);
-        let mut buf = Vec::new();
+        let mut buf = Vec::with_capacity(256 << 10);
         while reader.next(&mut buf).is_some() {
             recorded.push(SyntheticStream::sequence_number(&buf));
         }
@@ -393,5 +395,37 @@ mod tests {
         assert_eq!(path, dir.join("clip.mp4"));
         assert!(!partial.exists(), "renamed over the placeholder");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn origin_is_not_latched_when_first_keyframe_push_fails() {
+        let (mut writer, _reader) = spool_with_capacity(2 << 10);
+        let too_big = zc_core::media::Packet {
+            meta: PacketMeta {
+                track: TrackId::Video,
+                pts: Hns::from_secs(10),
+                duration: Hns::from_millis(16),
+                keyframe: true,
+            },
+            data: vec![0xAB; 4 << 10],
+        };
+        assert!(matches!(writer.write(too_big.view()), Err(SinkError::Full)));
+        assert_eq!(
+            writer.origin().load(Ordering::Relaxed),
+            i64::MIN,
+            "rejected keyframe must not latch origin"
+        );
+
+        let fits = zc_core::media::Packet {
+            meta: PacketMeta {
+                track: TrackId::Video,
+                pts: Hns::from_secs(20),
+                duration: Hns::from_millis(16),
+                keyframe: true,
+            },
+            data: vec![0xAB; 512],
+        };
+        writer.write(fits.view()).unwrap();
+        assert_eq!(writer.origin().load(Ordering::Relaxed), Hns::from_secs(20).ticks());
     }
 }

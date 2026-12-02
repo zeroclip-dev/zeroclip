@@ -7,10 +7,13 @@
 use serde::{Deserialize, Serialize};
 
 use crate::auto_clip::AutoClips;
+use crate::dvr::DvrConfig;
+use crate::media::TrackId;
 use crate::time::Hns;
 
 /// Settings applied while a particular game has focus.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GameProfile {
     /// Executable file name, e.g. `cs2.exe`. Matched case-insensitively.
     pub exe: String,
@@ -23,6 +26,17 @@ pub struct GameProfile {
     pub auto_clips: AutoClips,
 }
 
+impl Default for GameProfile {
+    fn default() -> Self {
+        Self {
+            exe: String::new(),
+            buffer_secs: 60,
+            session_recording: false,
+            auto_clips: AutoClips::default(),
+        }
+    }
+}
+
 impl GameProfile {
     /// The DVR window as [`Hns`].
     #[must_use]
@@ -33,6 +47,7 @@ impl GameProfile {
 
 /// All profiles, plus the fallback used for unknown executables.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ProfileSet {
     /// Used when no profile matches.
     pub default: GameProfile,
@@ -138,6 +153,37 @@ pub fn clamp_window(
     let ticks_per_sec = u128::from(Hns::PER_SECOND.unsigned_abs());
     let max_ticks =
         u128::from(ram_ceiling_bytes) * 8 * ticks_per_sec / u128::from(max_video_bitrate_bps);
+    let max = Hns(i64::try_from(max_ticks).unwrap_or(i64::MAX));
+    if requested > max {
+        WindowClamp { window: max, clamped: true }
+    } else {
+        WindowClamp { window: requested, clamped: false }
+    }
+}
+
+/// Limits a requested DVR window so the video ring plus `audio_tracks` active audio rings,
+/// including [`DvrConfig::HEADROOM`] and one `keyframe_interval`, fit under `ram_ceiling_bytes`.
+#[must_use]
+pub fn clamp_window_with_overhead(
+    requested: Hns,
+    keyframe_interval: Hns,
+    max_video_bitrate_bps: u64,
+    audio_bitrate_bps: u64,
+    audio_tracks: usize,
+    ram_ceiling_bytes: u64,
+) -> WindowClamp {
+    let slots = audio_tracks.min(TrackId::COUNT - 1) as u64;
+    let total_bps = max_video_bitrate_bps.saturating_add(audio_bitrate_bps.saturating_mul(slots));
+    if total_bps == 0 {
+        return WindowClamp { window: requested, clamped: false };
+    }
+    let ticks_per_sec = u128::from(Hns::PER_SECOND.unsigned_abs());
+    let max_total_ticks = u128::from(ram_ceiling_bytes) * 8 * ticks_per_sec / u128::from(total_bps);
+    let headroom = u128::try_from(
+        keyframe_interval.ticks().max(0).saturating_add(DvrConfig::HEADROOM.ticks()),
+    )
+    .unwrap_or(0);
+    let max_ticks = max_total_ticks.saturating_sub(headroom);
     let max = Hns(i64::try_from(max_ticks).unwrap_or(i64::MAX));
     if requested > max {
         WindowClamp { window: max, clamped: true }
@@ -290,5 +336,32 @@ mod tests {
         // 100 MiB of RAM: 5% is 5 MiB, so the floor applies.
         let c = effective_ram_ceiling(1_024, Some(100));
         assert_eq!(c, RamCeiling { mib: 64, from_system_ram: true });
+    }
+
+    #[test]
+    fn clamp_window_with_overhead_keeps_total_ring_bytes_within_ceiling() {
+        let ceiling = 64u64 << 20;
+        let gop = Hns::from_secs(2);
+        let c =
+            clamp_window_with_overhead(Hns::from_secs(300), gop, 20_000_000, 192_000, 3, ceiling);
+        assert!(c.clamped);
+        let cfg = DvrConfig::for_window_gop(c.window, gop, 20_000_000, 192_000);
+        let total = (cfg.video_bytes as u64) + 3 * (cfg.audio_bytes as u64);
+        assert!(total <= ceiling, "total {total} exceeded ceiling {ceiling}");
+        assert!(
+            c.window < clamp_window(Hns::from_secs(300), 20_000_000, ceiling).window,
+            "headroom and audio reduce the clamped window"
+        );
+    }
+
+    #[test]
+    fn partial_game_profile_and_profile_set_deserialize_with_defaults() {
+        let partial_profile: GameProfile = toml::from_str("exe = \"hl2.exe\"\n").unwrap();
+        assert_eq!(partial_profile.exe, "hl2.exe");
+        assert_eq!(partial_profile.buffer_secs, 60);
+        assert!(!partial_profile.session_recording);
+
+        let partial_set: ProfileSet = toml::from_str("").unwrap();
+        assert_eq!(partial_set, ProfileSet::default());
     }
 }

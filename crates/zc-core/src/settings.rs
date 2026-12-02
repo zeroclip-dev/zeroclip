@@ -76,7 +76,7 @@ impl Default for UpdateSettings {
 
 /// Auto clips: how long they are, how close events join, and what happens when one saves. Which
 /// games and events save one is set per game in [`ProfileSet`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AutoClipSettings {
     /// Master switch for every game.
@@ -93,6 +93,21 @@ pub struct AutoClipSettings {
     pub sound: bool,
     /// The secret ZeroClip writes into CS2's config file, so only CS2 can feed it events.
     pub cs2_token: String,
+}
+
+impl std::fmt::Debug for AutoClipSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let token = if self.cs2_token.is_empty() { "" } else { "[redacted]" };
+        f.debug_struct("AutoClipSettings")
+            .field("enabled", &self.enabled)
+            .field("before_secs", &self.before_secs)
+            .field("after_secs", &self.after_secs)
+            .field("join_secs", &self.join_secs)
+            .field("toast", &self.toast)
+            .field("sound", &self.sound)
+            .field("cs2_token", &token)
+            .finish()
+    }
 }
 
 impl AutoClipSettings {
@@ -183,6 +198,10 @@ impl Settings {
         video.keyframe_interval_ms = video.keyframe_interval_ms.clamp(500, 4_000);
         self.dvr.ram_ceiling_mib = self.dvr.ram_ceiling_mib.max(64);
         self.storage.write_chunk_mib = self.storage.write_chunk_mib.clamp(1, 64);
+        self.storage.hdd_write_mb_per_sec = self.storage.hdd_write_mb_per_sec.clamp(1, 10_000);
+        self.player.volume = self.player.volume.min(100);
+        self.editor_volume.volume = self.editor_volume.volume.min(100);
+        self.audio.app_tracks.truncate(MAX_APP_TRACKS);
         for gain in [&mut self.audio.mix_gain_db.game, &mut self.audio.mix_gain_db.mic] {
             // `clamp` passes NaN through, so catch it first.
             *gain = if gain.is_nan() {
@@ -213,6 +232,9 @@ impl Settings {
             problems
                 .push(format!("Frame rate must be between 1 and 240 fps (it is {}).", video.fps));
         }
+        if video.min_bitrate_kbps == 0 || video.max_bitrate_kbps == 0 {
+            problems.push("The video bitrate must be greater than zero.".to_owned());
+        }
         if video.min_bitrate_kbps > video.max_bitrate_kbps {
             problems.push("The minimum bitrate is above the maximum.".to_owned());
         }
@@ -224,6 +246,9 @@ impl Settings {
         }
         if !(1..=64).contains(&self.storage.write_chunk_mib) {
             problems.push("The write chunk size must be between 1 and 64 MiB.".to_owned());
+        }
+        if self.storage.pace_hdd_writes && self.storage.hdd_write_mb_per_sec == 0 {
+            problems.push("The hard disk write limit must be at least 1 MB/s.".to_owned());
         }
         if !AAC_BITRATES_KBPS.contains(&self.audio.bitrate_kbps) {
             problems.push("The audio bitrate must be 96, 128, 160 or 192 kbps.".to_owned());
@@ -614,6 +639,7 @@ pub const MAX_APP_TRACKS: usize = MAX_AUDIO_TRACKS as usize - 3;
 /// One app whose audio is recorded as its own track. The app is found by its
 /// executable name; a tree of processes counts as one app.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppTrack {
     /// Name shown in the UI and written as the track's title. Unique, case-insensitively.
     pub label: String,
@@ -621,6 +647,12 @@ pub struct AppTrack {
     pub exe: String,
     /// Whether the track is recorded at all.
     pub enabled: bool,
+}
+
+impl Default for AppTrack {
+    fn default() -> Self {
+        Self { label: String::new(), exe: String::new(), enabled: true }
+    }
 }
 
 /// The per-app tracks a fresh install records: Discord and Spotify.
@@ -1046,5 +1078,69 @@ storage = \"disk\"
         invalid.sanitize_loaded();
         assert_eq!(invalid.app.window_width, None);
         assert_eq!(invalid.app.window_height, Some(500.0));
+    }
+
+    #[test]
+    fn cs2_token_is_redacted_in_debug_output() {
+        let mut s = AutoClipSettings::default();
+        assert!(format!("{s:?}").contains("cs2_token: \"\""));
+        s.cs2_token = "super-secret-token-1234".into();
+        let dbg = format!("{s:?}");
+        assert!(!dbg.contains("super-secret-token-1234"), "token leaked: {dbg}");
+        assert!(dbg.contains("[redacted]"), "expected redaction marker: {dbg}");
+    }
+
+    #[test]
+    fn partial_toml_app_tracks_and_profiles_deserialize_cleanly() {
+        let partial = r#"
+            [[audio.app_tracks]]
+            label = "Voice"
+            exe = "teamspeak.exe"
+
+            [[profiles.games]]
+            exe = "valorant.exe"
+        "#;
+        let s: Settings = toml::from_str(partial).unwrap();
+        assert_eq!(s.audio.app_tracks.len(), 1);
+        assert!(s.audio.app_tracks[0].enabled);
+        assert_eq!(s.profiles.games.len(), 1);
+        assert_eq!(s.profiles.games[0].buffer_secs, 60);
+        assert_eq!(s.profiles.default, ProfileSet::default().default);
+    }
+
+    #[test]
+    fn sanitize_loaded_clamps_volumes_app_tracks_and_hdd_rate() {
+        let mut s = Settings::default();
+        s.player.volume = 250;
+        s.editor_volume.volume = 200;
+        s.storage.hdd_write_mb_per_sec = 0;
+        s.audio.app_tracks =
+            (0..MAX_APP_TRACKS + 5).map(|i| track(&format!("App {i}"), "a.exe")).collect();
+        s.sanitize_loaded();
+        assert_eq!(s.player.volume, 100);
+        assert_eq!(s.editor_volume.volume, 100);
+        assert_eq!(s.storage.hdd_write_mb_per_sec, 1);
+        assert_eq!(s.audio.app_tracks.len(), MAX_APP_TRACKS);
+        assert!(s.problems().is_empty(), "{:?}", s.problems());
+    }
+
+    #[test]
+    fn problems_reject_zero_bitrates_and_zero_hdd_pacing_rate() {
+        let mut s = Settings::default();
+        s.video.min_bitrate_kbps = 0;
+        assert!(s.problems().iter().any(|p| p.contains("greater than zero")));
+
+        let mut s = Settings::default();
+        s.video.min_bitrate_kbps = 0;
+        s.video.max_bitrate_kbps = 0;
+        assert!(s.problems().iter().any(|p| p.contains("greater than zero")));
+
+        let mut s = Settings::default();
+        s.storage.pace_hdd_writes = true;
+        s.storage.hdd_write_mb_per_sec = 0;
+        assert!(s.problems().iter().any(|p| p.contains("hard disk write limit")));
+
+        s.storage.pace_hdd_writes = false;
+        assert!(s.problems().is_empty(), "pacing off ignores 0 HDD rate");
     }
 }

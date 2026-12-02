@@ -5,6 +5,7 @@
 
 use std::time::Duration;
 
+use crate::auto_clip::AutoGame;
 use crate::profile::exe_name;
 
 /// How long a candidate must keep focus before the user is asked, so alt-tab flicks don't
@@ -131,6 +132,9 @@ fn matches_any(exe: &str, list: &[&str]) -> bool {
 }
 
 fn is_excluded_utility_stem(name: &str) -> bool {
+    if AutoGame::from_exe(name).is_some() {
+        return false;
+    }
     let lower = name.to_ascii_lowercase();
     if lower.ends_with("_be.exe") || NON_GAME_GENERIC_EXES.iter().any(|exact| lower == *exact) {
         return true;
@@ -530,5 +534,17 @@ mod tests {
         assert_eq!(pair_key("CS2.EXE", "cs2.exe"), pair_key("cs2.exe", "CS2.exe"));
         assert!(same_game(CS2, "CS2.exe"));
         assert!(!same_game(CS2, R6));
+    }
+
+    #[test]
+    fn siege_be_and_vulkan_exes_are_not_excluded_by_be_denylist() {
+        let r6_be = r"C:\Program Files (x86)\Ubisoft\Ubisoft Game Launcher\games\Tom Clancy's Rainbow Six Siege\RainbowSix_BE.exe";
+        let r6_vk = r"C:\Program Files (x86)\Ubisoft\Ubisoft Game Launcher\games\Tom Clancy's Rainbow Six Siege\RainbowSix_Vulkan.exe";
+        assert!(!is_non_game_app(r6_be));
+        assert!(!is_non_game_app(r6_vk));
+        assert_eq!(classify_game_exe(r6_be, false, false), GameDetection::KnownStorePath);
+        assert_eq!(classify_game_exe(r6_vk, false, false), GameDetection::KnownStorePath);
+        // Other BattlEye launchers like War Thunder's aces_BE.exe stay excluded.
+        assert!(is_non_game_app(r"E:\SteamLibrary\steamapps\common\War Thunder\aces_BE.exe"));
     }
 }

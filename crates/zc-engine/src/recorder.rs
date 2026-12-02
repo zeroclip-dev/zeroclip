@@ -244,6 +244,11 @@ impl Recorder {
         self.lock().disk = Some(ring);
     }
 
+    /// Leaves disk mode: clips read only the RAM buffer from now on.
+    pub(crate) fn detach_ring(&self) {
+        self.lock().disk = None;
+    }
+
     /// Grows the ring file in disk mode to `bytes`, if it is smaller (see [`DiskRing::grow`]).
     /// Returns whether it grew. Does nothing in RAM mode.
     ///
@@ -374,6 +379,7 @@ impl State {
     /// is planned the same way. A longer one takes everything staged, plus the ring records back
     /// to the keyframe that covers the window.
     fn plan_clip(&self, window: Hns, until: Option<Hns>) -> Result<ClipPlan, DvrError> {
+        let window = window.max(Hns::ZERO);
         let plan = |window| match until {
             Some(end) => self.dvr.plan_snapshot_until(window, end),
             None => self.dvr.plan_snapshot(window),
@@ -387,9 +393,18 @@ impl State {
         if oldest <= target {
             return Ok(ClipPlan { staged: plan(window)?, disk: None, until });
         }
-        // `i64::MAX` reaches back to the oldest staged GOP, as `DvrBuffer::resize` does.
-        let disk = ring.plan(oldest, target);
-        Ok(ClipPlan { staged: plan(Hns(i64::MAX))?, disk: Some((Arc::clone(ring), disk)), until })
+        let upper = until.map_or(oldest, |end| oldest.min(end));
+        let disk = ring.plan(upper, target);
+        let staged = if until.is_some_and(|end| end <= oldest) {
+            if disk.is_empty() {
+                return Err(DvrError::Empty);
+            }
+            SnapshotPlan { generation: 0, packets: Vec::new() }
+        } else {
+            // `i64::MAX` reaches back to the oldest staged GOP, as `DvrBuffer::resize` does.
+            plan(Hns(i64::MAX))?
+        };
+        Ok(ClipPlan { staged, disk: Some((Arc::clone(ring), disk)), until })
     }
 }
 

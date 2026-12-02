@@ -39,9 +39,17 @@ const LANGUAGE_UND: u16 = 0x55C4;
 fn init_segment(tracks: &[TrackInfo], video_config: Option<&[u8]>) -> io::Result<Vec<u8>> {
     let track_count = u32::try_from(tracks.len()).map_err(invalid_data)?;
     let mut moov = mvhd(track_count + 1)?;
+    // Players play the first enabled audio track. Prefer Master when present; otherwise enable
+    // the first declared audio track so audio-only-without-Master clips aren't muted.
+    let default_audio = tracks
+        .iter()
+        .find(|t| t.track == TrackId::Master)
+        .or_else(|| tracks.iter().find(|t| t.track.is_audio()))
+        .map(|t| t.track);
     for (index, track) in tracks.iter().enumerate() {
         let track_id = u32::try_from(index + 1).map_err(invalid_data)?;
-        moov.extend(trak(track_id, track, video_config)?);
+        let enabled = !track.track.is_audio() || Some(track.track) == default_audio;
+        moov.extend(trak(track_id, track, enabled, video_config)?);
     }
     let trexes = (1..=track_count).map(trex).collect::<io::Result<Vec<_>>>()?;
     // The length is 0 until the file is finished. The writer cannot seek back to set it, so
@@ -125,9 +133,9 @@ fn mvhd(next_track_id: u32) -> io::Result<Vec<u8>> {
     full_box(b"mvhd", 0, 0, &body)
 }
 
-/// `tkhd` (version 0, flags 3: enabled and in the movie; 2 for audio other than Master). Audio is at full volume and
+/// `tkhd` (version 0, flags 3 when `enabled`, else 2). Audio is at full volume and
 /// video has none. `size` is the encoded size in pixels, zero for audio.
-fn tkhd(track_id: u32, track: &TrackInfo, size: (u16, u16)) -> io::Result<Vec<u8>> {
+fn tkhd(track_id: u32, track: &TrackInfo, enabled: bool, size: (u16, u16)) -> io::Result<Vec<u8>> {
     let mut body = vec![0; 8]; // creation_time, modification_time
     body.extend_from_slice(&track_id.to_be_bytes());
     body.extend_from_slice(&[0; 4]); // reserved
@@ -141,10 +149,9 @@ fn tkhd(track_id: u32, track: &TrackInfo, size: (u16, u16)) -> io::Result<Vec<u8
     // Width and height are 16.16 fixed point.
     body.extend_from_slice(&(u32::from(size.0) << 16).to_be_bytes());
     body.extend_from_slice(&(u32::from(size.1) << 16).to_be_bytes());
-    // Players play the first enabled audio track. Only Master is enabled (flags 3); the other
-    // audio tracks are in the movie but switched off (flags 2), so a clip sounds right everywhere.
-    // The editor and ffmpeg still see them all.
-    let flags = if track.track.is_audio() && track.track != TrackId::Master { 2 } else { 3 };
+    // Players play the first enabled audio track. Enabled tracks get flags 3 (enabled + in_movie);
+    // secondary audio tracks get flags 2 (in_movie only) so the editor and ffmpeg still see them.
+    let flags = if enabled { 3 } else { 2 };
     full_box(b"tkhd", 0, flags, &body)
 }
 
@@ -323,7 +330,12 @@ fn descriptor(tag: u8, payload: &[u8]) -> io::Result<Vec<u8>> {
 
 /// One `trak`: `tkhd`, then `mdia` with the media header, the handler, and the sample
 /// description for the track's codec.
-fn trak(track_id: u32, track: &TrackInfo, video_config: Option<&[u8]>) -> io::Result<Vec<u8>> {
+fn trak(
+    track_id: u32,
+    track: &TrackInfo,
+    enabled: bool,
+    video_config: Option<&[u8]>,
+) -> io::Result<Vec<u8>> {
     let (handler, default_name, media_header, size, entry) = match &track.kind {
         TrackKind::Video { codec, width, height, .. } => {
             let size = (
@@ -354,7 +366,7 @@ fn trak(track_id: u32, track: &TrackInfo, video_config: Option<&[u8]>) -> io::Re
 
     let minf = boxed(b"minf", &[media_header, dinf()?, stbl(entry)?].concat())?;
     let mdia = boxed(b"mdia", &[mdhd()?, hdlr(handler, name)?, minf].concat())?;
-    boxed(b"trak", &[tkhd(track_id, track, size)?, mdia].concat())
+    boxed(b"trak", &[tkhd(track_id, track, enabled, size)?, mdia].concat())
 }
 
 /// The sample description for a video track: `avc1` with `avcC`, or `hvc1` with `hvcC`, from
@@ -430,6 +442,9 @@ pub(crate) struct Fmp4Writer {
     written: u64,
     /// Each track's fragments, per track position, for the `mfra` written at finish.
     index: Vec<Vec<RandomAccessEntry>>,
+    /// Set if an underlying write failed partway through, so subsequent calls refuse to write
+    /// corrupt boxes/offsets on top of partial output.
+    poisoned: bool,
 }
 
 /// One sample waiting in a fragment.
@@ -496,6 +511,7 @@ impl Fmp4Writer {
             data: (0..count).map(|_| Vec::new()).collect(),
             written: 0,
             index: (0..count).map(|_| Vec::new()).collect(),
+            poisoned: false,
         })
     }
 
@@ -509,10 +525,32 @@ impl Fmp4Writer {
         self.samples.iter().any(|samples| !samples.is_empty())
     }
 
+    /// Clears all buffered samples and payloads (used after a failed write to keep state clean).
+    fn clear_pending(&mut self) {
+        for samples in &mut self.samples {
+            samples.clear();
+        }
+        for data in &mut self.data {
+            data.clear();
+        }
+    }
+
+    fn check_poisoned(&self) -> io::Result<()> {
+        if self.poisoned {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "MP4 writer failed on an earlier write"))
+        } else {
+            Ok(())
+        }
+    }
+
     /// Writes the init segment and drops the first keyframe's parameter sets.
     fn write_init(&mut self) -> io::Result<()> {
         let init = init_segment(&self.tracks, self.video_config.as_deref())?;
-        self.out.write_all(&init)?;
+        if let Err(err) = self.out.write_all(&init) {
+            self.poisoned = true;
+            self.clear_pending();
+            return Err(err);
+        }
         self.written += u64::try_from(init.len()).map_err(invalid_data)?;
         self.init_written = true;
         self.video_config = None;
@@ -521,16 +559,26 @@ impl Fmp4Writer {
 
     /// The `moof` for the tracks at `active` positions. Track `i`'s data starts
     /// `data_offsets[i]` bytes after the start of the moof (default-base-is-moof).
-    fn moof(&self, active: &[usize], data_offsets: &[i32]) -> io::Result<Vec<u8>> {
+    fn moof(
+        &self,
+        active: &[usize],
+        data_offsets: &[i32],
+        next_video_pts: Option<Hns>,
+    ) -> io::Result<Vec<u8>> {
         let mut body = full_box(b"mfhd", 0, 0, &self.sequence.to_be_bytes())?;
         for (&position, &data_offset) in active.iter().zip(data_offsets) {
-            body.extend(self.traf(position, data_offset)?);
+            body.extend(self.traf(position, data_offset, next_video_pts)?);
         }
         boxed(b"moof", &body)
     }
 
     /// The `traf` for the samples of the track at `position`.
-    fn traf(&self, position: usize, data_offset: i32) -> io::Result<Vec<u8>> {
+    fn traf(
+        &self,
+        position: usize,
+        data_offset: i32,
+        next_video_pts: Option<Hns>,
+    ) -> io::Result<Vec<u8>> {
         let Some(first) = self.samples[position].first() else {
             return Ok(Vec::new());
         };
@@ -540,20 +588,32 @@ impl Fmp4Writer {
         // The base time is the first sample's true PTS, so timing restarts at every fragment.
         let base = u64::try_from(first.pts.ticks()).map_err(invalid_data)?;
         let tfdt = full_box(b"tfdt", 1, 0, &base.to_be_bytes())?;
-        let trun = self.trun(position, data_offset)?;
+        let trun = self.trun(position, data_offset, next_video_pts)?;
         boxed(b"traf", &[tfhd, tfdt, trun].concat())
     }
 
     /// The `trun` listing the track's samples. Each duration runs to the next PTS of the same
-    /// track, because WGC delivers frames only when the screen changes (pitfall 7).
-    fn trun(&self, position: usize, data_offset: i32) -> io::Result<Vec<u8>> {
+    /// track, because WGC delivers frames only when the screen changes (pitfall 7). When a
+    /// video keyframe closes the fragment at `next_video_pts`, the last video sample bridges
+    /// directly to it so VFR streams have no inter-fragment gaps or overlaps.
+    fn trun(
+        &self,
+        position: usize,
+        data_offset: i32,
+        next_video_pts: Option<Hns>,
+    ) -> io::Result<Vec<u8>> {
         let samples = &self.samples[position];
+        let is_video = !self.tracks[position].track.is_audio();
         let count = u32::try_from(samples.len()).map_err(invalid_data)?;
         let mut body = u32s(&[count]);
         body.extend_from_slice(&data_offset.to_be_bytes());
         for (index, sample) in samples.iter().enumerate() {
             let duration = match samples.get(index + 1) {
                 Some(next) => next.pts.saturating_sub(sample.pts),
+                None if is_video => match next_video_pts {
+                    Some(next_pts) => next_pts.saturating_sub(sample.pts),
+                    None => sample.duration,
+                },
                 None => sample.duration,
             };
             body.extend_from_slice(&clamp_u32(duration.ticks()).to_be_bytes());
@@ -565,10 +625,77 @@ impl Fmp4Writer {
         // Flags 0x701: data offset, sample duration, sample size and sample flags are present.
         full_box(b"trun", 0, 0x0000_0701, &body)
     }
+
+    fn flush_fragment_until(&mut self, next_video_pts: Option<Hns>) -> io::Result<()> {
+        self.check_poisoned()?;
+        if !self.has_pending() {
+            return Ok(());
+        }
+        if !self.init_written {
+            self.write_init()?;
+        }
+        self.sequence = self.sequence.wrapping_add(1);
+
+        let active: Vec<usize> = self
+            .samples
+            .iter()
+            .enumerate()
+            .filter(|(_, samples)| !samples.is_empty())
+            .map(|(position, _)| position)
+            .collect();
+        // The moof's size does not depend on its offsets, so measure it with placeholders.
+        let moof_len = self.moof(&active, &vec![0; active.len()], next_video_pts)?.len();
+        // The data follows the moof and the 8-byte mdat header, one track after another.
+        let mut offset = moof_len + 8;
+        let mut offsets = Vec::with_capacity(active.len());
+        for &position in &active {
+            let data_offset = i32::try_from(offset)
+                .map_err(|_| invalid_data("fragment too large for a trun data offset"))?;
+            offsets.push(data_offset);
+            offset += self.data[position].len();
+        }
+        let moof = self.moof(&active, &offsets, next_video_pts)?;
+
+        let payload: usize = active.iter().map(|&position| self.data[position].len()).sum();
+        let mdat = box_header(b"mdat", payload)?;
+        let moof_offset = self.written;
+        let write_result = (|| -> io::Result<()> {
+            self.out.write_all(&moof)?;
+            self.out.write_all(&mdat)?;
+            for &position in &active {
+                self.out.write_all(&self.data[position])?;
+            }
+            self.out.flush()
+        })();
+        if let Err(err) = write_result {
+            self.poisoned = true;
+            self.clear_pending();
+            return Err(err);
+        }
+        self.written += u64::try_from(moof.len() + mdat.len() + payload).map_err(invalid_data)?;
+        // Record random-access entries only when the fragment's first sample is a sync sample.
+        for (index, &position) in active.iter().enumerate() {
+            if let Some(first) = self.samples[position].first()
+                && first.sync
+            {
+                self.index[position].push(RandomAccessEntry {
+                    time: u64::try_from(first.pts.ticks()).map_err(invalid_data)?,
+                    moof_offset,
+                    traf_number: u8::try_from(index + 1).map_err(invalid_data)?,
+                });
+            }
+        }
+        for &position in &active {
+            self.samples[position].clear();
+            self.data[position].clear();
+        }
+        Ok(())
+    }
 }
 
 impl ContainerWriter for Fmp4Writer {
     fn write_packet(&mut self, packet: PacketRef<'_>) -> io::Result<()> {
+        self.check_poisoned()?;
         let meta = packet.meta;
         // A track that was not declared is ignored.
         let Some(position) = self.position(meta.track) else {
@@ -605,7 +732,7 @@ impl ContainerWriter for Fmp4Writer {
             }
             // Each keyframe closes a fragment, so every fragment starts on a sync sample.
             if meta.keyframe && self.has_pending() {
-                self.flush_fragment()?;
+                self.flush_fragment_until(Some(meta.pts.saturating_sub(origin)))?;
             }
             self.last_video_pts = Some(meta.pts);
         } else {
@@ -630,62 +757,11 @@ impl ContainerWriter for Fmp4Writer {
     }
 
     fn flush_fragment(&mut self) -> io::Result<()> {
-        if !self.has_pending() {
-            return Ok(());
-        }
-        if !self.init_written {
-            self.write_init()?;
-        }
-        self.sequence = self.sequence.wrapping_add(1);
-
-        let active: Vec<usize> = self
-            .samples
-            .iter()
-            .enumerate()
-            .filter(|(_, samples)| !samples.is_empty())
-            .map(|(position, _)| position)
-            .collect();
-        // The moof's size does not depend on its offsets, so measure it with placeholders.
-        let moof_len = self.moof(&active, &vec![0; active.len()])?.len();
-        // The data follows the moof and the 8-byte mdat header, one track after another.
-        let mut offset = moof_len + 8;
-        let mut offsets = Vec::with_capacity(active.len());
-        for &position in &active {
-            let data_offset = i32::try_from(offset)
-                .map_err(|_| invalid_data("fragment too large for a trun data offset"))?;
-            offsets.push(data_offset);
-            offset += self.data[position].len();
-        }
-        let moof = self.moof(&active, &offsets)?;
-
-        let payload: usize = active.iter().map(|&position| self.data[position].len()).sum();
-        let mdat = box_header(b"mdat", payload)?;
-        let moof_offset = self.written;
-        self.out.write_all(&moof)?;
-        self.out.write_all(&mdat)?;
-        for &position in &active {
-            self.out.write_all(&self.data[position])?;
-        }
-        self.written += u64::try_from(moof.len() + mdat.len() + payload).map_err(invalid_data)?;
-        // Each track's traf starts with its first sample, which is a sync sample.
-        for (index, &position) in active.iter().enumerate() {
-            if let Some(first) = self.samples[position].first() {
-                self.index[position].push(RandomAccessEntry {
-                    time: u64::try_from(first.pts.ticks()).map_err(invalid_data)?,
-                    moof_offset,
-                    traf_number: u8::try_from(index + 1).map_err(invalid_data)?,
-                });
-            }
-        }
-        for &position in &active {
-            self.samples[position].clear();
-            self.data[position].clear();
-        }
-        self.out.flush()
+        self.flush_fragment_until(None)
     }
 
     fn finish(mut self: Box<Self>) -> io::Result<()> {
-        self.flush_fragment()?;
+        self.flush_fragment_until(None)?;
         if !self.init_written {
             self.write_init()?;
         }
@@ -698,8 +774,11 @@ impl ContainerWriter for Fmp4Writer {
             }
         }
         let trailer = mfra(&tracks)?;
-        self.out.write_all(&trailer)?;
-        self.out.flush()
+        if let Err(err) = self.out.write_all(&trailer).and_then(|()| self.out.flush()) {
+            self.poisoned = true;
+            return Err(err);
+        }
+        Ok(())
     }
 }
 
@@ -901,7 +980,7 @@ mod tests {
 
     #[test]
     fn tkhd_is_92_bytes_and_carries_the_size_in_16_16() {
-        let tkhd = tkhd(1, &video(), (320, 240)).unwrap();
+        let tkhd = tkhd(1, &video(), true, (320, 240)).unwrap();
         assert_eq!(tkhd.len(), 92);
         assert_eq!(&tkhd[..8], [0, 0, 0, 92, b't', b'k', b'h', b'd']);
         assert_eq!(&tkhd[8..12], [0, 0, 0, 3], "flags: enabled and in the movie");
@@ -1212,8 +1291,9 @@ mod tests {
 
     #[test]
     fn durations_run_to_the_next_pts_and_the_last_uses_the_packet_duration() {
-        // Variable frame rate (pitfall 7): the gaps are 16, 34 and 16 ms. The last frame of the
-        // fragment has no next PTS, so it keeps its own 16 ms.
+        // Variable frame rate (pitfall 7): the gaps are 16, 34 and 16 ms. The last frame of
+        // fragment 0 bridges cleanly to the next keyframe at 1000 ms (934 ms), and the last
+        // frame of the final fragment keeps its own 16 ms.
         let packets = [
             video_packet(0, true),
             video_packet(16, false),
@@ -1227,10 +1307,98 @@ mod tests {
 
         let samples = trun_samples(child(trafs(fragments[0].0)[0], b"trun"));
         let durations: Vec<u32> = samples.iter().map(|sample| sample.0).collect();
-        assert_eq!(durations, [160_000, 340_000, 160_000, 160_000]);
+        assert_eq!(durations, [160_000, 340_000, 160_000, 9_340_000]);
         assert!(samples.iter().all(|sample| sample.1 == 8), "4-byte NAL behind a 4-byte length");
-        // The second fragment starts at its keyframe's own PTS, one second in.
+        // The second fragment starts at its keyframe's own PTS, one second in, and keeps its duration.
         assert_eq!(tfdt_base(trafs(fragments[1].0)[0]), 10_000_000);
+        let second = trun_samples(child(trafs(fragments[1].0)[0], b"trun"));
+        assert_eq!(second.iter().map(|s| s.0).collect::<Vec<_>>(), [160_000]);
+    }
+
+    #[test]
+    fn vfr_inter_fragment_duration_avoids_overlap_when_keyframe_arrives_early() {
+        // Last frame at 66 ms has nominal duration 16 ms, but next keyframe arrives at 70 ms.
+        // Without bridging, fragment 0 would end at 82 ms and overlap fragment 1 at 70 ms.
+        let packets = [
+            video_packet(0, true),
+            video_packet(66, false),
+            video_packet(70, true),
+            video_packet(70, true),
+        ];
+        let file = mux(&[video()], &packets);
+        let frags = fragments(&file);
+        assert_eq!(frags.len(), 3);
+        let frag0 = trun_samples(child(trafs(frags[0].0)[0], b"trun"));
+        assert_eq!(frag0[1].0, 40_000, "4 ms gap to next keyframe");
+        let frag1 = trun_samples(child(trafs(frags[1].0)[0], b"trun"));
+        assert_eq!(frag1[0].0, 0, "equal PTS clamped to zero duration");
+    }
+
+    #[test]
+    fn tkhd_enables_master_or_first_audio_track_when_master_is_absent() {
+        let tkhd_flags = |tracks: &[TrackInfo]| -> Vec<u32> {
+            let init = init_segment(tracks, None).unwrap();
+            let moov = child(&init, b"moov");
+            boxes(moov)
+                .into_iter()
+                .filter(|(k, _)| k == b"trak")
+                .map(|(_, trak)| u32_at(child(trak, b"tkhd"), 0) & 0x00FF_FFFF)
+                .collect()
+        };
+        // With Master: Video (3), Master (3), Game (2), Mic (2).
+        let with_master = [
+            video(),
+            audio(TrackId::Master, "Master"),
+            audio(TrackId::GameAudio, "Game"),
+            audio(TrackId::Mic, "Mic"),
+        ];
+        assert_eq!(tkhd_flags(&with_master), [3, 3, 2, 2]);
+        // Without Master: Video (3), first audio Game (3), Mic (2).
+        let without_master =
+            [video(), audio(TrackId::GameAudio, "Game"), audio(TrackId::Mic, "Mic")];
+        assert_eq!(tkhd_flags(&without_master), [3, 3, 2]);
+    }
+
+    #[test]
+    fn mfra_skips_fragments_that_do_not_start_on_a_sync_sample() {
+        let out = SharedBuf::default();
+        let mut writer =
+            create(ContainerFormat::FragmentedMp4, Box::new(out.clone()), &[video()]).unwrap();
+        writer.write_packet(video_packet(0, true).view()).unwrap();
+        writer.flush_fragment().unwrap();
+        // Second fragment starts on a P-frame (non-sync).
+        writer.write_packet(video_packet(16, false).view()).unwrap();
+        writer.finish().unwrap();
+
+        let file = out.bytes();
+        let mfra = child(&file, b"mfra");
+        let tfra = child(mfra, b"tfra");
+        assert_eq!(u32_at(tfra, 12), 1, "only the keyframe fragment is indexed in tfra");
+    }
+
+    #[test]
+    fn partial_write_failure_poisons_writer_cleanly() {
+        struct FailAfter(usize);
+        impl Write for FailAfter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.0 == 0 {
+                    return Err(io::Error::other("disk full"));
+                }
+                self.0 -= 1;
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        // 1 write succeeds (init), 2nd succeeds (moof), 3rd fails (mdat).
+        let mut writer =
+            create(ContainerFormat::FragmentedMp4, Box::new(FailAfter(2)), &[video()]).unwrap();
+        writer.write_packet(video_packet(0, true).view()).unwrap();
+        assert!(writer.flush_fragment().is_err());
+        let err = writer.write_packet(video_packet(16, false).view()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        assert!(writer.finish().is_err());
     }
 
     #[test]

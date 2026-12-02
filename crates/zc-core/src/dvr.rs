@@ -37,7 +37,7 @@ impl DvrConfig {
     /// Extra footage reserved on top of a window, beyond the keyframe interval: one more
     /// second, so a full window still covers its oldest whole GOP after eviction and the audio
     /// that goes with it.
-    const HEADROOM: Hns = Hns::from_secs(1);
+    pub const HEADROOM: Hns = Hns::from_secs(1);
 
     /// Sizes the buffer to hold `window` of footage at the worst-case bitrates.
     ///
@@ -74,10 +74,18 @@ impl DvrConfig {
     /// record holds a GOP's video and the audio that goes with it. The slack covers record headers.
     #[must_use]
     pub fn ring_file_bytes(&self) -> u64 {
-        const AUDIO_SLOTS: u64 = TrackId::COUNT as u64 - 1;
+        self.ring_file_bytes_for(TrackId::COUNT - 1)
+    }
+
+    /// Size of the ring file in disk mode for `audio_tracks` active audio tracks (capped at the
+    /// total audio slot count). The slack covers record headers.
+    #[must_use]
+    pub fn ring_file_bytes_for(&self, audio_tracks: usize) -> u64 {
+        const MAX_AUDIO_SLOTS: usize = TrackId::COUNT - 1;
         const SLACK: u64 = 1 << 20;
+        let slots = audio_tracks.min(MAX_AUDIO_SLOTS) as u64;
         (self.video_bytes as u64)
-            .saturating_add((self.audio_bytes as u64).saturating_mul(AUDIO_SLOTS))
+            .saturating_add((self.audio_bytes as u64).saturating_mul(slots))
             .saturating_add(SLACK)
     }
 }
@@ -320,7 +328,7 @@ impl DvrBuffer {
     fn plan(&self, window: Hns, until: Option<Hns>) -> Result<SnapshotPlan, DvrError> {
         let oldest = self.oldest_pts().ok_or(DvrError::Empty)?;
         let end = until.unwrap_or(self.newest_video_end);
-        let target = end.saturating_sub(window);
+        let target = end.saturating_sub(window.max(Hns::ZERO));
         // The newest GOP that starts at or before `target` covers the window. If none does,
         // the buffer holds less than `window`, so start at the oldest GOP.
         let start = self.rings[VIDEO_RING]
@@ -626,16 +634,18 @@ impl SnapshotCopy {
                     return Ok(());
                 }
                 let lost_pts = self.plan.packets[lost].meta.pts;
-                let key = self
+                let (key_idx, key) = self
                     .plan
                     .packets
                     .iter()
-                    .find(|p| {
+                    .enumerate()
+                    .skip(lost + 1)
+                    .find(|(_, p)| {
                         p.meta.track == TrackId::Video && p.meta.keyframe && p.meta.pts > lost_pts
                     })
                     .ok_or(DvrError::Empty)?;
                 self.floor = self.floor.max(key.meta.pts);
-                self.next = lost + 1;
+                self.next = key_idx;
             }
         }
         Ok(())
@@ -1008,5 +1018,43 @@ mod tests {
         let mut copy = SnapshotCopy::new(dvr.plan_snapshot(Hns::from_secs(1)).unwrap());
         dvr.clear();
         assert_eq!(copy.copy_chunk(&dvr, usize::MAX), Err(DvrError::Changed));
+    }
+
+    #[test]
+    fn ring_file_bytes_for_scales_with_active_audio_tracks() {
+        let cfg = DvrConfig::for_window(Hns::from_secs(60), 20_000_000, 192_000);
+        let zero = cfg.ring_file_bytes_for(0);
+        let two = cfg.ring_file_bytes_for(2);
+        let all = cfg.ring_file_bytes();
+        assert!(zero < two && two < all);
+        assert_eq!(two - zero, 2 * cfg.audio_bytes as u64);
+        assert_eq!(cfg.ring_file_bytes_for(999), all, "capped at max audio slots");
+    }
+
+    #[test]
+    fn plan_clamps_negative_window_to_zero() {
+        let mut dvr = DvrBuffer::new(roomy());
+        let mut s = SyntheticStream::new();
+        push_all(&mut dvr, &s.take_secs(3));
+        // A negative window must behave like a zero window (the newest GOP at or before `end`),
+        // not push `target` into the future past `end`.
+        let end = Hns::from_millis(1_500);
+        let neg = dvr.plan_snapshot_until(Hns::from_secs(-10), end).unwrap();
+        let zero = dvr.plan_snapshot_until(Hns::ZERO, end).unwrap();
+        assert_eq!(neg, zero);
+    }
+
+    #[test]
+    fn lapped_video_packet_jumps_directly_to_the_next_keyframe_index() {
+        let mut dvr = DvrBuffer::new(DvrConfig { video_bytes: 200_000, audio_bytes: 1_000_000 });
+        let mut s = SyntheticStream::new();
+        push_all(&mut dvr, &s.take_secs(3));
+        let mut copy = SnapshotCopy::new(dvr.plan_snapshot(Hns::from_millis(3_500)).unwrap());
+        // Evict GOP 0 (frames 0..60).
+        push_all(&mut dvr, &s.take_secs(1));
+        copy.copy_chunk(&dvr, 1_000).unwrap();
+        // `next` jumped straight to frame 60 (index 60) instead of stepping frame by frame.
+        assert_eq!(copy.next, 60);
+        assert_eq!(copy.plan.packets[copy.next].meta.pts, Hns::from_secs(1));
     }
 }

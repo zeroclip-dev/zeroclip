@@ -180,19 +180,33 @@ pub fn local_kills(round: &Round) -> Vec<(u32, bool)> {
 // Decompression
 // ---------------------------------------------------------------------------------------
 
+/// Maximum decompressed bytes read from a single replay file (64 MiB), guarding against bombs.
+const MAX_DECOMPRESSED: usize = 64 << 20;
+
 /// Decode zstd frames laid end to end, ignoring bytes between frames (r6-dissect scans for
 /// the magic the same way). Decoding stops at the first bad frame once some data is out: a
 /// replay read while Siege is still flushing it ends in a cut frame.
 fn decompress(data: &[u8]) -> Result<Vec<u8>, ReplayError> {
+    decompress_limited(data, MAX_DECOMPRESSED)
+}
+
+fn decompress_limited(data: &[u8], limit: usize) -> Result<Vec<u8>, ReplayError> {
     let mut out = Vec::new();
     let mut pos = 0;
     while let Some(i) = find(&data[pos..], &ZSTD_MAGIC) {
+        let remaining = limit.saturating_sub(out.len());
+        if remaining == 0 {
+            break;
+        }
         let mut src: &[u8] = &data[pos + i..];
         let before = src.len();
         let res = StreamingDecoder::new(&mut src)
             .map_err(|e| ReplayError::Zstd(format!("{e:?}")))
-            .and_then(|mut dec| {
-                dec.read_to_end(&mut out).map(|_| ()).map_err(|e| ReplayError::Zstd(e.to_string()))
+            .and_then(|dec| {
+                dec.take(remaining as u64)
+                    .read_to_end(&mut out)
+                    .map(|_| ())
+                    .map_err(|e| ReplayError::Zstd(e.to_string()))
             });
         match res {
             Ok(()) => pos += i + (before - src.len()).max(ZSTD_MAGIC.len()),
@@ -681,6 +695,16 @@ mod tests {
         // Out-of-range clocks saturate instead of underflowing.
         assert_eq!(event_offset_secs(500, None), 45);
         assert_eq!(event_offset_secs(99, Some(500)), 45);
+    }
+
+    #[test]
+    fn decompress_caps_output_size() {
+        let payload = vec![0x5Au8; 4096];
+        let frame = compress_to_vec(&payload[..], CompressionLevel::Uncompressed);
+        let mut two_frames = frame.clone();
+        two_frames.extend_from_slice(&frame);
+        let capped = decompress_limited(&two_frames, 1024).unwrap();
+        assert_eq!(capped.len(), 1024);
     }
 
     #[test]

@@ -112,15 +112,21 @@ pub fn avcc(sps: &[u8], pps: &[u8]) -> Result<Vec<u8>, TryFromIntError> {
 }
 
 /// The 2-byte `AudioSpecificConfig` for AAC-LC (ISO/IEC 14496-3), which MP4's `esds` box
-/// carries. Channel configuration 1 is mono and 2 is stereo.
+/// carries. Channel configuration 1 is mono, 2 is stereo, 3..=6 map directly, and 7 is 8-ch (7.1).
 ///
 /// A sample rate that is not in the standard table is taken as 48 kHz.
 #[must_use]
 pub fn aac_lc_config(sample_rate: u32, channels: u16) -> [u8; 2] {
     let index = AAC_SAMPLE_RATES.iter().position(|&rate| rate == sample_rate).unwrap_or(3) as u8;
+    // ISO/IEC 14496-3 Table 1.19: 1..=6 map 1:1, 8 channels (7.1) uses channelConfiguration 7.
+    let channel_cfg: u8 = match channels {
+        8 => 7,
+        c if c <= 6 => c as u8,
+        _ => 0,
+    };
     // Bits: audioObjectType (5), samplingFrequencyIndex (4), channelConfiguration (4), then
     // the three GASpecificConfig flags, which are all 0 for AAC-LC.
-    [(AAC_LC << 3) | (index >> 1), ((index & 1) << 7) | (((channels as u8) & 0x0F) << 3)]
+    [(AAC_LC << 3) | (index >> 1), ((index & 1) << 7) | ((channel_cfg & 0x0F) << 3)]
 }
 
 /// The first VPS, SPS and PPS of an HEVC Annex-B stream, in that order. Hardware encoders
@@ -238,6 +244,40 @@ fn trim_trailing_zeros(unit: &[u8]) -> &[u8] {
     unit.get(..end).unwrap_or_default()
 }
 
+/// Appends a single AV1 OBU to `out`, ensuring `obu_has_size_field == 1` by inserting a LEB128
+/// size field when missing.
+fn append_obu_with_size(obu: &[u8], out: &mut Vec<u8>) {
+    if obu.is_empty() {
+        return;
+    }
+    let header = obu[0];
+    let has_size = (header & 0x02) != 0;
+    if has_size {
+        out.extend_from_slice(obu);
+    } else {
+        let extension_flag = (header & 0x04) != 0;
+        let header_len = if extension_flag { 2 } else { 1 };
+        let payload = obu.get(header_len..).unwrap_or(&[]);
+        out.push(header | 0x02);
+        if extension_flag && obu.len() > 1 {
+            out.push(obu[1]);
+        }
+        let mut val = payload.len();
+        loop {
+            let mut byte = (val & 0x7F) as u8;
+            val >>= 7;
+            if val != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if val == 0 {
+                break;
+            }
+        }
+        out.extend_from_slice(payload);
+    }
+}
+
 /// Writes `data` to `out`, dropping Temporal Delimiter OBUs (type 2) as required by
 /// AV1-in-ISOBMFF. OBUs must have their size fields; if an OBU lacks a size field, one is added.
 pub fn append_av1_sample(data: &[u8], out: &mut Vec<u8>) -> Result<(), TryFromIntError> {
@@ -246,38 +286,7 @@ pub fn append_av1_sample(data: &[u8], out: &mut Vec<u8>) -> Result<(), TryFromIn
             // Temporal Delimiter: drop per AV1-in-ISOBMFF spec
             continue;
         }
-        if obu.is_empty() {
-            continue;
-        }
-        let header = obu[0];
-        let has_size = (header & 0x02) != 0;
-        if has_size {
-            out.extend_from_slice(obu);
-        } else {
-            // Add size field
-            let extension_flag = (header & 0x04) != 0;
-            let header_len = if extension_flag { 2 } else { 1 };
-            let payload = obu.get(header_len..).unwrap_or(&[]);
-            let new_header = header | 0x02;
-            out.push(new_header);
-            if extension_flag && obu.len() > 1 {
-                out.push(obu[1]);
-            }
-            // write payload length as leb128
-            let mut val = payload.len();
-            loop {
-                let mut byte = (val & 0x7F) as u8;
-                val >>= 7;
-                if val != 0 {
-                    byte |= 0x80;
-                }
-                out.push(byte);
-                if val == 0 {
-                    break;
-                }
-            }
-            out.extend_from_slice(payload);
-        }
+        append_obu_with_size(obu, out);
     }
     Ok(())
 }
@@ -308,20 +317,23 @@ pub fn av1_obus(mut data: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
         }
 
         if has_size {
-            let mut obu_size: usize = 0;
-            let mut shift = 0;
-            let mut leb_bytes = 0;
+            let mut obu_size: u64 = 0;
+            let mut shift = 0u32;
+            let mut leb_bytes = 0usize;
             let payload_data = &data[offset..];
             for &byte in payload_data.iter().take(8) {
                 leb_bytes += 1;
-                obu_size |= ((byte & 0x7F) as usize) << shift;
+                obu_size |= u64::from(byte & 0x7F) << shift;
                 if (byte & 0x80) == 0 {
                     break;
                 }
                 shift += 7;
             }
             offset += leb_bytes;
-            let total_len = (offset + obu_size).min(data.len());
+            let total_len = usize::try_from(obu_size)
+                .ok()
+                .and_then(|size| offset.checked_add(size))
+                .map_or(data.len(), |end| end.min(data.len()));
             let (obu, rest) = data.split_at(total_len);
             data = rest;
             Some((obu_type, obu))
@@ -413,7 +425,7 @@ pub fn av1c(seq_obu: &[u8]) -> Vec<u8> {
 
     if offset >= seq_obu.len() {
         let mut record = vec![0x81, 0, 0x0C, 0];
-        record.extend_from_slice(seq_obu);
+        append_obu_with_size(seq_obu, &mut record);
         return record;
     }
 
@@ -457,7 +469,7 @@ pub fn av1c(seq_obu: &[u8]) -> Vec<u8> {
 
     let (profile, level, tier) = parsed.unwrap_or((0, 0, 0));
     let mut record = vec![0x81, (profile << 5) | level, (tier << 7) | 0b0000_1100, 0x00];
-    record.extend_from_slice(seq_obu);
+    append_obu_with_size(seq_obu, &mut record);
     record
 }
 
@@ -692,5 +704,30 @@ mod tests {
         assert_eq!(record[2], 0x0C, "tier 0, marker/version bits");
         assert_eq!(record[3], 0x00);
         assert_eq!(&record[4..], &seq_obu);
+    }
+
+    #[test]
+    fn av1c_normalizes_sequence_header_without_size_field() {
+        // Same sequence header as above, but with obu_has_size_field = 0 (0x08 instead of 0x0A).
+        let no_size = vec![0x08, 0x00, 0x00, 0x00, 0x40];
+        let record = av1c(&no_size);
+        assert_eq!(record[..4], [0x81, 0x08, 0x0C, 0x00]);
+        assert_eq!(&record[4..], &[0x0A, 0x04, 0x00, 0x00, 0x00, 0x40]);
+    }
+
+    #[test]
+    fn av1_obus_handles_oversized_leb128_without_overflow() {
+        // OBU header with has_size = 1 followed by an 8-byte max LEB128 (2^56 - 1).
+        let malicious = [0x0A, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F, 0xAA];
+        let obus: Vec<_> = av1_obus(&malicious).collect();
+        assert_eq!(obus.len(), 1);
+        assert_eq!(obus[0], (1, malicious.as_slice()));
+    }
+
+    #[test]
+    fn aac_config_maps_8_channels_to_channel_configuration_7() {
+        // Object type 2 (00010), index 3 (0011 = 48 kHz), channelConfiguration 7 (0111), flags 000.
+        // Bits: 00010_001 1_0111_000 = 0x11 0xB8.
+        assert_eq!(aac_lc_config(48_000, 8), [0x11, 0xB8]);
     }
 }

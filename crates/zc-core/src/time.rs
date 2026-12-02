@@ -370,7 +370,7 @@ impl SampleTimeline {
         };
         let expected = self.time_of(self.next);
         let err = qpc - expected;
-        if err > Self::MAX_FILL {
+        if err > Self::MAX_FILL || err < -Self::MAX_FILL {
             self.restart(qpc, frames)
         } else if err > Self::TOLERANCE {
             let silence = self.frames_in(err);
@@ -624,6 +624,18 @@ mod tests {
         let p = t.place(late, 480);
         assert!(p.restart);
         assert_eq!(p.pts, late);
+    }
+
+    #[test]
+    fn sample_timeline_restarts_after_a_large_backward_jump() {
+        let mut t = SampleTimeline::new(48_000);
+        t.place(Hns::from_secs(10), 480);
+        let earlier = Hns::from_secs(5);
+        let p = t.place(earlier, 480);
+        assert!(p.restart);
+        assert_eq!(p.pts, earlier);
+        assert_eq!(p.skip, 0);
+        assert_eq!(t.expected(), Some(earlier + BUF));
     }
 
     #[test]
