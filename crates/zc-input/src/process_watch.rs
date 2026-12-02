@@ -12,7 +12,7 @@ use windows::Win32::System::Threading::{
 use zc_core::ports::{Emit, OsEvent, SourceError};
 use zc_win::error::WinResultExt;
 
-/// A manual-reset Win32 event shared across process watcher threads so [`RawInputSource::stop`]
+/// A manual-reset Win32 event shared across process watcher threads so [`RawInputSource`](crate::RawInputSource)'s `stop`
 /// can wake and join them cleanly.
 #[derive(Clone, Debug)]
 pub struct StopSignal {
