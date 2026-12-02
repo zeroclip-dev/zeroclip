@@ -62,6 +62,8 @@ pub fn check_compatible(clips: &[StreamInfo]) -> Result<(), ConcatError> {
     if rest.is_empty() {
         return Err(ConcatError::TooFew);
     }
+    let mut ref_audio_rate = first.audio_rate;
+    let mut ref_audio_channels = first.audio_channels;
     for (index, clip) in clips.iter().enumerate().skip(1) {
         let what = if clip.codec != first.codec {
             format!("codec {} vs {}", first.codec.name(), clip.codec.name())
@@ -71,18 +73,22 @@ pub fn check_compatible(clips: &[StreamInfo]) -> Result<(), ConcatError> {
             format!("frame rate {} vs {} fps", fps_text(first.fps), fps_text(clip.fps))
         } else if clip.audio_tracks != first.audio_tracks {
             format!("audio tracks {} vs {}", first.audio_tracks, clip.audio_tracks)
-        // A side with no audio (rate 0) has nothing to compare; the track count covers that.
-        } else if clip.audio_rate != 0
-            && first.audio_rate != 0
-            && clip.audio_rate != first.audio_rate
-        {
-            format!("audio sample rate {} vs {} Hz", first.audio_rate, clip.audio_rate)
+        } else if clip.audio_rate != 0 && ref_audio_rate != 0 && clip.audio_rate != ref_audio_rate {
+            format!("audio sample rate {ref_audio_rate} vs {} Hz", clip.audio_rate)
         } else if clip.audio_channels != 0
-            && first.audio_channels != 0
-            && clip.audio_channels != first.audio_channels
+            && ref_audio_channels != 0
+            && clip.audio_channels != ref_audio_channels
         {
-            format!("audio channels {} vs {}", first.audio_channels, clip.audio_channels)
+            format!("audio channels {ref_audio_channels} vs {}", clip.audio_channels)
         } else {
+            // Remember the first known audio format even when clip 0 had 0 (unknown/gap),
+            // so later clips with conflicting sample rates or channels are still caught.
+            if ref_audio_rate == 0 && clip.audio_rate != 0 {
+                ref_audio_rate = clip.audio_rate;
+            }
+            if ref_audio_channels == 0 && clip.audio_channels != 0 {
+                ref_audio_channels = clip.audio_channels;
+            }
             continue;
         };
         return Err(ConcatError::Mismatch { index, what });
@@ -135,5 +141,17 @@ mod tests {
         assert!(check_compatible(&[HEVC_1080P60, mono]).is_err());
         let silent = StreamInfo { audio_rate: 0, audio_channels: 0, ..HEVC_1080P60 };
         assert_eq!(check_compatible(&[HEVC_1080P60, silent]), Ok(()));
+    }
+
+    #[test]
+    fn concat_compares_later_clips_even_when_first_clip_has_zero_audio_rate() {
+        let unknown = StreamInfo { audio_rate: 0, audio_channels: 0, ..HEVC_1080P60 };
+        let rate_44k = StreamInfo { audio_rate: 44_100, ..HEVC_1080P60 };
+        let err = check_compatible(&[unknown, HEVC_1080P60, rate_44k]).unwrap_err();
+        assert!(matches!(err, ConcatError::Mismatch { index: 2, .. }), "{err:?}");
+
+        let mono = StreamInfo { audio_channels: 1, ..HEVC_1080P60 };
+        let err = check_compatible(&[unknown, HEVC_1080P60, mono]).unwrap_err();
+        assert!(matches!(err, ConcatError::Mismatch { index: 2, .. }), "{err:?}");
     }
 }

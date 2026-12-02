@@ -7,8 +7,8 @@
 //! HTTP or TLS crate for this.
 
 use std::io;
-use std::path::Path;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use crate::UploadError;
 
@@ -18,53 +18,158 @@ pub const MAX_BYTES: u64 = 1_000_000_000;
 /// How long Litterbox keeps a file: the `time=72h` sent by [`upload`].
 pub const LIFETIME_SECS: u64 = 72 * 3600;
 
+/// Maximum number of characters retained from a remote error body or curl stderr.
+const MAX_ERR_CHARS: usize = 512;
+
+/// Platform null sink for discarding curl response bodies.
+const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
 const API_URL: &str = "https://litterbox.catbox.moe/resources/internals/api.php";
+const ALLOWED_LINK_PREFIX: &str = "https://litter.catbox.moe/";
+
+/// Common curl hardening flags. `-q` MUST remain the very first argument to disable `.curlrc`.
+const CURL_BASE_ARGS: &[&str] = &[
+    "-q",
+    "--globoff",
+    "--proto",
+    "=https",
+    "--proto-redir",
+    "=https",
+    "--tlsv1.2",
+    "--connect-timeout",
+    "15",
+    "--speed-limit",
+    "1024",
+    "--speed-time",
+    "30",
+];
 
 /// Uploads `path` and returns the 72-hour link. Blocking: call it off the UI thread.
 pub fn upload(path: &Path) -> Result<String, UploadError> {
-    let size = std::fs::metadata(path).map_err(|e| UploadError::Network(e.to_string()))?.len();
+    let meta = std::fs::metadata(path).map_err(|e| UploadError::Network(e.to_string()))?;
+    if !meta.is_file() {
+        return Err(UploadError::Rejected("upload path is not a regular file".into()));
+    }
+    let size = meta.len();
+    if size == 0 {
+        return Err(UploadError::Rejected("cannot upload an empty file".into()));
+    }
     if size > MAX_BYTES {
         return Err(UploadError::TooLarge { size, limit: MAX_BYTES });
     }
-    let shown = path.display().to_string();
-    // The path goes inside a quoted curl form value, so a quote would end it early.
-    if shown.contains('"') {
-        return Err(UploadError::Rejected("the file name contains a double quote".into()));
-    }
-    let name = upload_name(path);
 
-    let mut cmd = curl();
-    cmd.args(["--silent", "--show-error", "--max-time", "1800", "-F", "reqtype=fileupload", "-F"])
-        // `time=72h` is LIFETIME_SECS.
-        .args(["time=72h", "-F"])
-        // `filename=` replaces the name sent to Litterbox; the file on disk keeps its own.
-        .arg(format!("fileToUpload=@\"{shown}\";filename=\"{name}\""))
-        .arg(API_URL);
-
-    let out = cmd.output().map_err(|e| {
+    let form_field = build_form_file_arg(path)?;
+    let args = upload_args(&form_field);
+    let out = curl().args(&args).stdin(Stdio::null()).output().map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
             UploadError::Network(
                 "curl.exe was not found; it ships with Windows 10 1803 and later".into(),
             )
         } else {
-            UploadError::Network(e.to_string())
+            UploadError::Network(truncate_err(&e.to_string()))
         }
     })?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        let stderr = stderr.trim();
+        let stderr = truncate_err(stderr.trim());
         return Err(UploadError::Network(if stderr.is_empty() {
             format!("curl exited with {}", out.status)
         } else {
-            stderr.to_string()
+            stderr
         }));
     }
-    parse_response(&String::from_utf8_lossy(&out.stdout))
+    parse_upload_output(&String::from_utf8_lossy(&out.stdout), size)
+}
+
+/// Formats and escapes `fileToUpload=@"<path>";filename="<name>"` for curl's `-F` parser.
+fn build_form_file_arg(path: &Path) -> Result<String, UploadError> {
+    let Some(raw) = path.to_str() else {
+        return Err(UploadError::Rejected("file path is not valid UTF-8".into()));
+    };
+    if raw.is_empty() {
+        return Err(UploadError::Rejected("empty file path".into()));
+    }
+    if raw.chars().any(|c| matches!(c, '\0' | '\r' | '\n' | '"')) {
+        return Err(UploadError::Rejected(
+            "file path contains a disallowed character (NUL, newline, or double quote)".into(),
+        ));
+    }
+    // Avoid bare `-` which curl treats as stdin in `-F @-`.
+    let safe_path = if raw == "-" { "./-" } else { raw };
+    // Inside curl's double-quoted `-F` value, `\` introduces an escape sequence, so double it.
+    let escaped = safe_path.replace('\\', r"\\");
+    let name = upload_name(path);
+    Ok(format!(r#"fileToUpload=@"{escaped}";filename="{name}""#))
+}
+
+/// Builds the full argument list for a Litterbox upload.
+fn upload_args(form_file_arg: &str) -> Vec<String> {
+    let mut args: Vec<String> = CURL_BASE_ARGS.iter().map(|s| (*s).to_owned()).collect();
+    args.extend(
+        [
+            "--silent",
+            "--show-error",
+            "--max-time",
+            "1800",
+            "-w",
+            "\n%{http_code}",
+            "-F",
+            "reqtype=fileupload",
+            // `time=72h` is LIFETIME_SECS.
+            "-F",
+            "time=72h",
+            "-F",
+            form_file_arg,
+            "--",
+            API_URL,
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    );
+    args
+}
+
+/// Builds the full argument list for a Litterbox HEAD status check.
+fn check_args(url: &str) -> Vec<String> {
+    let mut args: Vec<String> = CURL_BASE_ARGS.iter().map(|s| (*s).to_owned()).collect();
+    args.extend(
+        [
+            "--silent",
+            "--head",
+            "--max-time",
+            "10",
+            "-o",
+            NULL_DEVICE,
+            "-w",
+            "%{http_code}",
+            "--",
+            url,
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    );
+    args
+}
+
+/// Resolves the system `curl.exe` explicitly (`%SystemRoot%\System32\curl.exe` on Windows)
+/// so a `curl.exe` planted in the working directory or `PATH` is never executed.
+fn curl_exe() -> PathBuf {
+    #[cfg(windows)]
+    {
+        let root = std::env::var_os("SystemRoot")
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| r"C:\Windows".into());
+        Path::new(&root).join("System32").join("curl.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("curl")
+    }
 }
 
 /// `curl.exe` without a console window.
 fn curl() -> Command {
-    let mut cmd = Command::new("curl.exe");
+    let mut cmd = Command::new(curl_exe());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -72,6 +177,30 @@ fn curl() -> Command {
         cmd.creation_flags(0x0800_0000);
     }
     cmd
+}
+
+/// Truncates an error message safely on a UTF-8 character boundary to at most [`MAX_ERR_CHARS`].
+fn truncate_err(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= MAX_ERR_CHARS {
+        return trimmed.to_owned();
+    }
+    let truncated: String = trimmed.chars().take(MAX_ERR_CHARS).collect();
+    format!("{truncated}...")
+}
+
+/// Returns true only for a bare HTTPS link hosted on `litter.catbox.moe` with a clean file path
+/// (no `@` userinfo, no port, no query/fragment, no whitespace/control chars, no `..`).
+#[must_use]
+pub fn is_allowed_link(url: &str) -> bool {
+    let Some(path) = url.strip_prefix(ALLOWED_LINK_PREFIX) else {
+        return false;
+    };
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.ends_with('/')
+        && !path.contains("..")
+        && path.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
 }
 
 /// Whether a shared link still works.
@@ -88,14 +217,11 @@ pub enum LinkCheck {
 /// Asks the server whether `url` is still served, with a HEAD request. Blocking: call it off the
 /// UI thread.
 pub fn check(url: &str) -> LinkCheck {
-    // Only https links, which also means nothing curl could read as an option.
-    if !url.starts_with("https://") {
+    if !is_allowed_link(url) {
         return LinkCheck::Unknown;
     }
-    let out = curl()
-        .args(["--silent", "--head", "--max-time", "10", "-o", "NUL", "-w", "%{http_code}"])
-        .args(["--url", url])
-        .output();
+    let args = check_args(url);
+    let out = curl().args(&args).stdin(Stdio::null()).output();
     match out {
         Ok(out) => classify(String::from_utf8_lossy(&out.stdout).trim()),
         Err(_) => LinkCheck::Unknown,
@@ -135,15 +261,40 @@ fn upload_name(path: &Path) -> String {
     format!("{}.{ext}", if stem.is_empty() { "clip" } else { &stem })
 }
 
-/// Litterbox replies with the bare URL on success and an error text otherwise.
+/// Parses curl stdout formatted with `-w "\n%{http_code}"` and validates both HTTP status and
+/// the returned Litterbox URL.
+fn parse_upload_output(output: &str, size: u64) -> Result<String, UploadError> {
+    let Some((body, code_raw)) = output.rsplit_once('\n') else {
+        return Err(UploadError::Rejected("malformed response from Litterbox".into()));
+    };
+    let code: u16 = code_raw
+        .trim()
+        .parse()
+        .map_err(|_| UploadError::Rejected("invalid HTTP status from Litterbox".into()))?;
+    match code {
+        200..=299 => parse_response(body),
+        413 => Err(UploadError::TooLarge { size, limit: MAX_BYTES }),
+        _ => {
+            let detail = truncate_err(body);
+            if detail.is_empty() {
+                Err(UploadError::Rejected(format!("Litterbox returned HTTP {code}")))
+            } else {
+                Err(UploadError::Rejected(format!("HTTP {code}: {detail}")))
+            }
+        }
+    }
+}
+
+/// Litterbox replies with the bare `https://litter.catbox.moe/...` URL on success and an error
+/// text otherwise.
 fn parse_response(body: &str) -> Result<String, UploadError> {
     let body = body.trim();
-    if body.starts_with("https://") && !body.contains(char::is_whitespace) {
+    if is_allowed_link(body) {
         Ok(body.to_string())
     } else if body.is_empty() {
         Err(UploadError::Rejected("empty reply from Litterbox".into()))
     } else {
-        Err(UploadError::Rejected(body.to_string()))
+        Err(UploadError::Rejected(truncate_err(body)))
     }
 }
 
@@ -160,9 +311,25 @@ mod tests {
     }
 
     #[test]
-    fn error_text_is_rejected() {
+    fn error_text_and_untrusted_hosts_are_rejected() {
         assert!(matches!(parse_response("<html>oops</html>"), Err(UploadError::Rejected(_))));
         assert!(matches!(parse_response("https://x.moe/a b"), Err(UploadError::Rejected(_))));
+        assert!(matches!(
+            parse_response("https://evil.example/abc.mp4"),
+            Err(UploadError::Rejected(_))
+        ));
+        assert!(matches!(
+            parse_response("https://litter.catbox.moe.evil.example/abc.mp4"),
+            Err(UploadError::Rejected(_))
+        ));
+        assert!(matches!(
+            parse_response("https://user@litter.catbox.moe/abc.mp4"),
+            Err(UploadError::Rejected(_))
+        ));
+        assert!(matches!(
+            parse_response("https://litter.catbox.moe/../secret"),
+            Err(UploadError::Rejected(_))
+        ));
     }
 
     #[test]
@@ -189,9 +356,11 @@ mod tests {
     }
 
     #[test]
-    fn non_https_urls_are_not_checked() {
+    fn non_allowlisted_urls_are_not_checked() {
         assert_eq!(check("http://litter.catbox.moe/a.mp4"), LinkCheck::Unknown);
         assert_eq!(check("--version"), LinkCheck::Unknown);
+        assert_eq!(check("https://example.com/a.mp4"), LinkCheck::Unknown);
+        assert_eq!(check("https://litter.catbox.moe@evil.com/a.mp4"), LinkCheck::Unknown);
     }
 
     #[test]
@@ -200,5 +369,78 @@ mod tests {
             parse_response("  \n"),
             Err(UploadError::Rejected("empty reply from Litterbox".into()))
         );
+    }
+
+    #[test]
+    fn curl_args_start_with_q_and_harden_transport() {
+        let up = upload_args(r#"fileToUpload=@"C:\\clips\\a.mp4";filename="a.mp4""#);
+        assert_eq!(up.first().map(String::as_str), Some("-q"));
+        assert!(up.contains(&"--globoff".to_owned()));
+        assert!(up.windows(2).any(|w| w == ["--proto", "=https"]));
+        assert!(up.windows(2).any(|w| w == ["--proto-redir", "=https"]));
+        assert!(up.contains(&"--tlsv1.2".to_owned()));
+        assert!(up.windows(2).any(|w| w == ["--connect-timeout", "15"]));
+        assert!(up.windows(2).any(|w| w == ["--speed-limit", "1024"]));
+        assert!(up.windows(2).any(|w| w == ["--speed-time", "30"]));
+        assert_eq!(&up[up.len() - 2..], ["--", API_URL]);
+
+        let chk = check_args("https://litter.catbox.moe/abc.mp4");
+        assert_eq!(chk.first().map(String::as_str), Some("-q"));
+        assert!(chk.windows(2).any(|w| w == ["-o", NULL_DEVICE]));
+        assert_eq!(&chk[chk.len() - 2..], ["--", "https://litter.catbox.moe/abc.mp4"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn curl_exe_resolves_to_system32() {
+        let exe = curl_exe();
+        let lower = exe.to_string_lossy().to_ascii_lowercase();
+        assert!(lower.ends_with(r"\system32\curl.exe"), "unexpected curl path: {lower}");
+    }
+
+    #[test]
+    fn form_file_arg_escapes_backslashes_and_rejects_control_or_quotes() {
+        let escaped = build_form_file_arg(Path::new(r"C:\clips\my clip.mp4")).unwrap();
+        assert_eq!(escaped, r#"fileToUpload=@"C:\\clips\\my clip.mp4";filename="my-clip.mp4""#);
+        for bad in ["bad\"quote.mp4", "bad\nline.mp4", "bad\rline.mp4", "bad\0nul.mp4"] {
+            assert!(
+                matches!(build_form_file_arg(Path::new(bad)), Err(UploadError::Rejected(_))),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_upload_output_checks_http_status_and_truncates_errors() {
+        assert_eq!(
+            parse_upload_output("https://litter.catbox.moe/ok.mp4\n200", 123),
+            Ok("https://litter.catbox.moe/ok.mp4".into())
+        );
+        assert_eq!(
+            parse_upload_output("too big\n413", 999),
+            Err(UploadError::TooLarge { size: 999, limit: MAX_BYTES })
+        );
+        let huge_err = format!("{}\n500", "x".repeat(2000));
+        let err = parse_upload_output(&huge_err, 123).unwrap_err();
+        match err {
+            UploadError::Rejected(msg) => {
+                assert!(msg.starts_with("HTTP 500: "), "{msg}");
+                assert!(msg.len() <= MAX_ERR_CHARS + 20, "untruncated error length {}", msg.len());
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn upload_rejects_empty_file_and_directory() {
+        let dir = std::env::temp_dir().join(format!("zc-litterbox-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let empty = dir.join("empty.mp4");
+        std::fs::write(&empty, b"").unwrap();
+
+        assert!(matches!(upload(&dir), Err(UploadError::Rejected(_))));
+        assert!(matches!(upload(&empty), Err(UploadError::Rejected(_))));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -89,3 +89,20 @@ impl Destination for YouTube {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_redacts_byo_client_secret() {
+        let creds = ByoCredentials {
+            client_id: "public-client-id".into(),
+            client_secret: "SUPER_SECRET_VALUE".into(),
+        };
+        let rendered = format!("{creds:?}");
+        assert!(rendered.contains("public-client-id"), "{rendered}");
+        assert!(rendered.contains("<redacted>"), "{rendered}");
+        assert!(!rendered.contains("SUPER_SECRET_VALUE"), "{rendered}");
+    }
+}

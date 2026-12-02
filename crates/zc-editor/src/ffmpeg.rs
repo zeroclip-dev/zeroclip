@@ -5,18 +5,20 @@
 //! the source is never overwritten, and is only removed once the export has been
 //! verified to play.
 
+use std::borrow::Cow;
 use std::ffi::OsString;
 use std::io::{BufRead as _, BufReader, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use zc_core::Hns;
 use zc_core::media::Codec;
 
 use crate::concat::StreamInfo;
+use crate::waveform::RmsAccumulator;
 
 /// The ffmpeg executable name on this platform.
 const EXE: &str = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
@@ -30,19 +32,31 @@ pub struct Ffmpeg {
     pub exe: PathBuf,
 }
 
-/// Why an ffmpeg job failed.
+/// Why an ffmpeg or ffprobe job failed.
 #[derive(Debug, thiserror::Error)]
 pub enum FfmpegError {
     /// No `ffmpeg.exe` on `PATH` or in the configured location.
     #[error("ffmpeg was not found; install it or set its location in Settings")]
     NotFound,
-    /// Couldn't start the process.
+    /// No `ffprobe.exe` beside the located `ffmpeg.exe`.
+    #[error("ffprobe was not found beside ffmpeg")]
+    ProbeNotFound,
+    /// Couldn't start ffmpeg.
     #[error("couldn't run ffmpeg: {0}")]
     Io(#[from] std::io::Error),
+    /// Couldn't start ffprobe.
+    #[error("couldn't run ffprobe: {0}")]
+    ProbeIo(#[source] std::io::Error),
     /// ffmpeg exited with an error; `stderr` is its last lines.
     #[error("ffmpeg failed: {stderr}")]
     Failed {
         /// The tail of ffmpeg's stderr.
+        stderr: String,
+    },
+    /// ffprobe exited with an error; `stderr` is its last lines.
+    #[error("ffprobe failed: {stderr}")]
+    ProbeFailed {
+        /// The tail of ffprobe's stderr.
         stderr: String,
     },
     /// Export was cancelled by the user.
@@ -207,10 +221,13 @@ impl Ffmpeg {
         cancel: &CancelToken,
         on_progress: &dyn Fn(f32),
     ) -> Result<(), FfmpegError> {
-        // The list lives in the temp dir under a pid+time name, so runs never collide.
+        static CONCAT_SEQ: AtomicU64 = AtomicU64::new(0);
+        // The list lives in the temp dir under a pid+time+seq name, so concurrent runs never collide.
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let seq = CONCAT_SEQ.fetch_add(1, Ordering::Relaxed);
         let list = std::env::temp_dir()
-            .join(format!("zeroclip-concat-{}-{nanos}.txt", std::process::id()));
+            .join(format!("zeroclip-concat-{}-{nanos}-{seq}.txt", std::process::id()));
+        let _cleanup = TempFileGuard(list.clone());
         // The list sits in the temp dir, so a relative input would resolve against the wrong place.
         let body: String = inputs
             .iter()
@@ -218,10 +235,7 @@ impl Ffmpeg {
             .collect();
         std::fs::write(&list, body)?;
         let args = with_progress_args(concat_args(&list, output));
-        let result = run_with_progress(&self.exe, &args, expected_duration, cancel, on_progress);
-        // The list is scratch; failing to delete it must not fail the export.
-        let _ = std::fs::remove_file(&list);
-        result
+        run_with_progress(&self.exe, &args, expected_duration, cancel, on_progress)
     }
 
     /// Remuxes a fragmented recording into a plain MP4 with the index up front, for sharing.
@@ -260,24 +274,27 @@ impl Ffmpeg {
     /// times of `path` (ffprobe, demux only).
     ///
     /// # Errors
-    /// See [`FfmpegError`]. A video codec other than H.264, HEVC or AV1 is `Failed`.
+    /// See [`FfmpegError`]. A video codec other than H.264, HEVC or AV1 is `ProbeFailed`.
     pub fn probe(&self, path: &Path) -> Result<ProbeInfo, FfmpegError> {
         let ffprobe = self.exe.with_file_name(PROBE_EXE);
-        let streams = run_for(&ffprobe, &stream_args(path), Some(PROBE_LIMIT), None)?;
-        let (stream, duration, start) = parse_streams(&String::from_utf8_lossy(&streams))
-            .map_err(|stderr| FfmpegError::Failed { stderr })?;
-        let packets = run_for(&ffprobe, &keyframe_args(path), Some(PROBE_LIMIT), None)?;
-        let keyframes = parse_keyframes(&String::from_utf8_lossy(&packets), start);
-        let audio_names = parse_audio_names(&String::from_utf8_lossy(&streams));
-        // A second, small query: the format section of the first one would blur which `duration`
-        // belongs to which stream. An unreadable span just means that track gets the whole clip.
-        let spans = run_for(&ffprobe, &audio_span_args(path), Some(PROBE_LIMIT), None)
-            .map(|out| parse_audio_spans(&String::from_utf8_lossy(&out)))
-            .unwrap_or_default();
-        let audio_spans = (0..usize::from(stream.audio_tracks))
-            .map(|i| spans.get(i).copied().flatten().unwrap_or((Hns::ZERO, duration)))
+        let streams = run_probe(&ffprobe, &stream_args(path))?;
+        let streams_text = String::from_utf8_lossy(&streams);
+        let parsed = parse_probe_streams(&streams_text)
+            .map_err(|stderr| FfmpegError::ProbeFailed { stderr })?;
+        let packets = run_probe(&ffprobe, &keyframe_args(path))?;
+        let keyframes = parse_keyframes(&String::from_utf8_lossy(&packets), parsed.start);
+        let audio_spans = (0..usize::from(parsed.stream.audio_tracks))
+            .map(|i| {
+                parsed.audio_spans.get(i).copied().flatten().unwrap_or((Hns::ZERO, parsed.duration))
+            })
             .collect();
-        Ok(ProbeInfo { stream, duration, keyframes, audio_names, audio_spans })
+        Ok(ProbeInfo {
+            stream: parsed.stream,
+            duration: parsed.duration,
+            keyframes,
+            audio_names: parsed.audio_names,
+            audio_spans,
+        })
     }
 
     /// Writes the frame of `input` at `at` to `output` as a small JPEG, for the clip list.
@@ -390,6 +407,8 @@ impl Ffmpeg {
     /// Decodes the first audio track to mono f32 samples at `sample_rate`, for the waveform.
     /// A clip without audio is an `Err`; callers treat that as "no waveform".
     ///
+    /// Prefer [`Self::audio_waveform`] / [`Self::track_waveform`] for bounded-memory streaming.
+    ///
     /// # Errors
     /// See [`FfmpegError`].
     pub fn audio_samples(&self, path: &Path, sample_rate: u32) -> Result<Vec<f32>, FfmpegError> {
@@ -397,6 +416,8 @@ impl Ffmpeg {
     }
 
     /// Like [`Self::audio_samples`] for audio track `track` (0-based), for a per-track waveform.
+    ///
+    /// Prefer [`Self::track_waveform`] for bounded-memory streaming.
     ///
     /// # Errors
     /// See [`FfmpegError`].
@@ -407,16 +428,46 @@ impl Ffmpeg {
         sample_rate: u32,
         stop: &dyn Fn() -> bool,
     ) -> Result<Vec<f32>, FfmpegError> {
-        let mut args = common_args();
-        args.push("-i".into());
-        args.push(os(path));
-        args.push("-map".into());
-        args.push(format!("0:a:{track}").into());
-        args.extend(["-ac", "1", "-ar"].map(OsString::from));
-        args.push(sample_rate.to_string().into());
-        args.extend(["-f", "f32le", "-"].map(OsString::from));
-        let bytes = run_for(&self.exe, &args, None, Some(stop))?;
+        let args = waveform_decode_args(path, track, sample_rate);
+        let bytes = run_for(&self.exe, &args, Some(WAVEFORM_LIMIT), Some(stop))?;
         Ok(f32_samples(&bytes))
+    }
+
+    /// Streams the first audio track into an online RMS accumulator and returns `buckets` peaks
+    /// using bounded memory (~128 KiB regardless of clip length).
+    ///
+    /// # Errors
+    /// See [`FfmpegError`].
+    pub fn audio_waveform(
+        &self,
+        path: &Path,
+        sample_rate: u32,
+        buckets: usize,
+    ) -> Result<Vec<f32>, FfmpegError> {
+        self.track_waveform(path, 0, sample_rate, buckets, &|| false)
+    }
+
+    /// Streams audio track `track` (0-based) directly from `ffmpeg` stdout in 64 KiB chunks into
+    /// an [`RmsAccumulator`], avoiding buffering the decoded PCM track in memory.
+    ///
+    /// # Errors
+    /// See [`FfmpegError`].
+    pub fn track_waveform(
+        &self,
+        path: &Path,
+        track: usize,
+        sample_rate: u32,
+        buckets: usize,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Vec<f32>, FfmpegError> {
+        if stop() {
+            return Err(FfmpegError::Cancelled);
+        }
+        if buckets == 0 {
+            return Ok(Vec::new());
+        }
+        let args = waveform_decode_args(path, track, sample_rate);
+        stream_waveform(&self.exe, &args, buckets, WAVEFORM_LIMIT, stop)
     }
 }
 
@@ -460,6 +511,146 @@ fn run(exe: &Path, args: &[OsString]) -> Result<Vec<u8>, FfmpegError> {
 /// thread (and the clip's tab) forever.
 const PROBE_LIMIT: Duration = Duration::from_secs(60);
 
+/// How long a waveform decode may take before it is killed.
+const WAVEFORM_LIMIT: Duration = Duration::from_secs(120);
+
+/// Chunk size (64 KiB) for streaming raw `f32le` PCM from ffmpeg stdout into [`RmsAccumulator`].
+const WAVEFORM_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Removes a scratch file on drop, including on early error returns or panics.
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Clears `CancelToken::active_pid` on drop so a finished or errored process PID is never stale.
+struct ActivePidGuard<'a>(&'a AtomicU32);
+
+impl Drop for ActivePidGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(0, Ordering::Release);
+    }
+}
+
+/// Arguments for decoding audio track `track` to mono `f32le` PCM on stdout.
+fn waveform_decode_args(path: &Path, track: usize, sample_rate: u32) -> Vec<OsString> {
+    let rate = sample_rate.max(1);
+    let mut args = common_args();
+    args.extend(["-threads", "1", "-i"].map(OsString::from));
+    args.push(os(path));
+    args.extend(["-vn", "-sn", "-dn", "-map"].map(OsString::from));
+    args.push(format!("0:a:{track}").into());
+    args.extend(["-ac", "1", "-ar"].map(OsString::from));
+    args.push(rate.to_string().into());
+    args.extend(["-f", "f32le", "-"].map(OsString::from));
+    args
+}
+
+/// Runs `ffprobe`, mapping errors to the `Probe*` variants of [`FfmpegError`].
+fn run_probe(ffprobe: &Path, args: &[OsString]) -> Result<Vec<u8>, FfmpegError> {
+    run_for(ffprobe, args, Some(PROBE_LIMIT), None).map_err(|err| match err {
+        FfmpegError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
+            FfmpegError::ProbeNotFound
+        }
+        FfmpegError::Io(io) => FfmpegError::ProbeIo(io),
+        FfmpegError::Failed { stderr } => FfmpegError::ProbeFailed { stderr },
+        other => other,
+    })
+}
+
+/// Streams raw `f32le` PCM stdout from `exe` in 64 KiB chunks directly into [`RmsAccumulator`].
+fn stream_waveform(
+    exe: &Path,
+    args: &[OsString],
+    buckets: usize,
+    limit: Duration,
+    stop: &dyn Fn() -> bool,
+) -> Result<Vec<f32>, FfmpegError> {
+    if stop() {
+        return Err(FfmpegError::Cancelled);
+    }
+    let mut cmd = Command::new(exe);
+    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW (winbase.h): release builds are GUI-subsystem, so without this every
+        // job would flash a console window.
+        // https://learn.microsoft.com/windows/win32/procthread/process-creation-flags
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd.spawn()?;
+    let abort = Arc::new(AtomicBool::new(false));
+    let stdout_rx = {
+        let stdout = child.stdout.take();
+        let abort = Arc::clone(&abort);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut acc = RmsAccumulator::new(buckets);
+            if let Some(mut pipe) = stdout {
+                let mut buf = vec![0u8; WAVEFORM_CHUNK_BYTES];
+                loop {
+                    if abort.load(Ordering::Acquire) {
+                        break;
+                    }
+                    match pipe.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => acc.push_f32le_bytes(&buf[..n]),
+                    }
+                }
+            }
+            let _ = tx.send(acc.finish());
+        });
+        rx
+    };
+    let stderr_rx = {
+        let stderr = child.stderr.take();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = stderr {
+                let _ = pipe.read_to_end(&mut bytes);
+            }
+            let _ = tx.send(bytes);
+        });
+        rx
+    };
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break Some(status);
+        }
+        if stop() {
+            abort.store(true, Ordering::Release);
+            kill_tree(&mut child);
+            let _ = child.wait();
+            return Err(FfmpegError::Cancelled);
+        }
+        if started.elapsed() >= limit {
+            abort.store(true, Ordering::Release);
+            kill_tree(&mut child);
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let pipe_wait = Duration::from_secs(5);
+    let peaks = stdout_rx.recv_timeout(pipe_wait).unwrap_or_default();
+    let stderr = stderr_rx.recv_timeout(pipe_wait).unwrap_or_default();
+    match status {
+        Some(status) if status.success() => Ok(peaks),
+        Some(_) => {
+            Err(FfmpegError::Failed { stderr: last_lines(&String::from_utf8_lossy(&stderr), 20) })
+        }
+        None => {
+            Err(FfmpegError::Failed { stderr: format!("timed out after {} s", limit.as_secs()) })
+        }
+    }
+}
+
 /// [`run`], killing the process and failing when it is still going after `limit`, or as soon as
 /// `stop` returns true ([`FfmpegError::Cancelled`]).
 fn run_for(
@@ -468,6 +659,9 @@ fn run_for(
     limit: Option<Duration>,
     stop: Option<&dyn Fn() -> bool>,
 ) -> Result<Vec<u8>, FfmpegError> {
+    if stop.is_some_and(|stop| stop()) {
+        return Err(FfmpegError::Cancelled);
+    }
     let mut cmd = Command::new(exe);
     cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
@@ -575,10 +769,18 @@ fn run_with_progress(
     }
     let mut child = cmd.spawn()?;
     cancel.active_pid.store(child.id(), Ordering::Release);
+    let _pid_guard = ActivePidGuard(&cancel.active_pid);
+    if cancel.is_cancelled() {
+        cancel.active_pid.store(0, Ordering::Release);
+        kill_tree(&mut child);
+        let _ = child.wait();
+        return Err(FfmpegError::Cancelled);
+    }
 
     let (prog_tx, prog_rx) = std::sync::mpsc::channel::<Hns>();
+    let (stdout_done_tx, stdout_done_rx) = std::sync::mpsc::channel::<()>();
     let stdout = child.stdout.take();
-    let stdout_thread = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         if let Some(out) = stdout {
             let reader = BufReader::new(out);
             for line in reader.lines().map_while(Result::ok) {
@@ -587,6 +789,7 @@ fn run_with_progress(
                 }
             }
         }
+        let _ = stdout_done_tx.send(());
     });
 
     let stderr_rx = {
@@ -607,25 +810,25 @@ fn run_with_progress(
     let status = loop {
         while let Ok(t) = prog_rx.try_recv() {
             let frac = (t.ticks() as f32 / denom).clamp(0.0, 1.0);
-            if frac - last_sent >= 0.005 || frac >= 1.0 {
+            if frac - last_sent >= 0.005 || (frac >= 1.0 && last_sent < 1.0) {
                 last_sent = frac;
                 on_progress(frac);
             }
         }
         if cancel.is_cancelled() {
+            cancel.active_pid.store(0, Ordering::Release);
             kill_tree(&mut child);
             let _ = child.wait();
-            cancel.active_pid.store(0, Ordering::Release);
-            let _ = stdout_thread.join();
+            let _ = stdout_done_rx.recv_timeout(Duration::from_secs(1));
             return Err(FfmpegError::Cancelled);
         }
         if let Some(status) = child.try_wait()? {
+            cancel.active_pid.store(0, Ordering::Release);
             break status;
         }
         std::thread::sleep(Duration::from_millis(25));
     };
-    cancel.active_pid.store(0, Ordering::Release);
-    let _ = stdout_thread.join();
+    let _ = stdout_done_rx.recv_timeout(Duration::from_secs(5));
     while let Ok(t) = prog_rx.try_recv() {
         let frac = (t.ticks() as f32 / denom).clamp(0.0, 1.0);
         if frac > last_sent {
@@ -688,13 +891,15 @@ fn parse_shimgen_target(help: &str) -> Option<PathBuf> {
         .filter(|p| !p.as_os_str().is_empty())
 }
 
-/// Kills `pid` and its child processes on Windows.
+/// Kills `pid` and its child processes on Windows without blocking the caller.
 fn kill_pid_tree(pid: u32) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
         let taskkill = Path::new(&root).join("System32").join("taskkill.exe");
+        // Non-blocking spawn: `CancelToken::cancel` may be invoked on the UI thread, and on
+        // Windows dropping the `Child` handle closes it without leaving a zombie process.
         let _ = Command::new(taskkill)
             .args(["/F", "/T", "/PID"])
             .arg(pid.to_string())
@@ -702,7 +907,7 @@ fn kill_pid_tree(pid: u32) {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .creation_flags(0x0800_0000)
-            .status();
+            .spawn();
     }
     #[cfg(not(windows))]
     let _ = pid;
@@ -730,15 +935,21 @@ fn last_lines(text: &str, n: usize) -> String {
     lines[lines.len().saturating_sub(n)..].join("\n")
 }
 
-/// ffprobe arguments listing every stream's type and the first video stream's shape, plus the
-/// container duration and start time. Parsed by [`parse_streams`].
+/// Parses a finite `f64`, rejecting `NaN`, `inf`, `-inf`, and `N/A`.
+fn parse_finite_f64(value: &str) -> Option<f64> {
+    value.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// ffprobe arguments listing every stream's type, shape, per-stream start/duration, and handler
+/// name plus the container duration and start time, wrapped in `[STREAM]` / `[FORMAT]` sections.
+/// Parsed by [`parse_probe_streams`].
 fn stream_args(path: &Path) -> Vec<OsString> {
     let mut args: Vec<OsString> = ["-v", "error", "-show_entries"].map(OsString::from).to_vec();
     args.push(
-        "stream=codec_type,codec_name,width,height,avg_frame_rate,sample_rate,channels:stream_tags=handler_name:format=duration,start_time"
+        "stream=codec_type,codec_name,width,height,avg_frame_rate,sample_rate,channels,start_time,duration:stream_tags=handler_name:format=duration,start_time"
             .into(),
     );
-    args.extend(["-of", "default=noprint_wrappers=1"].map(OsString::from));
+    args.extend(["-of", "default=noprint_wrappers=0"].map(OsString::from));
     args.push(os(path));
     args
 }
@@ -754,10 +965,245 @@ fn keyframe_args(path: &Path) -> Vec<OsString> {
     args
 }
 
-/// Parses `default=noprint_wrappers=1` output for [`STREAM_ENTRIES`]. Returns the stream info,
-/// the container duration and its start time. Each stream block starts with `codec_name`, then
-/// `codec_type` (ffprobe's order, checked against real ffprobe 8 output).
+/// Combined result of parsing the single `stream_args` ffprobe call.
+struct ParsedStreams {
+    stream: StreamInfo,
+    duration: Hns,
+    start: Hns,
+    audio_names: Vec<String>,
+    audio_spans: Vec<Option<(Hns, Hns)>>,
+}
+
+/// Parses `default=noprint_wrappers=0` (section-aware `[STREAM]`/`[FORMAT]`) or legacy unwrapped
+/// ffprobe output into video/audio stream info, container duration/start, audio names, and spans.
+fn parse_probe_streams(text: &str) -> Result<ParsedStreams, String> {
+    let has_sections = text.lines().any(|l| matches!(l.trim(), "[STREAM]" | "[FORMAT]"));
+    if !has_sections {
+        let (stream, duration, start) = parse_streams_unwrapped(text)?;
+        let audio_names = parse_audio_names(text);
+        return Ok(ParsedStreams { stream, duration, start, audio_names, audio_spans: Vec::new() });
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        None,
+        Stream,
+        Format,
+    }
+
+    #[derive(Default)]
+    struct StreamBlock<'a> {
+        codec_name: Option<&'a str>,
+        codec_type: Option<&'a str>,
+        width: Option<&'a str>,
+        height: Option<&'a str>,
+        fps_rate: Option<&'a str>,
+        sample_rate: Option<u32>,
+        channels: Option<u8>,
+        start_time: Option<f64>,
+        duration: Option<f64>,
+        handler_name: Option<&'a str>,
+    }
+
+    let mut section = Section::None;
+    let mut block = StreamBlock::default();
+    let mut video_seen = false;
+    let mut codec_name = None;
+    let mut width = None;
+    let mut height = None;
+    let mut fps_rate = None;
+    let mut audio = 0usize;
+    let mut audio_rate = None;
+    let mut audio_channels = None;
+    let mut audio_names = Vec::new();
+    let mut audio_spans = Vec::new();
+    let mut format_duration = None;
+    let mut format_start = None;
+
+    let flush_stream = |blk: &mut StreamBlock<'_>,
+                        video_seen: &mut bool,
+                        codec_name: &mut Option<String>,
+                        width: &mut Option<String>,
+                        height: &mut Option<String>,
+                        fps_rate: &mut Option<String>,
+                        audio: &mut usize,
+                        audio_rate: &mut Option<u32>,
+                        audio_channels: &mut Option<u8>,
+                        audio_names: &mut Vec<String>,
+                        audio_spans: &mut Vec<Option<(Hns, Hns)>>| {
+        let finished = std::mem::take(blk);
+        match finished.codec_type {
+            Some("video") if !*video_seen => {
+                *video_seen = true;
+                *codec_name = finished.codec_name.map(str::to_owned);
+                *width = finished.width.map(str::to_owned);
+                *height = finished.height.map(str::to_owned);
+                *fps_rate = finished.fps_rate.map(str::to_owned);
+            }
+            Some("audio") => {
+                if *audio == 0 {
+                    *audio_rate = finished.sample_rate;
+                    *audio_channels = finished.channels;
+                }
+                *audio += 1;
+                let name = finished
+                    .handler_name
+                    .filter(|&h| h != "SoundHandler")
+                    .unwrap_or_default()
+                    .to_owned();
+                audio_names.push(name);
+                let span = match (finished.start_time, finished.duration) {
+                    (Some(s), Some(d)) if d >= 0.0 => {
+                        Some((Hns::from_secs_f64(s), Hns::from_secs_f64(d)))
+                    }
+                    _ => None,
+                };
+                audio_spans.push(span);
+            }
+            _ => {}
+        }
+    };
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        match line {
+            "[STREAM]" => {
+                if section == Section::Stream {
+                    flush_stream(
+                        &mut block,
+                        &mut video_seen,
+                        &mut codec_name,
+                        &mut width,
+                        &mut height,
+                        &mut fps_rate,
+                        &mut audio,
+                        &mut audio_rate,
+                        &mut audio_channels,
+                        &mut audio_names,
+                        &mut audio_spans,
+                    );
+                }
+                section = Section::Stream;
+                continue;
+            }
+            "[/STREAM]" => {
+                if section == Section::Stream {
+                    flush_stream(
+                        &mut block,
+                        &mut video_seen,
+                        &mut codec_name,
+                        &mut width,
+                        &mut height,
+                        &mut fps_rate,
+                        &mut audio,
+                        &mut audio_rate,
+                        &mut audio_channels,
+                        &mut audio_names,
+                        &mut audio_spans,
+                    );
+                }
+                section = Section::None;
+                continue;
+            }
+            "[FORMAT]" => {
+                if section == Section::Stream {
+                    flush_stream(
+                        &mut block,
+                        &mut video_seen,
+                        &mut codec_name,
+                        &mut width,
+                        &mut height,
+                        &mut fps_rate,
+                        &mut audio,
+                        &mut audio_rate,
+                        &mut audio_channels,
+                        &mut audio_names,
+                        &mut audio_spans,
+                    );
+                }
+                section = Section::Format;
+                continue;
+            }
+            "[/FORMAT]" => {
+                section = Section::None;
+                continue;
+            }
+            _ => {}
+        }
+        let Some((key, value)) = raw_line.split_once('=') else { continue };
+        match section {
+            Section::Stream => match key {
+                "codec_name" => block.codec_name = Some(value),
+                "codec_type" => block.codec_type = Some(value),
+                "width" => block.width = Some(value),
+                "height" => block.height = Some(value),
+                "avg_frame_rate" => block.fps_rate = Some(value),
+                "sample_rate" => block.sample_rate = value.parse::<u32>().ok(),
+                "channels" => block.channels = value.parse::<u8>().ok(),
+                "start_time" => block.start_time = parse_finite_f64(value),
+                "duration" => block.duration = parse_finite_f64(value),
+                "TAG:handler_name" => block.handler_name = Some(value),
+                _ => {}
+            },
+            Section::Format => match key {
+                "duration" => format_duration = parse_finite_f64(value),
+                "start_time" => format_start = parse_finite_f64(value),
+                _ => {}
+            },
+            Section::None => {}
+        }
+    }
+    if section == Section::Stream {
+        flush_stream(
+            &mut block,
+            &mut video_seen,
+            &mut codec_name,
+            &mut width,
+            &mut height,
+            &mut fps_rate,
+            &mut audio,
+            &mut audio_rate,
+            &mut audio_channels,
+            &mut audio_names,
+            &mut audio_spans,
+        );
+    }
+
+    let codec = match codec_name.as_deref().ok_or("no video stream")? {
+        "h264" => Codec::H264,
+        "hevc" => Codec::Hevc,
+        "av1" => Codec::Av1,
+        other => return Err(format!("unsupported video codec {other}")),
+    };
+    let size = (parse_dim(width.as_deref())?, parse_dim(height.as_deref())?);
+    let fps = fps_rate.as_deref().and_then(parse_rate).unwrap_or((0, 0));
+    let duration = format_duration.ok_or("no duration")?;
+    if !duration.is_finite() || duration <= 0.0 {
+        return Err(format!("invalid duration {duration}"));
+    }
+    let duration = Hns::from_secs_f64(duration);
+    let start = Hns::from_secs_f64(format_start.unwrap_or(0.0));
+    let stream = StreamInfo {
+        codec,
+        size,
+        fps,
+        audio_tracks: u8::try_from(audio).unwrap_or(u8::MAX),
+        audio_rate: audio_rate.unwrap_or(0),
+        audio_channels: audio_channels.unwrap_or(0),
+    };
+    Ok(ParsedStreams { stream, duration, start, audio_names, audio_spans })
+}
+
+/// Parses `default=noprint_wrappers=0` or `default=noprint_wrappers=1` stream output.
+/// Returns the stream info, the container duration and its start time.
+#[cfg(test)]
 fn parse_streams(text: &str) -> Result<(StreamInfo, Hns, Hns), String> {
+    let parsed = parse_probe_streams(text)?;
+    Ok((parsed.stream, parsed.duration, parsed.start))
+}
+
+/// Legacy unwrapped (`default=noprint_wrappers=1`) parser.
+fn parse_streams_unwrapped(text: &str) -> Result<(StreamInfo, Hns, Hns), String> {
     let mut video_seen = false;
     let mut in_first_video = false;
     let mut codec_name = None;
@@ -780,6 +1226,7 @@ fn parse_streams(text: &str) -> Result<(StreamInfo, Hns, Hns), String> {
             "codec_name" => {
                 block_codec = Some(value);
                 in_first_video = false;
+                in_first_audio = false;
             }
             "codec_type" => {
                 in_first_audio = value == "audio" && audio == 0;
@@ -798,8 +1245,8 @@ fn parse_streams(text: &str) -> Result<(StreamInfo, Hns, Hns), String> {
             "sample_rate" if in_first_audio => audio_rate = value.parse::<u32>().ok(),
             "channels" if in_first_audio => audio_channels = value.parse::<u8>().ok(),
             // Only the format section asks for these, and it comes after every stream block.
-            "duration" => duration = value.parse::<f64>().ok(),
-            "start_time" => start = value.parse::<f64>().ok(),
+            "duration" => duration = parse_finite_f64(value),
+            "start_time" => start = parse_finite_f64(value),
             _ => {}
         }
     }
@@ -829,27 +1276,65 @@ fn parse_streams(text: &str) -> Result<(StreamInfo, Hns, Hns), String> {
     Ok((stream, duration, start))
 }
 
-/// ffprobe arguments for each audio stream's start time and duration, in stream order.
-fn audio_span_args(path: &Path) -> Vec<OsString> {
-    let mut args: Vec<OsString> =
-        ["-v", "error", "-select_streams", "a", "-show_entries"].map(OsString::from).to_vec();
-    args.push("stream=start_time,duration".into());
-    args.extend(["-of", "default=noprint_wrappers=1"].map(OsString::from));
-    args.push(os(path));
-    args
-}
-
-/// Start and length of each audio stream from [`audio_span_args`] output. `None` for a stream
-/// whose values ffprobe reports as `N/A`.
+/// Start and length of each audio stream from ffprobe output. `None` for a stream whose values
+/// ffprobe reports as `N/A`, non-finite, or missing `start_time`.
+#[cfg(test)]
 fn parse_audio_spans(text: &str) -> Vec<Option<(Hns, Hns)>> {
+    if text.lines().any(|l| l.trim() == "[STREAM]") {
+        let mut spans = Vec::new();
+        let mut in_stream = false;
+        let mut is_non_audio = false;
+        let mut start = None;
+        let mut dur = None;
+        for raw_line in text.lines() {
+            let line = raw_line.trim();
+            match line {
+                "[STREAM]" => {
+                    in_stream = true;
+                    is_non_audio = false;
+                    start = None;
+                    dur = None;
+                }
+                "[/STREAM]" => {
+                    if in_stream && !is_non_audio {
+                        spans.push(match (start, dur) {
+                            (Some(s), Some(d)) if d >= 0.0 => {
+                                Some((Hns::from_secs_f64(s), Hns::from_secs_f64(d)))
+                            }
+                            _ => None,
+                        });
+                    }
+                    in_stream = false;
+                }
+                _ if in_stream => {
+                    if let Some((key, value)) = raw_line.split_once('=') {
+                        match key {
+                            "codec_type" if value != "audio" => is_non_audio = true,
+                            "start_time" => start = parse_finite_f64(value),
+                            "duration" => dur = parse_finite_f64(value),
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        return spans;
+    }
+
     let mut spans: Vec<(Option<f64>, Option<f64>)> = Vec::new();
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else { continue };
         match key {
-            "start_time" => spans.push((value.parse().ok(), None)),
+            "start_time" => spans.push((parse_finite_f64(value), None)),
             "duration" => {
-                if let Some(last) = spans.last_mut() {
-                    last.1 = value.parse().ok();
+                let d = parse_finite_f64(value).filter(|&v| v >= 0.0);
+                // If a stream emitted `duration=` without a preceding `start_time=`, push a new
+                // `(None, d)` slot instead of overwriting the previous stream's duration.
+                if let Some(last) = spans.last_mut().filter(|last| last.1.is_none()) {
+                    last.1 = d;
+                } else {
+                    spans.push((None, d));
                 }
             }
             _ => {}
@@ -867,6 +1352,11 @@ fn parse_audio_names(text: &str) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     let mut in_audio = false;
     for line in text.lines() {
+        let trimmed = line.trim();
+        if matches!(trimmed, "[STREAM]" | "[/STREAM]" | "[FORMAT]" | "[/FORMAT]") {
+            in_audio = false;
+            continue;
+        }
         let Some((key, value)) = line.split_once('=') else { continue };
         match key {
             "codec_name" => in_audio = false,
@@ -904,8 +1394,9 @@ fn parse_rate(rate: &str) -> Option<(u32, u32)> {
     Some((num / a, den / a))
 }
 
-/// Parses `pts_time,flags` CSV lines from [`KEYFRAME_ENTRIES`]. Keeps keyframes (flags start with
-/// `K`), subtracts `start` (ffmpeg's `-ss` counts from the first frame), and sorts.
+/// Parses `pts_time,flags` CSV lines from [`keyframe_args`]. Keeps keyframes (flags start with
+/// `K`), subtracts `start` (ffmpeg's `-ss` counts from the first frame), clamps negative PTS to
+/// `Hns::ZERO`, and sorts.
 fn parse_keyframes(text: &str, start: Hns) -> Vec<Hns> {
     let mut keys: Vec<Hns> = text
         .lines()
@@ -914,8 +1405,8 @@ fn parse_keyframes(text: &str, start: Hns) -> Vec<Hns> {
             if !flags.starts_with('K') {
                 return None;
             }
-            let secs: f64 = pts.parse().ok()?;
-            Some(Hns::from_secs_f64(secs) - start)
+            let secs = parse_finite_f64(pts)?;
+            Some((Hns::from_secs_f64(secs) - start).max(Hns::ZERO))
         })
         .collect();
     keys.sort();
@@ -936,47 +1427,98 @@ fn common_args() -> Vec<OsString> {
         .collect()
 }
 
-/// The GPU encoder vendor ffmpeg can actually use here (`nvenc`, `amf` or `qsv`), once probed.
-static GPU: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
-/// CPU encoder thread cap; `0` lets the encoder choose.
-static THREADS: AtomicU32 = AtomicU32::new(0);
+/// Default AAC bitrate (bits/s) when a caller passes `0` (unknown source bitrate).
+const DEFAULT_AUDIO_BITRATE_BPS: u32 = 160_000;
+
+/// Maximum time allowed for probing one GPU video encoder (`h264_*` / `hevc_*`).
+const GPU_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Resolved video encoder configuration for a single export or command build.
+///
+/// Snapshot this once at the start of a multi-piece export via [`encode_snapshot`] so a
+/// background GPU probe finishing mid-export never mixes CPU and GPU segments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct EncodeSnapshot {
+    /// Probed GPU vendor for H.264 (`"nvenc"`, `"amf"`, or `"qsv"`), or `None` for `libx264`.
+    pub h264_gpu: Option<&'static str>,
+    /// Probed GPU vendor for HEVC (`"nvenc"`, `"amf"`, or `"qsv"`), or `None` for `libx265`.
+    pub hevc_gpu: Option<&'static str>,
+    /// CPU encoder thread cap; `0` lets the encoder choose.
+    pub threads: u32,
+}
+
+/// Shared resolved encoder state updated by [`set_encode`].
+static ENCODE_STATE: std::sync::Mutex<EncodeSnapshot> =
+    std::sync::Mutex::new(EncodeSnapshot { h264_gpu: None, hevc_gpu: None, threads: 0 });
+/// Generation counter incremented on every [`set_encode`] call so stale probes never overwrite
+/// newer settings.
+static ENCODE_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Returns a consistent snapshot of the current resolved encoder settings.
+#[must_use]
+pub fn encode_snapshot() -> EncodeSnapshot {
+    *ENCODE_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// Sets how exports re-encode video (only exact cuts and gaps re-encode; stream copies don't).
-/// With `gpu`, probes NVIDIA, AMD then Intel encoders in the background and uses the first that
-/// works, falling back to the CPU until then or if none does. `threads` caps CPU encoding (`0` =
-/// auto).
+/// With `gpu`, probes NVIDIA, AMD then Intel encoders separately for H.264 and HEVC in the
+/// background (so H.264-only GPUs fall back cleanly to `libx265` for HEVC) with a 10 s timeout
+/// per probe, falling back to CPU until probing completes or if none works. `threads` caps CPU
+/// encoding (`0` = auto).
 pub fn set_encode(exe: Option<&Path>, gpu: bool, threads: u32) {
-    THREADS.store(threads, Ordering::Relaxed);
-    if let Ok(mut g) = GPU.lock() {
-        *g = None;
-    }
+    let generation = {
+        let mut state = ENCODE_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let next = ENCODE_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        *state = EncodeSnapshot { h264_gpu: None, hevc_gpu: None, threads };
+        next
+    };
     let Some(exe) = exe.filter(|_| gpu).map(Path::to_path_buf) else { return };
     std::thread::spawn(move || {
-        let found = ["nvenc", "amf", "qsv"].into_iter().find(|v| {
-            let mut args = common_args();
-            args.extend(
-                ["-f", "lavfi", "-i", "color=c=black:s=256x256:r=30:d=0.2", "-c:v"]
-                    .map(OsString::from),
-            );
-            args.push(format!("h264_{v}").into());
-            args.extend(["-f", "null", "-"].map(OsString::from));
-            run(&exe, &args).is_ok()
-        });
-        if let Ok(mut g) = GPU.lock() {
-            *g = found;
+        let stale = || ENCODE_GEN.load(Ordering::Acquire) != generation;
+        let probe_codec = |prefix: &str, vendors: &[&'static str]| -> Option<&'static str> {
+            vendors.iter().copied().find(|v| {
+                if stale() {
+                    return false;
+                }
+                let mut args = common_args();
+                args.extend(
+                    ["-f", "lavfi", "-i", "color=c=black:s=256x256:r=30:d=0.2", "-c:v"]
+                        .map(OsString::from),
+                );
+                args.push(format!("{prefix}_{v}").into());
+                args.extend(["-f", "null", "-"].map(OsString::from));
+                run_for(&exe, &args, Some(GPU_PROBE_TIMEOUT), Some(&stale)).is_ok()
+            })
+        };
+        let all_vendors = ["nvenc", "amf", "qsv"];
+        let h264_gpu = probe_codec("h264", &all_vendors);
+        if stale() {
+            return;
+        }
+        // Try the working H.264 vendor first for HEVC before probing the remaining vendors.
+        let hevc_order: Vec<&'static str> = match h264_gpu {
+            Some(first) => std::iter::once(first)
+                .chain(all_vendors.into_iter().filter(|&v| v != first))
+                .collect(),
+            None => all_vendors.to_vec(),
+        };
+        let hevc_gpu = probe_codec("hevc", &hevc_order);
+        let mut state = ENCODE_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if ENCODE_GEN.load(Ordering::Acquire) == generation {
+            state.h264_gpu = h264_gpu;
+            state.hevc_gpu = hevc_gpu;
         }
     });
 }
 
-/// Video encoder arguments for `codec`: the probed GPU encoder if any, else libx264/libx265.
+/// Video encoder arguments for `codec` using a caller-supplied [`EncodeSnapshot`].
 /// `None` for AV1, which can't be encoded here.
-fn video_encode_args(codec: Codec) -> Option<Vec<OsString>> {
-    let hevc = match codec {
-        Codec::Hevc => true,
-        Codec::H264 => false,
+fn video_encode_args_with(codec: Codec, encode: EncodeSnapshot) -> Option<Vec<OsString>> {
+    let (hevc, gpu) = match codec {
+        Codec::Hevc => (true, encode.hevc_gpu),
+        Codec::H264 => (false, encode.h264_gpu),
         Codec::Av1 => return None,
     };
-    let gpu = GPU.lock().ok().and_then(|g| *g);
     let (name, quality): (String, &[&str]) = match gpu {
         Some(v) => (
             format!("{}_{v}", if hevc { "hevc" } else { "h264" }),
@@ -993,9 +1535,13 @@ fn video_encode_args(codec: Codec) -> Option<Vec<OsString>> {
     };
     let mut a = vec!["-c:v".to_owned(), name];
     a.extend(quality.iter().map(|s| (*s).to_owned()));
-    let threads = THREADS.load(Ordering::Relaxed);
-    if gpu.is_none() && threads > 0 {
-        a.extend(["-threads".to_owned(), threads.to_string()]);
+    if gpu.is_none() && encode.threads > 0 {
+        a.extend(["-threads".to_owned(), encode.threads.to_string()]);
+        if hevc {
+            // libx265 ignores FFmpeg's generic `-threads` for its worker pool unless `pools=N`
+            // is passed explicitly via `-x265-params`.
+            a.extend(["-x265-params".to_owned(), format!("pools={}", encode.threads)]);
+        }
     }
     if hevc {
         a.extend(["-tag:v".to_owned(), "hvc1".to_owned()]);
@@ -1008,11 +1554,19 @@ fn os(path: &Path) -> OsString {
 }
 
 /// `path` as a command-line argument ffmpeg takes for a file: a relative path that would read as
-/// an option (`-x.mp4`) or a protocol (`concat:a|b`, `http:`...) gets a `./` in front. Absolute
-/// paths (all the app passes) are untouched.
+/// an option (`-x.mp4`) or a protocol (`concat:a|b`, `http:`...) gets a `./` in front. Windows
+/// drive-relative paths (`C:foo.mp4`) are resolved to absolute paths so they aren't corrupted into
+/// `./C:foo.mp4`. Absolute paths are untouched.
 #[must_use]
 pub fn input_arg(path: &Path) -> OsString {
     if !path.is_absolute() {
+        if cfg!(windows)
+            && matches!(path.components().next(), Some(std::path::Component::Prefix(_)))
+        {
+            return std::path::absolute(path)
+                .map(PathBuf::into_os_string)
+                .unwrap_or_else(|_| path.as_os_str().to_os_string());
+        }
         let text = path.to_string_lossy();
         let first = text.split(['/', '\\']).next().unwrap_or_default();
         if text.starts_with('-') || first.contains(':') {
@@ -1043,20 +1597,39 @@ fn copy_seek(start: Hns) -> Hns {
     if start > Hns::ZERO { start + Hns::from_ticks(5_000) } else { start }
 }
 
-/// Arguments for a stream-copy trim of `[start, end)`. `-t` goes after `-i`: input seeking
-/// resets timestamps, so a duration is what's needed (works on every ffmpeg version).
+/// Arguments for a stream-copy trim of `[start, end)` keeping the first audio track (`0:a:0?`).
+/// `-t` goes after `-i`: input seeking resets timestamps, so a duration is what's needed.
 ///
 /// # Errors
-/// [`FfmpegError::Failed`] when `end <= start`; nothing is run.
+/// [`FfmpegError::Failed`] when `start < 0` or `end <= start`; nothing is run.
 pub fn trim_args(
     input: &Path,
     start: Hns,
     end: Hns,
     output: &Path,
 ) -> Result<Vec<OsString>, FfmpegError> {
+    trim_args_ex(input, start, end, output, false)
+}
+
+/// Arguments for a stream-copy trim of `[start, end)`, keeping either every audio track
+/// (`all_audio = true`, `-map 0:a?`) or only the first audio track (`0:a:0?`).
+///
+/// # Errors
+/// [`FfmpegError::Failed`] when `start < 0` or `end <= start`; nothing is run.
+pub fn trim_args_ex(
+    input: &Path,
+    start: Hns,
+    end: Hns,
+    output: &Path,
+    all_audio: bool,
+) -> Result<Vec<OsString>, FfmpegError> {
+    if start < Hns::ZERO {
+        return Err(FfmpegError::Failed { stderr: "trim start cannot be negative".into() });
+    }
     if end <= start {
         return Err(FfmpegError::Failed { stderr: "empty selection".into() });
     }
+    let audio_map = if all_audio { "0:a?" } else { "0:a:0?" };
     let mut args = common_args();
     args.push("-ss".into());
     args.push(ffmpeg_time(copy_seek(start)).into());
@@ -1064,18 +1637,19 @@ pub fn trim_args(
     args.push(os(input));
     args.push("-t".into());
     args.push(ffmpeg_time(end - start).into());
-    args.extend(["-map", "0:v:0", "-map", "0:a:0?", "-c", "copy"].map(OsString::from));
+    args.extend(["-map", "0:v:0", "-map", audio_map, "-c", "copy"].map(OsString::from));
     args.extend(["-avoid_negative_ts", "make_zero"].map(OsString::from));
     args.extend(["-movflags", "+faststart"].map(OsString::from));
     args.push(os(output));
     Ok(args)
 }
 
-/// Arguments for [`Ffmpeg::trim_exact`]: seek to `start` before the input (ffmpeg then decodes up
-/// to the exact frame), re-encode the video, copy everything else.
+/// Arguments for [`Ffmpeg::trim_exact`]: accurately seek to `start`, re-encode video as `codec`,
+/// and re-encode audio to AAC so cut boundaries stay sample-aligned with the video (preventing
+/// AAC packet-boundary A/V seam drift).
 ///
 /// # Errors
-/// [`FfmpegError::Failed`] when `end <= start` or the codec can't be re-encoded here.
+/// [`FfmpegError::Failed`] when `start < 0`, `end <= start`, or `codec` can't be re-encoded here.
 pub fn trim_exact_args(
     input: &Path,
     start: Hns,
@@ -1083,25 +1657,50 @@ pub fn trim_exact_args(
     output: &Path,
     codec: Codec,
 ) -> Result<Vec<OsString>, FfmpegError> {
+    trim_exact_args_ex(input, start, end, output, codec, false, encode_snapshot())
+}
+
+/// Like [`trim_exact_args`], with explicit multi-track audio mapping (`all_audio`) and a
+/// consistent [`EncodeSnapshot`] across a multi-piece export.
+///
+/// # Errors
+/// [`FfmpegError::Failed`] when `start < 0`, `end <= start`, or `codec` can't be re-encoded here.
+pub fn trim_exact_args_ex(
+    input: &Path,
+    start: Hns,
+    end: Hns,
+    output: &Path,
+    codec: Codec,
+    all_audio: bool,
+    encode: EncodeSnapshot,
+) -> Result<Vec<OsString>, FfmpegError> {
+    if start < Hns::ZERO {
+        return Err(FfmpegError::Failed { stderr: "trim start cannot be negative".into() });
+    }
     if end <= start {
         return Err(FfmpegError::Failed { stderr: "empty selection".into() });
     }
-    let Some(video) = video_encode_args(codec) else {
+    let Some(video) = video_encode_args_with(codec, encode) else {
         return Err(FfmpegError::Failed {
             stderr: "AV1 clips can only be cut on a keyframe".into(),
         });
     };
+    let audio_map = if all_audio { "0:a?" } else { "0:a:0?" };
     let mut args = common_args();
+    args.push("-accurate_seek".into());
     args.push("-ss".into());
     args.push(ffmpeg_time(start).into());
     args.push("-i".into());
     args.push(os(input));
     args.push("-t".into());
     args.push(ffmpeg_time(end - start).into());
-    args.extend(["-map", "0:v:0", "-map", "0:a:0?", "-c", "copy"].map(OsString::from));
-    args.extend(video.iter().map(OsString::from));
+    args.extend(["-map", "0:v:0", "-map", audio_map].map(OsString::from));
+    args.extend(video);
     // Same pixel format as the gap pieces, so the joined file has one set of video parameters.
     args.extend(["-pix_fmt", "yuv420p"].map(OsString::from));
+    // Re-encode audio cleanly so exact cuts don't drift by up to one AAC frame (~21 ms) at seams.
+    args.extend(["-c:a", "aac", "-b:a"].map(OsString::from));
+    args.push(DEFAULT_AUDIO_BITRATE_BPS.to_string().into());
     args.extend(["-avoid_negative_ts", "make_zero", "-movflags", "+faststart"].map(OsString::from));
     args.push(os(output));
     Ok(args)
@@ -1109,6 +1708,26 @@ pub fn trim_exact_args(
 
 /// The audio sample rate every ZeroClip recording is mixed at (`zc_core::mix::MIX_RATE`).
 const GAP_AUDIO_RATE: u32 = 48_000;
+
+/// Formats a channel count as an FFmpeg `anullsrc` channel layout string (`mono`, `stereo`, etc.).
+fn anullsrc_channel_layout(channels: u8) -> Cow<'static, str> {
+    match channels {
+        1 => Cow::Borrowed("mono"),
+        2 => Cow::Borrowed("stereo"),
+        3 => Cow::Borrowed("2.1"),
+        4 => Cow::Borrowed("quad"),
+        5 => Cow::Borrowed("5.0"),
+        6 => Cow::Borrowed("5.1"),
+        7 => Cow::Borrowed("6.1"),
+        8 => Cow::Borrowed("7.1"),
+        n => Cow::Owned(format!("{n}c")),
+    }
+}
+
+/// Returns `bps` if non-zero, else [`DEFAULT_AUDIO_BITRATE_BPS`].
+fn audio_bitrate_or_default(bps: u32) -> u32 {
+    if bps == 0 { DEFAULT_AUDIO_BITRATE_BPS } else { bps }
+}
 
 /// What a black, silent gap must look like so it can be joined to a clip's pieces.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1121,7 +1740,7 @@ pub struct GapSpec {
     pub fps: (u32, u32),
     /// How many silent audio tracks to make (the clip pieces' count).
     pub audio_tracks: usize,
-    /// The audio bitrate, bits per second.
+    /// The audio bitrate, bits per second (`0` defaults to 160 kbps).
     pub audio_bitrate_bps: u32,
     /// Audio sample rate, Hz (`0` reads as 48 kHz).
     pub audio_rate: u32,
@@ -1131,7 +1750,7 @@ pub struct GapSpec {
     pub duration: Hns,
 }
 
-/// Arguments for [`Ffmpeg::make_gap`]: a black picture (`color`) and one silent stereo track per
+/// Arguments for [`Ffmpeg::make_gap`]: a black picture (`color`) and one silent track per
 /// audio track (`anullsrc`), both generated by ffmpeg's `lavfi` source filters, so no input file
 /// is read. The video is encoded as the clip's codec at the clip's size and frame rate (8-bit
 /// 4:2:0), the audio as AAC at the clip's rate and channels (48 kHz stereo if unknown), so the
@@ -1140,10 +1759,23 @@ pub struct GapSpec {
 /// # Errors
 /// [`FfmpegError::Failed`] for a zero duration or size, or AV1 (which can't be encoded here).
 pub fn gap_args(spec: &GapSpec, output: &Path) -> Result<Vec<OsString>, FfmpegError> {
+    gap_args_with(spec, output, encode_snapshot())
+}
+
+/// Like [`gap_args`], using a caller-supplied [`EncodeSnapshot`] so every segment in one export
+/// uses the same encoder.
+///
+/// # Errors
+/// [`FfmpegError::Failed`] for a zero duration or size, or AV1 (which can't be encoded here).
+pub fn gap_args_with(
+    spec: &GapSpec,
+    output: &Path,
+    encode: EncodeSnapshot,
+) -> Result<Vec<OsString>, FfmpegError> {
     if spec.duration <= Hns::ZERO || spec.size.0 == 0 || spec.size.1 == 0 {
         return Err(FfmpegError::Failed { stderr: "empty gap".into() });
     }
-    let Some(video) = video_encode_args(spec.codec) else {
+    let Some(video) = video_encode_args_with(spec.codec, encode) else {
         return Err(FfmpegError::Failed {
             stderr: "a gap can't be made beside an AV1 clip".into(),
         });
@@ -1152,24 +1784,26 @@ pub fn gap_args(spec: &GapSpec, output: &Path) -> Result<Vec<OsString>, FfmpegEr
     let (fps_num, fps_den) = if spec.fps.0 == 0 || spec.fps.1 == 0 { (30, 1) } else { spec.fps };
     let rate = if spec.audio_rate == 0 { GAP_AUDIO_RATE } else { spec.audio_rate };
     let channels = if spec.audio_channels == 0 { 2 } else { spec.audio_channels };
+    let layout = anullsrc_channel_layout(channels);
+    let bitrate = audio_bitrate_or_default(spec.audio_bitrate_bps);
     let mut args = common_args();
     args.extend(["-f", "lavfi", "-i"].map(OsString::from));
     let fps = if fps_den == 1 { fps_num.to_string() } else { format!("{fps_num}/{fps_den}") };
     args.push(format!("color=c=black:s={}x{}:r={fps}", spec.size.0, spec.size.1).into());
     if spec.audio_tracks > 0 {
         args.extend(["-f", "lavfi", "-i"].map(OsString::from));
-        args.push(format!("anullsrc=r={rate}:cl=stereo").into());
+        args.push(format!("anullsrc=r={rate}:cl={layout}").into());
     }
     args.extend(["-map", "0:v:0"].map(OsString::from));
     // One input stream can feed every output track.
     for _ in 0..spec.audio_tracks {
         args.extend(["-map", "1:a:0"].map(OsString::from));
     }
-    args.extend(video.iter().map(OsString::from));
+    args.extend(video);
     args.extend(["-pix_fmt", "yuv420p"].map(OsString::from));
     if spec.audio_tracks > 0 {
         args.extend(["-c:a", "aac", "-b:a"].map(OsString::from));
-        args.push(spec.audio_bitrate_bps.to_string().into());
+        args.push(bitrate.to_string().into());
         args.extend(["-ar"].map(OsString::from));
         args.push(rate.to_string().into());
         args.extend(["-ac"].map(OsString::from));
@@ -1234,16 +1868,20 @@ pub fn faststart_args(input: &Path, output: &Path) -> Vec<OsString> {
     args
 }
 
-/// Arguments that decode the first video frame at `at` and write it to `output` (a `.jpg`),
-/// scaled to `width` px wide. Seeking before `-i` is fast and lands on the nearest earlier keyframe.
+/// Arguments that decode the first keyframe near `at` and write it to `output` (a `.jpg`),
+/// scaled to `width` px wide (clamped to at least 2 px). Single-threaded keyframe-only decode
+/// avoids multi-thread frame-buffer RAM spikes on high-res clips.
 #[must_use]
 pub fn thumbnail_args(input: &Path, at: Hns, width: u32, output: &Path) -> Vec<OsString> {
+    let width = width.max(2);
     let mut args = common_args();
-    args.push("-ss".into());
+    args.extend(
+        ["-threads", "1", "-skip_frame", "nokey", "-noaccurate_seek", "-ss"].map(OsString::from),
+    );
     args.push(ffmpeg_time(at).into());
     args.push("-i".into());
     args.push(os(input));
-    args.extend(["-map", "0:v:0", "-frames:v", "1", "-vf"].map(OsString::from));
+    args.extend(["-an", "-sn", "-map", "0:v:0", "-frames:v", "1", "-vf"].map(OsString::from));
     args.push(format!("scale={width}:-2").into());
     args.extend(["-q:v", "3"].map(OsString::from));
     args.push(os(output));
@@ -1277,6 +1915,7 @@ pub fn frames_args(
     fps: u32,
     max_frames: Option<u32>,
 ) -> Vec<OsString> {
+    let fps = fps.max(1);
     let mut args = common_args();
     args.push("-accurate_seek".into());
     args.push("-ss".into());
@@ -1335,6 +1974,7 @@ pub fn preview_frames_args(
     fps: u32,
     max_frames: Option<u32>,
 ) -> (Vec<OsString>, u32, u32) {
+    let fps = fps.max(1);
     let (out_w, out_h) = preview_scale_dimensions(src_size.0, src_size.1, 1280, 720);
     let mut args = common_args();
     args.push("-accurate_seek".into());
@@ -1558,7 +2198,7 @@ fn build_audio_edit_args(
             args.push("-c:a:0".into());
             args.push("aac".into());
             args.push("-b:a:0".into());
-            args.push(master_bps.to_string().into());
+            args.push(audio_bitrate_or_default(master_bps).to_string().into());
         } else if track.edit == AudioEdit::Keep {
             args.push("-map".into());
             args.push(format!("0:a:{i}").into());
@@ -1570,13 +2210,13 @@ fn build_audio_edit_args(
             args.push(format!("-c:a:{i}").into());
             args.push("aac".into());
             args.push(format!("-b:a:{i}").into());
-            args.push(track.bitrate_bps.to_string().into());
+            args.push(audio_bitrate_or_default(track.bitrate_bps).to_string().into());
         }
     }
-    if rebuild_master.is_some() {
+    if !chains.is_empty() {
         // FFmpeg does not copy per-stream metadata (such as `handler_name` track titles) onto
         // `-filter_complex` outputs by default; mapping each stream explicitly preserves all
-        // track titles and keeps video metadata intact once manual stream mapping is enabled.
+        // track titles and keeps video metadata intact whenever a filter graph is active.
         args.extend(["-map_metadata:s:v:0", "0:s:v:0"].map(OsString::from));
         for i in 0..tracks.len() {
             args.push(format!("-map_metadata:s:a:{i}").into());
@@ -1668,7 +2308,8 @@ fn envelope_expr(points: &[EnvelopePoint]) -> Result<String, FfmpegError> {
     }
     let first = points[0];
     let db = format!(r"if(lt(t\,{:.6})\,{:.3}\,{db})", first.secs, first.db);
-    Ok(format!(r"if(lte({db}\,{SILENT_DB})\,0\,pow(10\,({db})/20))"))
+    // Store the evaluated dB value in register 0 so the piecewise expression is only emitted once.
+    Ok(format!(r"st(0\,{db});if(lte(ld(0)\,{SILENT_DB})\,0\,pow(10\,ld(0)/20))"))
 }
 
 /// Checks a cut range and formats both ends as ffmpeg seconds.
@@ -1923,6 +2564,12 @@ mod tests {
                 "aac",
                 "-b:a:1",
                 "160000",
+                "-map_metadata:s:v:0",
+                "0:s:v:0",
+                "-map_metadata:s:a:0",
+                "0:s:a:0",
+                "-map_metadata:s:a:1",
+                "0:s:a:1",
                 "-movflags",
                 "+faststart",
                 "out.mp4",
@@ -1945,11 +2592,12 @@ mod tests {
         let tracks = [AudioTrack { edit: AudioEdit::Envelope { points }, bitrate_bps: 128_000 }];
         let args = audio_edit_args(Path::new("in.mp4"), Path::new("o.mp4"), &tracks).unwrap();
         let chain = &strs(&args)[8];
-        assert!(chain.starts_with("[0:a:0]volume=volume='if(lte("), "{chain}");
+        assert!(chain.starts_with(r"[0:a:0]volume=volume='st(0\,"), "{chain}");
+        assert!(chain.contains(r");if(lte(ld(0)\,-60)\,0\,pow(10\,ld(0)/20))'"), "{chain}");
         assert!(chain.ends_with(":eval=frame[a0]"), "{chain}");
-        assert!(
-            chain.contains(r"if(lt(t\,2.000000)\,0.000+(-60.000)*(t-0.000000)/2.000000\,-60.000)")
-        );
+        let piece = r"if(lt(t\,2.000000)\,0.000+(-60.000)*(t-0.000000)/2.000000\,-60.000)";
+        // `st(0,...)` avoids duplicating the piecewise dB expression.
+        assert_eq!(chain.matches(piece).count(), 1, "{chain}");
         let one = [EnvelopePoint { secs: 0.0, db: 0.0 }];
         assert!(envelope_expr(&one).is_err());
         let backwards =
@@ -2309,7 +2957,7 @@ start_time=0.250000
         let args = strs(&gap_args(&spec, Path::new("g.mp4")).unwrap());
         let has = |pair: [&str; 2]| args.windows(2).any(|w| w == pair);
         assert!(has(["-i", "color=c=black:s=1920x1080:r=60000/1001"]));
-        assert!(has(["-i", "anullsrc=r=44100:cl=stereo"]));
+        assert!(has(["-i", "anullsrc=r=44100:cl=mono"]));
         assert!(has(["-ar", "44100"]) && has(["-ac", "1"]));
     }
 
@@ -2392,6 +3040,184 @@ start_time=0.250000
         assert!(s.windows(2).any(|w| w == ["-ss", "2.0000000"]));
         assert!(s.iter().any(|a| a.contains("fast_bilinear")));
         assert!(s.iter().any(|a| a.contains("scale='min(1280,iw)':-2:flags=fast_bilinear")));
+    }
+
+    #[test]
+    fn trim_and_trim_exact_reject_negative_start_and_support_all_audio() {
+        let neg = trim_args(Path::new("i.mp4"), Hns(-1), Hns::from_secs(2), Path::new("o.mp4"));
+        assert!(neg.is_err());
+        let neg_exact = trim_exact_args(
+            Path::new("i.mp4"),
+            Hns(-1),
+            Hns::from_secs(2),
+            Path::new("o.mp4"),
+            Codec::H264,
+        );
+        assert!(neg_exact.is_err());
+
+        let all = strs(
+            &trim_args_ex(
+                Path::new("i.mp4"),
+                Hns::from_secs(1),
+                Hns::from_secs(4),
+                Path::new("o.mp4"),
+                true,
+            )
+            .unwrap(),
+        );
+        assert!(all.windows(2).any(|w| w == ["-map", "0:a?"]));
+        assert!(!all.iter().any(|a| a == "0:a:0?"));
+
+        let exact = strs(
+            &trim_exact_args_ex(
+                Path::new("i.mp4"),
+                Hns::from_secs(1),
+                Hns::from_secs(4),
+                Path::new("o.mp4"),
+                Codec::H264,
+                true,
+                EncodeSnapshot::default(),
+            )
+            .unwrap(),
+        );
+        assert!(exact.contains(&"-accurate_seek".to_owned()));
+        assert!(exact.windows(2).any(|w| w == ["-map", "0:a?"]));
+        // Exact trims re-encode audio to AAC to prevent AAC frame-boundary A/V seam drift.
+        assert!(exact.windows(2).any(|w| w == ["-c:a", "aac"]));
+        assert!(!exact.windows(2).any(|w| w == ["-c", "copy"]));
+    }
+
+    #[test]
+    fn encode_snapshot_separates_h264_and_hevc_gpu_and_sets_x265_pools() {
+        // H.264-only GPU falls back to libx265 for HEVC with `-x265-params pools=N`.
+        let snap = EncodeSnapshot { h264_gpu: Some("nvenc"), hevc_gpu: None, threads: 4 };
+        let h264 = strs(&video_encode_args_with(Codec::H264, snap).unwrap());
+        assert!(h264.windows(2).any(|w| w == ["-c:v", "h264_nvenc"]));
+        assert!(!h264.contains(&"-threads".to_owned()));
+
+        let hevc = strs(&video_encode_args_with(Codec::Hevc, snap).unwrap());
+        assert!(hevc.windows(2).any(|w| w == ["-c:v", "libx265"]));
+        assert!(hevc.windows(2).any(|w| w == ["-threads", "4"]));
+        assert!(hevc.windows(2).any(|w| w == ["-x265-params", "pools=4"]));
+        assert!(hevc.windows(2).any(|w| w == ["-tag:v", "hvc1"]));
+    }
+
+    #[test]
+    fn waveform_decode_args_disable_non_audio_streams_and_cap_threads() {
+        let args = strs(&waveform_decode_args(Path::new("clip.mp4"), 2, 8_000));
+        assert!(args.windows(2).any(|w| w == ["-threads", "1"]));
+        assert!(args.contains(&"-vn".to_owned()));
+        assert!(args.contains(&"-sn".to_owned()));
+        assert!(args.contains(&"-dn".to_owned()));
+        assert!(args.windows(2).any(|w| w == ["-map", "0:a:2"]));
+    }
+
+    #[test]
+    fn thumbnail_and_frame_args_guard_zero_dimensions_and_fps() {
+        let thumb = strs(&thumbnail_args(Path::new("in.mp4"), Hns::ZERO, 0, Path::new("out.jpg")));
+        assert!(thumb.windows(2).any(|w| w == ["-threads", "1"]));
+        assert!(thumb.windows(2).any(|w| w == ["-skip_frame", "nokey"]));
+        assert!(thumb.contains(&"-noaccurate_seek".to_owned()));
+        assert!(thumb.contains(&"-an".to_owned()));
+        assert!(thumb.contains(&"-sn".to_owned()));
+        assert!(thumb.contains(&"scale=2:-2".to_owned()));
+
+        let f = strs(&frames_args(Path::new("in.mp4"), Hns::ZERO, 640, 360, 0, None));
+        assert!(f.iter().any(|a| a.starts_with("fps=1,")), "{f:?}");
+
+        let (pf, _, _) = preview_frames_args(Path::new("in.mp4"), Hns::ZERO, (1920, 1080), 0, None);
+        let pfs = strs(&pf);
+        assert!(pfs.iter().any(|a| a.starts_with("fps=1,")), "{pfs:?}");
+    }
+
+    #[test]
+    fn zero_audio_bitrate_defaults_to_160k_in_audio_edit_and_gap() {
+        let tracks = [AudioTrack { edit: AudioEdit::Mute, bitrate_bps: 0 }];
+        let edit_args =
+            strs(&audio_edit_args(Path::new("i.mp4"), Path::new("o.mp4"), &tracks).unwrap());
+        assert!(edit_args.windows(2).any(|w| w == ["-b:a:0", "160000"]));
+
+        let gap = GapSpec { audio_bitrate_bps: 0, audio_channels: 6, ..gap_spec() };
+        let g_args = strs(&gap_args(&gap, Path::new("g.mp4")).unwrap());
+        assert!(g_args.windows(2).any(|w| w == ["-b:a", "160000"]));
+        assert!(g_args.windows(2).any(|w| w == ["-i", "anullsrc=r=48000:cl=5.1"]));
+    }
+
+    #[test]
+    fn parse_probe_streams_handles_section_wrappers_and_audio_spans() {
+        let wrapped = "\
+[STREAM]
+codec_name=h264
+codec_type=video
+width=1920
+height=1080
+avg_frame_rate=60/1
+start_time=0.100000
+duration=9.500000
+TAG:handler_name=VideoHandler
+[/STREAM]
+[STREAM]
+codec_name=aac
+codec_type=audio
+sample_rate=48000
+channels=2
+start_time=0.020000
+duration=9.400000
+TAG:handler_name=Master
+[/STREAM]
+[STREAM]
+codec_name=aac
+codec_type=audio
+sample_rate=44100
+channels=1
+duration=8.000000
+TAG:handler_name=Mic
+[/STREAM]
+[FORMAT]
+start_time=0.100000
+duration=10.000000
+[/FORMAT]
+";
+        let parsed = parse_probe_streams(wrapped).unwrap();
+        assert_eq!(parsed.stream.codec, Codec::H264);
+        assert_eq!(parsed.stream.size, (1920, 1080));
+        assert_eq!(parsed.stream.fps, (60, 1));
+        assert_eq!(parsed.stream.audio_tracks, 2);
+        // First audio stream's format is kept, not overwritten by second audio stream.
+        assert_eq!((parsed.stream.audio_rate, parsed.stream.audio_channels), (48_000, 2));
+        // Container duration comes from [FORMAT], not [STREAM].
+        assert_eq!(parsed.duration, Hns::from_secs(10));
+        assert_eq!(parsed.start, Hns::from_millis(100));
+        assert_eq!(parsed.audio_names, ["Master", "Mic"]);
+        assert_eq!(
+            parsed.audio_spans,
+            [Some((Hns::from_millis(20), Hns::from_millis(9_400))), None]
+        );
+    }
+
+    #[test]
+    fn parse_audio_spans_handles_missing_start_time_without_index_shift() {
+        let text = "duration=1.5\nstart_time=0.5\nduration=2.0\n";
+        let spans = parse_audio_spans(text);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0], None);
+        assert_eq!(spans[1], Some((Hns::from_millis(500), Hns::from_secs(2))));
+    }
+
+    #[test]
+    fn parse_keyframes_clamps_negative_pts_and_ignores_non_finite() {
+        let packets = "0.100000,K__\nNaN,K__\ninf,K__\n1.500000,K__\n";
+        let keys = parse_keyframes(packets, Hns::from_millis(500));
+        assert_eq!(keys, [Hns::ZERO, Hns::from_secs(1)]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn input_arg_resolves_windows_drive_relative_path_without_dot_slash() {
+        let arg = input_arg(Path::new("C:clip.mp4"));
+        let text = arg.to_string_lossy();
+        assert!(!text.starts_with("./"), "drive-relative path mangled: {text}");
+        assert!(Path::new(&arg).is_absolute(), "expected absolute path: {text}");
     }
 }
 
