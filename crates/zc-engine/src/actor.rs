@@ -4348,6 +4348,7 @@ mod tests {
         let mut settings = Settings::default();
         settings.profiles.default.buffer_secs = 600;
         settings.dvr.ram_ceiling_mib = 64;
+        settings.dvr.storage = DvrStorage::Ram;
         let (config, clamp) = dvr_config(&settings, None);
         assert!(clamp.clamped);
         assert_eq!(config, DvrConfig::for_window(clamp.window, 20_000_000, 192_000));
@@ -4412,6 +4413,7 @@ mod tests {
         // at 20 Mbps (1500 MB) is cut to what 204 MiB holds.
         let mut settings = Settings::default();
         settings.profiles.default.buffer_secs = 600;
+        settings.dvr.storage = DvrStorage::Ram;
         let (_, clamp) = dvr_config(&settings, Some(4_096));
         assert!(clamp.clamped);
         assert_eq!(clamp.window, clamp_window(Hns::from_secs(600), 20_000_000, 204 << 20).window);
@@ -4422,6 +4424,7 @@ mod tests {
         let mut settings = Settings::default();
         settings.profiles.default.buffer_secs = 600;
         settings.dvr.ram_ceiling_mib = 64;
+        settings.dvr.storage = DvrStorage::Ram;
         let config = EngineConfig {
             settings,
             default_output_dir: std::env::temp_dir().join("zeroclip-test"),
