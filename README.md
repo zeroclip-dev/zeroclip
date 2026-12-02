@@ -98,7 +98,7 @@ hear the separate game and mic tracks, use a player such as VLC.
 
 ## Requirements
 
-- Windows 10 (version 1903) or Windows 11. Recording single apps needs Windows 11.
+- Windows 10 (version 2004, build 19041) or Windows 11. Recording single apps needs Windows 11.
 - A graphics card with a hardware video encoder: most NVIDIA, AMD and Intel GPUs from the last
   several years. Which GPUs work hasn't been tested widely yet.
 
@@ -107,7 +107,7 @@ hear the separate game and mic tracks, use a player such as VLC.
 Each release lists the SHA-256 hash of every file in `SHA256SUMS.txt`. To compare them:
 
 ```powershell
-(Get-FileHash .\ZeroClip-v0.1.0-windows-x64.zip -Algorithm SHA256).Hash.ToLower()
+(Get-FileHash .\ZeroClip-vX.Y.Z-windows-x64.zip -Algorithm SHA256).Hash.ToLower()
 Select-String 'windows-x64.zip' .\SHA256SUMS.txt
 ```
 

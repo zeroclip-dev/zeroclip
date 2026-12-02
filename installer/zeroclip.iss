@@ -1,6 +1,6 @@
 ; ZeroClip installer (Inno Setup 6). Built by .github/workflows/release.yml:
 ;   iscc /DAppVersion=0.1.6 /DStage=..\stage /DOutDir=..\dist installer\zeroclip.iss
-; Stage holds zeroclip.exe, LICENSE and README.md, the same as the zip. ffmpeg is not bundled (GPL);
+; Stage holds zeroclip.exe, LICENSE, README.md and THIRD_PARTY_NOTICES.md, the same as the zip. ffmpeg is not bundled (GPL);
 ; the app downloads it on request (Settings > Editor).
 ;
 ; Per-user install (no admin) into %LOCALAPPDATA%\Programs\ZeroClip, because the app updates
@@ -58,8 +58,10 @@ Filename: "{app}\zeroclip.exe"; Description: "Start ZeroClip"; Flags: nowait pos
 
 [UninstallRun]
 ; The app's tray keeps it running; stop this install's copy (only that path, not other builds)
-; so its files can be removed.
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -Command ""Get-Process zeroclip -ErrorAction SilentlyContinue | Where-Object Path -eq '{app}\zeroclip.exe' | Stop-Process -Force"""; Flags: runhidden; RunOnceId: "StopZeroClip"
+; so its files can be removed. RunOnceId supersedes any older entry in unins000.dat on upgrade;
+; the target path is passed via ZEROCLIP_EXE (set in [Code]) so quotes or metacharacters in
+; {app} are never interpolated into the PowerShell command string.
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -Command ""Get-Process zeroclip -ErrorAction SilentlyContinue | Where-Object Path -ne $null | Where-Object Path -eq $env:ZEROCLIP_EXE | Stop-Process -Force"""; Flags: runhidden; RunOnceId: "StopZeroClip"
 
 [UninstallDelete]
 ; Written beside the exe after install: ffmpeg fetched on first start, and updater leftovers.
@@ -76,3 +78,13 @@ Type: dirifempty; Name: "{app}"
 [Registry]
 ; "Start with Windows" (crates/zc-win/src/autostart.rs) writes this value; drop it on uninstall.
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "ZeroClip"; Flags: uninsdeletevalue dontcreatekey
+
+[Code]
+function SetEnvironmentVariable(lpName: string; lpValue: string): BOOL;
+  external 'SetEnvironmentVariableW@kernel32.dll stdcall';
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+    SetEnvironmentVariable('ZEROCLIP_EXE', AddBackslash(ExpandConstant('{app}')) + 'zeroclip.exe');
+end;
