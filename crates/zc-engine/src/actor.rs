@@ -3003,6 +3003,7 @@ mod tests {
     fn screen_settings() -> Settings {
         let mut settings = Settings::default();
         settings.video.capture_mode = CaptureMode::Screen;
+        settings.dvr.storage = DvrStorage::Ram; // the RAM-ceiling tests need the RAM buffer, not the disk default
         settings
     }
 
