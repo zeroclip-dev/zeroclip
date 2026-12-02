@@ -43,8 +43,13 @@ impl FlightRecorder {
     }
 
     fn push(&self, line: String) {
-        // A poisoned ring is still a fine ring: keep recording.
-        let mut lines = self.lines.lock().unwrap_or_else(|e| e.into_inner());
+        // Never block on a held lock: a panic triggered while the ring lock is held re-enters
+        // `FlightLayer::on_event` on the same thread, where `lock()` would self-deadlock.
+        let mut lines = match self.lines.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => return,
+        };
         if lines.len() >= CAPACITY {
             lines.pop_front();
         }
@@ -67,15 +72,20 @@ impl FlightRecorder {
     }
 
     /// Panic-hook variant: never waits. If the panicking thread died inside `push` the
-    /// lock is held and a blocking `lock` would deadlock, so give up instead.
-    fn dump_on_panic(&self, dir: &Path) -> io::Result<PathBuf> {
-        let copy: Vec<String> = match self.lines.try_lock() {
+    /// lock is held and a blocking `lock` would deadlock, so give up instead. When the lock
+    /// is acquired, appends `panic_line` (if provided) to the local copy before writing so the
+    /// dump carries the panic even without pushing back into the ring.
+    fn dump_on_panic(&self, dir: &Path, panic_line: Option<&str>) -> io::Result<PathBuf> {
+        let mut copy: Vec<String> = match self.lines.try_lock() {
             Ok(lines) => lines.iter().cloned().collect(),
             Err(TryLockError::Poisoned(e)) => e.into_inner().iter().cloned().collect(),
             Err(TryLockError::WouldBlock) => {
                 return Err(io::Error::other("the flight recorder was busy"));
             }
         };
+        if let Some(line) = panic_line {
+            copy.push(line.to_owned());
+        }
         let path = flight_path(dir, "-panic");
         write_lines(&path, &copy)?;
         Ok(path)
@@ -156,9 +166,14 @@ pub fn init(logs_dir: &Path) -> anyhow::Result<(WorkerGuard, Arc<FlightRecorder>
     let hook_recorder = recorder.clone();
     let hook_dir = logs_dir.to_path_buf();
     std::panic::set_hook(Box::new(move |info| {
+        let panic_line =
+            format!("{:>10.3} ERROR panic: {info}", hook_recorder.started.elapsed().as_secs_f64());
+        // Dump with the panic line appended directly before emitting the tracing event, so the
+        // dump never depends on re-locking `lines` and cannot deadlock if the panic happened
+        // while `lines` was held.
+        let dumped = hook_recorder.dump_on_panic(&hook_dir, Some(&panic_line));
         tracing::error!(%info, "panic");
-        // The ring now ends with the panic line itself.
-        if let Err(error) = hook_recorder.dump_on_panic(&hook_dir) {
+        if let Err(error) = dumped {
             tracing::error!(%error, "couldn't dump the flight recorder");
         }
         default_hook(info);
@@ -187,5 +202,46 @@ mod tests {
         let last = lines.back().unwrap();
         assert!(last.contains("tick") && last.contains("i=5009"), "{last}");
         assert!(lines.front().unwrap().contains("i=10"), "oldest 10 dropped");
+    }
+
+    #[test]
+    fn push_and_dump_on_panic_do_not_deadlock_when_locked() {
+        let rec = FlightRecorder::new();
+        rec.push("before".into());
+
+        let dir = std::env::temp_dir().join(format!("zc-flight-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        {
+            let _guard = rec.lines.lock().unwrap();
+            // Must skip instead of deadlocking on the same thread.
+            rec.push("dropped-while-locked".into());
+            let busy = rec.dump_on_panic(&dir, Some("0.100 ERROR panic: boom"));
+            assert!(busy.is_err(), "dump_on_panic should return busy rather than blocking");
+        }
+
+        let dumped = rec.dump_on_panic(&dir, Some("0.100 ERROR panic: boom")).unwrap();
+        let text = std::fs::read_to_string(&dumped).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(text.contains("before"), "{text}");
+        assert!(text.contains("0.100 ERROR panic: boom"), "{text}");
+        assert!(!text.contains("dropped-while-locked"), "{text}");
+    }
+
+    #[test]
+    fn push_recovers_from_poisoned_mutex() {
+        let rec = Arc::new(FlightRecorder::new());
+        let poisoner = Arc::clone(&rec);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.lines.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+
+        rec.push("after-poison".into());
+        let lines = rec.lines.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(lines.back().map(String::as_str), Some("after-poison"));
     }
 }

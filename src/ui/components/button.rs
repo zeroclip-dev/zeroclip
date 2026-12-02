@@ -151,6 +151,31 @@ pub fn button_danger(
         .active(|s| s.opacity(0.88))
 }
 
+/// Disabled secondary button: matches [`button`]'s geometry with no tab stop, hover, or click.
+pub fn button_disabled(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+) -> gpui::Stateful<gpui::Div> {
+    disabled(base(id, label))
+}
+
+/// [`button_disabled`] with a leading dimmed icon.
+pub fn button_icon_disabled(
+    id: impl Into<ElementId>,
+    icon: &'static str,
+    label: impl Into<SharedString>,
+) -> gpui::Stateful<gpui::Div> {
+    disabled(base_with(id, label, Some((icon, theme::TEXT_DIM))))
+}
+
+fn disabled(b: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div> {
+    b.tab_stop(false)
+        .bg(rgb(theme::MUTED))
+        .border_color(rgb(theme::BORDER_SUBTLE))
+        .text_color(rgb(theme::TEXT_DIM))
+        .cursor_default()
+}
+
 /// The primary button, or a quiet muted one while there is nothing to do (a dimmed white button
 /// shouts louder than the active one beside it).
 pub fn button_primary_if(
@@ -158,14 +183,5 @@ pub fn button_primary_if(
     label: impl Into<SharedString>,
     enabled: bool,
 ) -> gpui::Stateful<gpui::Div> {
-    if enabled {
-        button_primary(id, label)
-    } else {
-        base(id, label)
-            .tab_stop(false)
-            .bg(rgb(theme::MUTED))
-            .border_color(rgb(theme::BORDER_SUBTLE))
-            .text_color(rgb(theme::TEXT_DIM))
-            .cursor_default()
-    }
+    if enabled { button_primary(id, label) } else { button_disabled(id, label) }
 }

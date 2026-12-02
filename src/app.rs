@@ -130,8 +130,41 @@ pub struct ZeroClipApp {
     last_ready_toast: Option<String>,
     /// Self-update progress; drawn by `ui::update_banner`.
     pub update: UpdateState,
+    /// Whether ffmpeg is currently being downloaded in the background.
+    pub ffmpeg_downloading: bool,
+    /// Whether an editor export is currently running. Blocks installing an update.
+    pub editor_exporting: bool,
+    /// Number of background clip remuxes (`make_plain_in_place`) currently in flight.
+    pub active_remuxes: usize,
     /// When a clip last started saving, until it is saved. Blocks installing an update.
     saving_since: Option<Instant>,
+}
+
+/// Engine handle and UI wake channel created before GPUI opens the window, so startup failures
+/// can report cleanly and flush logs instead of calling `std::process::exit`.
+pub struct StartedEngine {
+    engine: EngineHandle,
+    wake_tx: async_channel::Sender<()>,
+    wake_rx: async_channel::Receiver<()>,
+}
+
+/// Spawns the recording engine and its UI wake channel.
+pub fn start_engine(paths: &AppPaths, settings: &Settings) -> anyhow::Result<StartedEngine> {
+    // The engine (and the repair thread) wake the UI by sending on `wake_tx`; the task in
+    // `ZeroClipApp::new` drains events and repaints. Otherwise the UI sleeps.
+    let (wake_tx, wake_rx) = async_channel::unbounded::<()>();
+    let wake = {
+        let wake_tx = wake_tx.clone();
+        Arc::new(move |()| {
+            let _ = wake_tx.try_send(());
+        })
+    };
+    let config = EngineConfig {
+        settings: settings.clone(),
+        default_output_dir: paths.default_output_dir.clone(),
+    };
+    let engine = Engine::spawn(config, crate::wiring::ports(settings), wake)?;
+    Ok(StartedEngine { engine, wake_tx, wake_rx })
 }
 
 /// A clip save that never reports back stops blocking an update after this long.
@@ -143,29 +176,20 @@ impl ZeroClipApp {
     pub fn new(
         paths: AppPaths,
         settings: Settings,
+        started: StartedEngine,
         flight: Arc<crate::logging::FlightRecorder>,
         cx: &mut Context<Self>,
-    ) -> anyhow::Result<Self> {
-        // An edit made in the last moment before quitting is still waiting on the autosave timer.
-        cx.on_app_quit(|app, _| {
+    ) -> Self {
+        let StartedEngine { engine, wake_tx, wake_rx } = started;
+        // An edit made in the last moment before quitting is still waiting on the autosave timer,
+        // and any active editor export should be cancelled so no orphaned ffmpeg keeps writing.
+        cx.on_app_quit(|app, cx| {
             app.save_profiles();
+            app.screens.editor().clone().update(cx, |editor, cx| editor.cancel_for_quit(cx));
+            crate::settings_store::flush();
             std::future::ready(())
         })
         .detach();
-        // The engine (and the repair thread) wake the UI by sending on `wake_tx`; the task below
-        // drains events and repaints. Otherwise the UI sleeps.
-        let (wake_tx, wake_rx) = async_channel::unbounded::<()>();
-        let wake = {
-            let wake_tx = wake_tx.clone();
-            Arc::new(move |()| {
-                let _ = wake_tx.try_send(());
-            })
-        };
-        let config = EngineConfig {
-            settings: settings.clone(),
-            default_output_dir: paths.default_output_dir.clone(),
-        };
-        let engine = Engine::spawn(config, crate::wiring::ports(&settings), wake)?;
 
         // Repairing reads the output folder, so it runs off the UI thread.
         let (repairs_tx, repairs) = mpsc::channel();
@@ -277,7 +301,7 @@ impl ZeroClipApp {
 
         let share_links = ShareLinks::load(&paths.share_links_file);
 
-        Ok(Self {
+        Self {
             screens: Screens::new(cx.weak_entity(), cx),
             engine,
             paths,
@@ -292,6 +316,9 @@ impl ZeroClipApp {
             alerts: ui::overlay::Coalescer::default(),
             last_ready_toast: None,
             update: UpdateState::None,
+            ffmpeg_downloading: false,
+            editor_exporting: false,
+            active_remuxes: 0,
             saving_since: None,
             clips: ui::clips::ClipList::default(),
             share_links,
@@ -304,7 +331,7 @@ impl ZeroClipApp {
             rescues: Vec::new(),
             flight,
             repairs,
-        })
+        }
     }
 
     /// "Update": downloads and verifies the new exe off the UI thread, then offers (or, when it is
@@ -335,25 +362,34 @@ impl ZeroClipApp {
         .detach();
     }
 
-    /// Swaps in the downloaded exe and restarts, unless a recording or clip save is running.
+    /// Swaps in the downloaded exe and restarts, unless a recording, clip save, remux, or editor
+    /// export is running.
     pub fn install_update(&mut self, cx: &mut Context<Self>) {
         let UpdateState::Ready { path, .. } = &self.update else { return };
+        let path = path.clone();
         let saving = self.saving_since.is_some_and(|t| t.elapsed() < SAVE_BLOCK_MAX);
-        if let Err(wait_for) = update::can_install(&self.status, saving) {
+        if let Err(wait_for) =
+            update::can_install(&self.status, saving, self.active_remuxes, self.editor_exporting)
+        {
             self.notify(
                 NoticeLevel::Info,
                 format!("Update downloaded. Restart to install it once {wait_for}."),
             );
             return;
         }
-        match update::swap_and_restart(path) {
+        self.save_profiles();
+        crate::settings_store::flush();
+        match update::swap_and_restart(&path) {
             Ok(()) => {
+                // Begin stopping capture/encode immediately; `EngineHandle::drop` joins the
+                // engine thread before `main` releases the single-instance mutex.
+                let _ = self.engine.send(Command::Shutdown);
                 self.quitting = true;
                 cx.quit();
             }
             Err(error) => {
                 tracing::warn!(%error, "update install failed");
-                let _ = std::fs::remove_file(path);
+                let _ = std::fs::remove_file(&path);
                 self.update = UpdateState::None;
                 self.notify(NoticeLevel::Error, format!("Update failed: {error:#}"));
             }
@@ -363,14 +399,23 @@ impl ZeroClipApp {
     /// Settings > Editor > "Download ffmpeg": fetches the pinned upstream build beside the exe.
     /// Runs only on this click, never at startup.
     pub fn download_ffmpeg(&mut self, cx: &mut Context<Self>) {
+        if self.ffmpeg_downloading {
+            return;
+        }
+        self.ffmpeg_downloading = true;
+        cx.notify();
         cx.spawn(async move |this, cx| {
             let done = cx.background_executor().spawn(async { update::install_ffmpeg() }).await;
             let _ = this.update(cx, |app, cx| {
+                app.ffmpeg_downloading = false;
                 match done {
-                    Ok(()) => app.notify(
-                        NoticeLevel::Info,
-                        "ffmpeg is installed, so the editor and thumbnails are ready.",
-                    ),
+                    Ok(()) => {
+                        apply_encode(&app.settings);
+                        app.notify(
+                            NoticeLevel::Info,
+                            "ffmpeg is installed, so the editor and thumbnails are ready.",
+                        );
+                    }
                     Err(error) => {
                         tracing::warn!(error = %format!("{error:#}"), "ffmpeg download failed");
                         app.notify(
@@ -473,19 +518,16 @@ impl ZeroClipApp {
         cx.notify();
     }
 
-    /// Saves an editor preference (the Done choice, the listened-to track) at once. It writes the
-    /// file and nothing else: no engine restart, no notice, and the Settings screen keeps its
-    /// unsaved edits.
+    /// Saves an editor preference (the Done choice, the listened-to track) at once on the
+    /// background settings writer. It writes the file and nothing else: no engine restart, no
+    /// notice, and the Settings screen keeps its unsaved edits.
     pub fn remember_editor(&mut self, f: impl FnOnce(&mut zc_core::settings::EditorSettings)) {
         let mut settings = self.settings.clone();
         f(&mut settings.editor);
         if settings.editor == self.settings.editor {
             return;
         }
-        if let Err(e) = crate::settings_store::save(&self.paths.settings_file, &settings) {
-            self.notify(NoticeLevel::Error, format!("Couldn't save settings: {e:#}"));
-            return;
-        }
+        crate::settings_store::save_async(&self.paths.settings_file, &settings);
         self.draft.settings.editor.finish = settings.editor.finish;
         self.draft.settings.editor.listen_track = settings.editor.listen_track;
         self.settings = settings;
@@ -526,21 +568,26 @@ impl ZeroClipApp {
     }
 
     /// Validates the draft, writes it to disk and applies it to the engine.
-    pub fn save_settings(&mut self) {
+    /// Returns `true` when validation and disk save both succeeded.
+    pub fn save_settings(&mut self) -> bool {
         let settings = match self.draft.build() {
             Ok(settings) => settings,
             Err(problems) => {
                 self.draft.problems = problems;
-                return;
+                return false;
             }
         };
-        self.apply_settings(settings);
+        self.apply_settings(settings)
     }
 
     /// Writes `settings` to disk, then applies them to the engine and the draft.
-    fn apply_settings(&mut self, settings: Settings) {
+    /// Returns `true` when the write succeeded.
+    fn apply_settings(&mut self, settings: Settings) -> bool {
         if self.commit_settings(settings) {
             self.notify(NoticeLevel::Info, "Settings saved.");
+            true
+        } else {
+            false
         }
     }
 
@@ -558,7 +605,9 @@ impl ZeroClipApp {
                 format!("Couldn't change start with Windows: {error:#}"),
             );
         }
-        apply_encode(&settings);
+        if encode_settings_changed(&self.settings.editor, &settings.editor) {
+            apply_encode(&settings);
+        }
         self.draft = ui::settings::Draft::from_settings(&settings);
         self.settings = settings.clone();
         self.clips.invalidate(); // the output folder may have changed
@@ -596,9 +645,10 @@ impl ZeroClipApp {
         let mut settings = self.settings.clone();
         settings.ui_mode = mode;
         let draft = self.draft.clone();
-        self.apply_settings(settings);
-        self.draft = draft;
-        self.draft.settings.ui_mode = mode;
+        if self.apply_settings(settings) {
+            self.draft = draft;
+            self.draft.settings.ui_mode = mode;
+        }
     }
 
     /// Asks where clips should be saved and switches to it at once. Settings edits that are not
@@ -612,10 +662,11 @@ impl ZeroClipApp {
             let mut settings = app.settings.clone();
             settings.recording.output_dir = Some(dir.clone());
             let draft = app.draft.clone();
-            app.apply_settings(settings);
-            app.draft = draft;
-            app.draft.output_dir = dir.display().to_string();
-            app.notify(NoticeLevel::Info, format!("New clips go to {}", dir.display()));
+            if app.apply_settings(settings) {
+                app.draft = draft;
+                app.draft.output_dir = dir.display().to_string();
+                app.notify(NoticeLevel::Info, format!("New clips go to {}", dir.display()));
+            }
             cx.notify();
         });
     }
@@ -692,9 +743,10 @@ impl ZeroClipApp {
         settings.video.capture_mode = CaptureMode::Screen;
         // apply_settings replaces the draft; keep the user's unsaved Settings-tab edits.
         let draft = self.draft.clone();
-        self.apply_settings(settings);
-        self.draft = draft;
-        self.draft.settings.video.capture_mode = CaptureMode::Screen;
+        if self.apply_settings(settings) {
+            self.draft = draft;
+            self.draft.settings.video.capture_mode = CaptureMode::Screen;
+        }
     }
 
     /// Moves the startup repair's notices into the activity feed.
@@ -808,17 +860,19 @@ impl ZeroClipApp {
     /// Rewrites a just-saved clip as a plain MP4 in the background, so any player can seek in it.
     /// Returns `true` when background remux was scheduled (and will invalidate `self.clips` on
     /// completion), or `false` for non-MP4 files so the caller can invalidate immediately.
-    fn finish_clip(&self, path: PathBuf, cx: &mut Context<Self>) -> bool {
+    fn finish_clip(&mut self, path: PathBuf, cx: &mut Context<Self>) -> bool {
         if path.extension().is_none_or(|e| !e.eq_ignore_ascii_case("mp4")) {
             return false;
         }
         let ffmpeg = self.settings.editor.ffmpeg_path.clone();
+        self.active_remuxes += 1;
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move { ui::clips::make_plain_in_place(ffmpeg.as_deref(), &path) })
                 .await;
             let _ = this.update(cx, |app, cx| {
+                app.active_remuxes = app.active_remuxes.saturating_sub(1);
                 if let Err(e) = result {
                     tracing::warn!("couldn't make the clip seekable in other players: {e}");
                 }
@@ -834,8 +888,7 @@ impl ZeroClipApp {
     /// before any game release, falling back to `tracked_game`) so Clips can group by game.
     fn tag_game(&self, clip: &Path, explicit_game: Option<&str>) {
         if let Some(game) = explicit_game.or(self.status.tracked_game.as_deref()) {
-            let name =
-                game.strip_suffix(".exe").or_else(|| game.strip_suffix(".EXE")).unwrap_or(game);
+            let name = strip_exe_suffix(game);
             zc_core::game_tag::save(clip, name);
         }
     }
@@ -931,26 +984,41 @@ impl ZeroClipApp {
                     );
                 }
                 EngineEvent::RecoveryReady { path, game, duration } => {
-                    // A failed dump is a log line, never a blocked prompt.
-                    let log_note = match self.flight.dump_to_dir(&self.paths.logs_dir, "") {
-                        Ok(log) => format!(
-                            " Diagnostics: {}",
-                            log.file_name().unwrap_or_default().to_string_lossy()
-                        ),
-                        Err(error) => {
-                            tracing::warn!(%error, "couldn't dump the flight recorder");
-                            String::new()
-                        }
-                    };
-                    self.notify(
-                        NoticeLevel::Warning,
-                        format!("{game} closed unexpectedly; its footage was saved.{log_note}"),
-                    );
                     self.add_rescue(ui::rescue::Rescue {
                         path,
-                        game: Some(game),
+                        game: Some(game.clone()),
                         duration: Some(duration),
                     });
+                    // Dump the flight recorder off the UI thread so disk I/O never stalls rendering.
+                    let flight = Arc::clone(&self.flight);
+                    let logs_dir = self.paths.logs_dir.clone();
+                    cx.spawn(async move |this, cx| {
+                        let dumped = cx
+                            .background_executor()
+                            .spawn(async move { flight.dump_to_dir(&logs_dir, "") })
+                            .await;
+                        // A failed dump is a log line, never a blocked prompt.
+                        let log_note = match dumped {
+                            Ok(log) => format!(
+                                " Diagnostics: {}",
+                                log.file_name().unwrap_or_default().to_string_lossy()
+                            ),
+                            Err(error) => {
+                                tracing::warn!(%error, "couldn't dump the flight recorder");
+                                String::new()
+                            }
+                        };
+                        let _ = this.update(cx, |app, cx| {
+                            app.notify(
+                                NoticeLevel::Warning,
+                                format!(
+                                    "{game} closed unexpectedly; its footage was saved.{log_note}"
+                                ),
+                            );
+                            cx.notify();
+                        });
+                    })
+                    .detach();
                     // ponytail: egui flashed the taskbar here; GPUI has no equivalent yet.
                     // Never raise or activate the window (the user may be relaunching the game).
                 }
@@ -1128,6 +1196,24 @@ pub fn pick_folder<T: 'static>(
     .detach();
 }
 
+/// Strips a trailing `.exe` extension regardless of ASCII case (e.g. `.Exe`, `.EXE`).
+fn strip_exe_suffix(name: &str) -> &str {
+    match name.len().checked_sub(4).and_then(|at| name.get(at..)) {
+        Some(ext) if ext.eq_ignore_ascii_case(".exe") => &name[..name.len() - 4],
+        _ => name,
+    }
+}
+
+/// Whether editor encoder probing needs to re-run after a settings update.
+fn encode_settings_changed(
+    prev: &zc_core::settings::EditorSettings,
+    next: &zc_core::settings::EditorSettings,
+) -> bool {
+    prev.ffmpeg_path != next.ffmpeg_path
+        || prev.gpu_encode != next.gpu_encode
+        || prev.encode_threads != next.encode_threads
+}
+
 /// Tells the editor's ffmpeg wrapper whether to encode on the GPU and how many CPU threads to use.
 fn apply_encode(s: &Settings) {
     let exe = zc_editor::ffmpeg::Ffmpeg::locate(s.editor.ffmpeg_path.as_deref()).ok();
@@ -1185,5 +1271,36 @@ mod tests {
         assert!(scan.notices.iter().any(|n| n.text.contains("nested.mp4.partial")));
         assert!(scan.notices.iter().any(|n| n.text.contains("d4.mp4.partial")));
         assert_eq!(scan.rescues, vec![sub.join("recovery-2.mp4.tmp")]);
+    }
+
+    #[test]
+    fn strip_exe_suffix_is_case_insensitive_and_utf8_safe() {
+        assert_eq!(strip_exe_suffix("cs2.exe"), "cs2");
+        assert_eq!(strip_exe_suffix("VALORANT.EXE"), "VALORANT");
+        assert_eq!(strip_exe_suffix("Game.Exe"), "Game");
+        assert_eq!(strip_exe_suffix("Game.eXe"), "Game");
+        assert_eq!(strip_exe_suffix("notepad"), "notepad");
+        assert_eq!(strip_exe_suffix("über"), "über");
+        assert_eq!(strip_exe_suffix("über.ExE"), "über");
+    }
+
+    #[test]
+    fn encode_settings_changed_tracks_only_ffmpeg_encoder_fields() {
+        let base = zc_core::settings::EditorSettings::default();
+        let mut same_encode = base.clone();
+        same_encode.listen_track = base.listen_track.wrapping_add(1);
+        assert!(!encode_settings_changed(&base, &same_encode));
+
+        let mut changed_gpu = base.clone();
+        changed_gpu.gpu_encode = !base.gpu_encode;
+        assert!(encode_settings_changed(&base, &changed_gpu));
+
+        let mut changed_threads = base.clone();
+        changed_threads.encode_threads = base.encode_threads + 1;
+        assert!(encode_settings_changed(&base, &changed_threads));
+
+        let mut changed_path = base.clone();
+        changed_path.ffmpeg_path = Some(PathBuf::from("C:/ffmpeg/bin/ffmpeg.exe"));
+        assert!(encode_settings_changed(&base, &changed_path));
     }
 }

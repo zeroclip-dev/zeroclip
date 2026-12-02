@@ -50,6 +50,12 @@ const MAX_SCAN_DEPTH: usize = 4;
 pub struct ClipList {
     pub files: Vec<ClipFile>,
     scanned: bool,
+    /// True while a background directory walk is in flight for [`Self::scan_gen`].
+    scanning: bool,
+    /// Monotonic token incremented on invalidation/rescan so stale background scans are ignored.
+    scan_gen: u64,
+    /// Output directory associated with the current scan state.
+    scanned_dir: Option<PathBuf>,
     error: Option<String>,
 }
 
@@ -67,13 +73,48 @@ impl ClipList {
     /// Marks the listing stale; it is re-read the next time the tab is shown.
     pub fn invalidate(&mut self) {
         self.scanned = false;
+        self.scanning = false;
+        self.scan_gen = self.scan_gen.wrapping_add(1);
     }
 
-    /// Re-reads `dir` if the listing is stale.
-    pub fn ensure_scanned(&mut self, dir: &Path) {
-        if !self.scanned {
-            self.rescan(dir);
+    /// Whether a scan for the current directory has completed at least once.
+    pub(crate) fn is_scanned(&self) -> bool {
+        self.scanned
+    }
+
+    /// Starts a background scan for `dir` if the listing is stale and no scan for the current
+    /// generation is already in flight. Returns the generation token to pass to
+    /// [`Self::finish_scan`].
+    pub(crate) fn begin_scan(&mut self, dir: &Path) -> Option<u64> {
+        if self.scanned_dir.as_deref() != Some(dir) {
+            self.scanned = false;
+            self.scanning = false;
+            self.scan_gen = self.scan_gen.wrapping_add(1);
+            self.scanned_dir = Some(dir.to_path_buf());
         }
+        if self.scanned || self.scanning {
+            return None;
+        }
+        self.scanning = true;
+        Some(self.scan_gen)
+    }
+
+    /// Applies the result of a background scan if `generation` is still current.
+    /// Returns `true` when applied, or `false` if invalidated while in flight.
+    pub(crate) fn finish_scan(
+        &mut self,
+        generation: u64,
+        files: Vec<ClipFile>,
+        error: Option<String>,
+    ) -> bool {
+        if generation != self.scan_gen {
+            return false;
+        }
+        self.scanning = false;
+        self.scanned = true;
+        self.files = files;
+        self.error = error;
+        true
     }
 
     /// The newest `n` videos.
@@ -81,20 +122,58 @@ impl ClipList {
         self.files.iter().filter(|f| Kind::Videos.accepts(&f.name)).take(n)
     }
 
+    #[cfg(test)]
     fn rescan(&mut self, dir: &Path) {
         self.scanned = true;
-        self.files.clear();
-        self.error = None;
-        match walk(dir, 0, &mut self.files) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-            Err(e) => {
-                self.error = Some(format!("Couldn't read {}: {e}", dir.display()));
-                return;
-            }
-        }
-        self.files.sort_by_key(|file| std::cmp::Reverse(file.modified));
+        self.scanning = false;
+        self.scan_gen = self.scan_gen.wrapping_add(1);
+        self.scanned_dir = Some(dir.to_path_buf());
+        let (files, error) = scan_dir(dir);
+        self.files = files;
+        self.error = error;
     }
+}
+
+/// Scans `dir` for clips and screenshots, sorted newest first. Pure disk I/O meant to run on a
+/// background executor.
+fn scan_dir(dir: &Path) -> (Vec<ClipFile>, Option<String>) {
+    let mut files = Vec::new();
+    match walk(dir, 0, &mut files) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (files, None),
+        Err(e) => return (files, Some(format!("Couldn't read {}: {e}", dir.display()))),
+    }
+    files.sort_by_key(|file| std::cmp::Reverse(file.modified));
+    (files, None)
+}
+
+/// Triggers a non-blocking background clip scan when `app.clips` is dirty, preserving the last
+/// cached list while scanning and notifying both `ZeroClipApp` and `V` once fresh results land.
+pub(crate) fn ensure_scanned_async<V: 'static>(
+    app: &gpui::Entity<ZeroClipApp>,
+    dir: PathBuf,
+    cx: &mut Context<V>,
+) {
+    let Some(generation) = app.update(cx, |app, _| app.clips.begin_scan(&dir)) else {
+        return;
+    };
+    let app_weak = app.downgrade();
+    cx.spawn(async move |this, cx| {
+        let (files, error) = cx.background_executor().spawn(async move { scan_dir(&dir) }).await;
+        let applied = app_weak
+            .update(cx, |app, cx| {
+                let applied = app.clips.finish_scan(generation, files, error);
+                if applied {
+                    cx.notify();
+                }
+                applied
+            })
+            .unwrap_or(false);
+        if applied {
+            let _ = this.update(cx, |_, cx| cx.notify());
+        }
+    })
+    .detach();
 }
 
 /// Walks `dir` up to `MAX_SCAN_DEPTH` sub-folders deep, pushing matching clips to `out`.
@@ -208,11 +287,7 @@ fn filter_files<'a>(
 /// Group heading for `file`: its game tag, else its top subfolder under `root`, else [`OTHER`].
 fn clip_group(file: &ClipFile, root: &Path) -> String {
     if let Some(game) = file.game.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
-        return game
-            .strip_suffix(".exe")
-            .or_else(|| game.strip_suffix(".EXE"))
-            .unwrap_or(game)
-            .to_owned();
+        return super::strip_exe_suffix(game).to_owned();
     }
     if let Ok(rel) = file.path.strip_prefix(root) {
         let mut components = rel.components();
@@ -350,9 +425,27 @@ impl Thumbs {
         Some(dir.join(thumb_file_name(file))).filter(|t| self.ready.contains(t))
     }
 
-    /// Starts making the missing thumbnails of the `files` that are videos, one ffmpeg at a time so
-    /// a big folder doesn't start hundreds of processes, repainting `V` as each one lands.
-    /// `of` finds these thumbnails inside the view.
+    /// Computes the set of expected thumbnail paths for all video entries in `files`.
+    pub(crate) fn live_paths<'a>(
+        dir: &Path,
+        files: impl Iterator<Item = &'a ClipFile>,
+    ) -> HashSet<PathBuf> {
+        files
+            .filter(|f| Kind::Videos.accepts(&f.name))
+            .map(|f| dir.join(thumb_file_name(f)))
+            .collect()
+    }
+
+    /// Drops cached entries whose thumbnail path is no longer in `live`, so deleted or renamed
+    /// clips don't accumulate unboundedly in memory.
+    pub fn prune(&mut self, live: &HashSet<PathBuf>) {
+        self.ready.retain(|p| live.contains(p));
+        self.pending.retain(|p| live.contains(p));
+    }
+
+    /// Checks and generates missing thumbnails for the `files` that are videos off the UI thread,
+    /// one ffmpeg at a time so a big folder doesn't start hundreds of processes, repainting `V` as
+    /// each one lands. `of` finds these thumbnails inside the view.
     pub fn ensure<'a, V: 'static>(
         &mut self,
         files: impl Iterator<Item = &'a ClipFile>,
@@ -367,18 +460,41 @@ impl Thumbs {
             if self.ready.contains(&thumb) || self.pending.contains(&thumb) {
                 continue;
             }
-            if thumb.is_file() {
-                self.ready.insert(thumb);
-            } else {
-                self.pending.insert(thumb.clone());
-                todo.push((file.path.clone(), thumb));
-            }
+            self.pending.insert(thumb.clone());
+            todo.push((file.path.clone(), thumb));
         }
         if todo.is_empty() {
             return;
         }
         cx.spawn(async move |this, cx| {
-            for (clip, thumb) in todo {
+            // Probe existing cached thumbnails in one background batch so already-generated
+            // thumbnails appear right away without blocking render or waiting behind ffmpeg.
+            let (existing, missing) = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut existing = Vec::new();
+                    let mut missing = Vec::new();
+                    for (clip, thumb) in todo {
+                        if thumb.is_file() {
+                            existing.push(thumb);
+                        } else {
+                            missing.push((clip, thumb));
+                        }
+                    }
+                    (existing, missing)
+                })
+                .await;
+            if !existing.is_empty() {
+                let _ = this.update(cx, |this, cx| {
+                    let thumbs = of(this);
+                    for thumb in existing {
+                        thumbs.pending.remove(&thumb);
+                        thumbs.ready.insert(thumb);
+                    }
+                    cx.notify();
+                });
+            }
+            for (clip, thumb) in missing {
                 let ffmpeg_path = ffmpeg_path.clone();
                 let made = cx
                     .background_executor()
@@ -388,7 +504,9 @@ impl Thumbs {
                     .await;
                 if let Some(thumb) = made {
                     let _ = this.update(cx, |this, cx| {
-                        of(this).ready.insert(thumb);
+                        let thumbs = of(this);
+                        thumbs.pending.remove(&thumb);
+                        thumbs.ready.insert(thumb);
                         cx.notify();
                     });
                 }
@@ -1135,27 +1253,27 @@ impl Render for ClipsView {
         let focus = self.focus.get_or_insert_with(|| cx.focus_handle()).clone();
         let dir = entity.read(cx).output_dir();
         let link_count = entity.read(cx).share_links.len();
-        // The listing lives on the app (other screens invalidate it), so it is re-read here,
-        // lazily, the first time the tab is shown after a change.
-        entity.update(cx, |app, _| {
-            if !app.clips.scanned {
-                app.clips.rescan(&dir);
-            }
-        });
+        // The listing lives on the app (other screens invalidate it); trigger a non-blocking
+        // background scan when stale so `render()` never walks the filesystem synchronously.
+        ensure_scanned_async(&entity, dir.clone(), cx);
         let rename_focus = self.rename_focus.get_or_insert_with(|| cx.focus_handle()).clone();
 
         // Thumbnails live next to the database. Any that are missing are made in the background.
-        let (ffmpeg_path, thumb_dir, icons_dir) = {
+        let (ffmpeg_path, thumb_dir, icons_dir, scanned) = {
             let app = entity.read(cx);
             (
                 app.settings.editor.ffmpeg_path.clone(),
                 app.paths.db_file.parent().map(|data| data.join("thumbs")),
                 app.paths.icons_dir.clone(),
+                app.clips.is_scanned(),
             )
         };
         if let Some(thumb_dir) = &thumb_dir {
             let mut thumbs = std::mem::take(&mut self.thumbs);
             let files = entity.read(cx).clips.files.clone();
+            if scanned {
+                thumbs.prune(&Thumbs::live_paths(thumb_dir, files.iter()));
+            }
             thumbs.ensure(
                 files.iter(),
                 thumb_dir,
@@ -1710,7 +1828,14 @@ pub fn age(when: SystemTime) -> String {
 fn open_folder(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     #[cfg(windows)]
-    std::process::Command::new("explorer").arg(dir).spawn()?;
+    {
+        let sys_dir = zc_win::system_directory();
+        let explorer = sys_dir.parent().map_or_else(
+            || PathBuf::from(r"C:\Windows\explorer.exe"),
+            |win| win.join("explorer.exe"),
+        );
+        std::process::Command::new(explorer).arg(dir).spawn()?;
+    }
     Ok(())
 }
 
@@ -1915,5 +2040,52 @@ mod tests {
         let ordered: Vec<String> =
             ordered_screenshots(&groups).into_iter().map(|f| f.name).collect();
         assert_eq!(ordered, ["c.png", "a.jpg", "b.png"]);
+    }
+
+    #[test]
+    fn thumbs_prune_drops_deleted_and_keeps_live_paths() {
+        let mut thumbs = Thumbs::default();
+        let live_a = PathBuf::from("thumbs/a.jpg");
+        let live_b = PathBuf::from("thumbs/b.jpg");
+        let stale_ready = PathBuf::from("thumbs/stale-ready.jpg");
+        let stale_pending = PathBuf::from("thumbs/stale-pending.jpg");
+
+        thumbs.ready.insert(live_a.clone());
+        thumbs.ready.insert(stale_ready.clone());
+        thumbs.pending.insert(live_b.clone());
+        thumbs.pending.insert(stale_pending.clone());
+
+        let live: HashSet<PathBuf> = [live_a.clone(), live_b.clone()].into_iter().collect();
+        thumbs.prune(&live);
+
+        assert!(thumbs.ready.contains(&live_a));
+        assert!(!thumbs.ready.contains(&stale_ready));
+        assert!(thumbs.pending.contains(&live_b));
+        assert!(!thumbs.pending.contains(&stale_pending));
+    }
+
+    #[test]
+    fn clip_list_async_scan_dedupes_in_flight_and_ignores_stale_generation() {
+        let dir = Path::new("clips");
+        let mut list = ClipList::default();
+        let gen1 = list.begin_scan(dir).expect("initial scan should start");
+        assert_eq!(list.begin_scan(dir), None, "in-flight scan should not restart");
+
+        // Invalidating mid-scan bumps generation and allows a fresh scan immediately.
+        list.invalidate();
+        let gen2 = list.begin_scan(dir).expect("invalidated scan should start new gen");
+        assert_ne!(gen1, gen2);
+
+        // Stale gen1 result is discarded.
+        assert!(!list.finish_scan(gen1, vec![file("old.mp4")], None));
+        assert!(list.files.is_empty());
+        assert!(!list.is_scanned());
+
+        // Current gen2 result is applied and marks list scanned.
+        assert!(list.finish_scan(gen2, vec![file("new.mp4")], None));
+        assert_eq!(list.files.len(), 1);
+        assert_eq!(list.files[0].name, "new.mp4");
+        assert!(list.is_scanned());
+        assert_eq!(list.begin_scan(dir), None);
     }
 }

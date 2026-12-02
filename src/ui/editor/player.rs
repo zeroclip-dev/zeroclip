@@ -22,9 +22,9 @@ use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel, sync_channel};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use gpui::RenderImage;
@@ -56,38 +56,7 @@ const AUDIO_START_TIMEOUT: Duration = Duration::from_secs(3);
 /// The size of the black picture a gap shows. It is stretched to fit, so only the aspect matters.
 const BLACK_SIZE: (u32, u32) = (16, 9);
 
-/// A volume percentage kept in `0..=100`.
-#[must_use]
-pub fn clamp_volume(percent: u8) -> u8 {
-    percent.min(100)
-}
-
-/// The linear gain for a `0..=100` volume and a mute flag. A quadratic taper (`(p / 100)^2`) so
-/// 50% is about half as loud to the ear (-12 dB); 0% and muted are exact silence, 100% is unity.
-#[must_use]
-pub fn volume_gain(percent: u8, muted: bool) -> f32 {
-    if muted {
-        return 0.0;
-    }
-    let normalized = f32::from(clamp_volume(percent)) / 100.0;
-    normalized * normalized
-}
-
-/// `percent` moved by `delta` points, kept in `0..=100`.
-#[must_use]
-pub fn step_volume(percent: u8, delta: i32) -> u8 {
-    (i32::from(clamp_volume(percent)) + delta).clamp(0, 100) as u8
-}
-
-/// The speaker icon for a volume: crossed out at 0 or muted, one wave up to 50%, two above.
-#[must_use]
-pub fn volume_icon(percent: u8, muted: bool) -> &'static str {
-    match if muted { 0 } else { clamp_volume(percent) } {
-        0 => "volume-x",
-        1..=50 => "volume-1",
-        _ => "volume-2",
-    }
-}
+pub(crate) use crate::ui::audio_util::{clamp_volume, step_volume, volume_gain, volume_icon};
 
 /// Scales interleaved samples in place, ramping the gain in a straight line from `start` to `end`
 /// across the chunk's frames, so a change of volume never clicks.
@@ -534,9 +503,62 @@ fn black_frame() -> Arc<RenderImage> {
     Arc::new(RenderImage::new(vec![Frame::new(black)]))
 }
 
+/// Background work handled sequentially by the single persistent process/audio reaper thread.
+enum ReapTask {
+    Child(Child),
+    Audio { pcm: Option<PcmPlayer>, decoders: Vec<Child> },
+}
+
+/// Returns the channel to the single persistent reaper thread, spawning it lazily once.
+/// Using one long-lived thread instead of spawning per-drop avoids thread storms while scrubbing.
+fn reaper_tx() -> Option<&'static Sender<ReapTask>> {
+    static REAPER: OnceLock<Option<Sender<ReapTask>>> = OnceLock::new();
+    REAPER
+        .get_or_init(|| {
+            let (tx, rx) = channel::<ReapTask>();
+            match std::thread::Builder::new().name("zc-proc-reaper".into()).spawn(move || {
+                while let Ok(task) = rx.recv() {
+                    match task {
+                        ReapTask::Child(mut child) => {
+                            let _ = child.wait();
+                        }
+                        ReapTask::Audio { pcm, mut decoders } => {
+                            // Dropping the player stops the WASAPI device and joins its thread.
+                            drop(pcm);
+                            for dec in &mut decoders {
+                                let _ = dec.wait();
+                            }
+                        }
+                    }
+                }
+            }) {
+                Ok(_) => Some(tx),
+                Err(error) => {
+                    tracing::warn!(%error, "could not spawn process reaper thread");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+/// Kills `child` immediately and hands it to the persistent reaper thread to `wait()`.
+fn reap_child(mut child: Child) {
+    let _ = child.kill();
+    if let Some(tx) = reaper_tx() {
+        if let Err(err) = tx.send(ReapTask::Child(child))
+            && let ReapTask::Child(mut c) = err.0
+        {
+            let _ = c.wait();
+        }
+    } else {
+        let _ = child.wait();
+    }
+}
+
 /// A running ffmpeg decode, killed when dropped.
 struct Decoder {
-    /// `None` only once dropped, when it has been handed to a thread to reap.
+    /// `None` only once dropped, when it has been handed to the reaper thread.
     child: Option<Child>,
     frames: Receiver<Arc<RenderImage>>,
     /// Frames taken from `frames` so far.
@@ -562,40 +584,43 @@ impl Decoder {
         no_window(&mut cmd);
         let mut child = cmd.spawn()?;
         let Some(mut stdout) = child.stdout.take() else {
-            let _ = child.kill();
+            reap_child(child);
             return Err(std::io::Error::other("ffmpeg gave no output pipe"));
         };
         let (tx, frames) = sync_channel(BACKLOG);
-        std::thread::spawn(move || {
-            // Ends when ffmpeg exits or is killed (the read fails), or the player is gone.
-            loop {
-                // Each frame gets its own buffer, which the image then owns: no copy.
-                let mut raw = vec![0u8; (w * h * 4) as usize];
-                if stdout.read_exact(&mut raw).is_err() {
-                    break;
+        if let Err(error) =
+            std::thread::Builder::new().name("zc-video-dec".into()).spawn(move || {
+                // Ends when ffmpeg exits or is killed (the read fails), or the player is gone.
+                loop {
+                    // Each frame gets its own buffer, which the image then owns: no copy.
+                    let mut raw = vec![0u8; (w * h * 4) as usize];
+                    if stdout.read_exact(&mut raw).is_err() {
+                        break;
+                    }
+                    // ffmpeg's BGRA is the byte order GPUI wants, so the bytes go in as they are.
+                    let Some(buffer) = RgbaImage::from_raw(w, h, raw) else {
+                        break;
+                    };
+                    if tx.send(Arc::new(RenderImage::new(vec![Frame::new(buffer)]))).is_err() {
+                        break;
+                    }
                 }
-                // ffmpeg's BGRA is the byte order GPUI wants, so the bytes go in as they are.
-                let Some(buffer) = RgbaImage::from_raw(w, h, raw) else {
-                    break;
-                };
-                if tx.send(Arc::new(RenderImage::new(vec![Frame::new(buffer)]))).is_err() {
-                    break;
-                }
-            }
-        });
+            })
+        {
+            tracing::warn!(%error, "could not spawn video decoder reader thread");
+            reap_child(child);
+            return Err(error);
+        }
         Ok(Self { child: Some(child), frames, taken: 0 })
     }
 }
 
 impl Drop for Decoder {
     fn drop(&mut self) {
-        // Killed here, so quitting never leaves ffmpeg running; only the wait (which can take a
-        // moment while scrubbing drops one decoder per frame) is moved off the UI thread.
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
+        // Killed synchronously here so quitting/scrubbing stops ffmpeg at once; only the wait
+        // runs on the persistent background reaper thread.
+        if let Some(child) = self.child.take() {
+            reap_child(child);
         }
     }
 }
@@ -615,7 +640,7 @@ struct MixerJob {
 /// Running preview audio: `ffmpeg` PCM decoders -> a mixer thread -> the piece's [`PcmPlayer`].
 /// Reuses the open [`PcmPlayer`] across consecutive pieces when [`MixerJob`] queuing is active.
 pub(crate) struct AudioPlayback {
-    pcm: PcmPlayer,
+    pcm: Option<PcmPlayer>,
     /// The `ffmpeg` decoder processes feeding the mixer thread.
     decoders: Vec<Child>,
     /// Signals the mixer thread to stop immediately on pause/seek.
@@ -659,26 +684,18 @@ fn source_elapsed(played: Hns, rate: f64) -> f64 {
     played.as_secs_f64() * rate
 }
 
-/// Reaps killed decoder child processes on a background thread without stalling the UI.
-fn reap_decoders(mut decoders: Vec<Child>) {
-    if decoders.is_empty() {
-        return;
+/// Kills and hands decoder child processes to the persistent reaper thread without stalling the UI.
+fn reap_decoders(decoders: Vec<Child>) {
+    for dec in decoders {
+        reap_child(dec);
     }
-    for dec in &mut decoders {
-        let _ = dec.kill();
-    }
-    std::thread::spawn(move || {
-        for dec in &mut decoders {
-            let _ = dec.wait();
-        }
-    });
 }
 
 impl AudioPlayback {
     /// Takes over a player and the decoders and mixer thread that feed it.
     pub(crate) fn new(pcm: PcmPlayer, decoders: Vec<Child>, stop: Arc<AtomicBool>) -> Self {
         Self {
-            pcm,
+            pcm: Some(pcm),
             decoders,
             stop,
             began: Instant::now(),
@@ -689,30 +706,56 @@ impl AudioPlayback {
     }
 
     fn clock(&self) -> AudioClock {
-        let started = self.pcm.started();
+        let Some(pcm) = self.pcm.as_ref() else {
+            return AudioClock::Lost;
+        };
+        let started = pcm.started();
         // `played` is only read once started, so a zero is never mistaken for a position.
-        let played = if started { self.pcm.played() } else { Hns::ZERO };
-        audio_clock(self.pcm.failed(), started, self.began.elapsed(), played)
+        let played = if started { pcm.played() } else { Hns::ZERO };
+        audio_clock(pcm.failed(), started, self.began.elapsed(), played)
     }
 
-    /// Stops the sound and the decoders; the waiting happens on a background thread.
-    fn shutdown(self) {
+    /// Stops the sound and kills all decoders; idempotent so both `shutdown` and `Drop` share it.
+    fn stop_inner(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(abort) = &self.current_abort {
+        if let Some(abort) = self.current_abort.take() {
             abort.store(true, Ordering::Relaxed);
         }
-        let Self { pcm, mut decoders, job_tx, .. } = self;
-        drop(job_tx);
+        drop(self.job_tx.take());
+        let pcm = self.pcm.take();
+        let mut decoders = std::mem::take(&mut self.decoders);
+        if pcm.is_none() && decoders.is_empty() {
+            return;
+        }
         for dec in &mut decoders {
             let _ = dec.kill();
         }
-        std::thread::spawn(move || {
-            // Dropping the player stops the device and joins its thread.
+        if let Some(tx) = reaper_tx() {
+            if let Err(err) = tx.send(ReapTask::Audio { pcm, decoders })
+                && let ReapTask::Audio { pcm, mut decoders } = err.0
+            {
+                drop(pcm);
+                for dec in &mut decoders {
+                    let _ = dec.wait();
+                }
+            }
+        } else {
             drop(pcm);
             for dec in &mut decoders {
                 let _ = dec.wait();
             }
-        });
+        }
+    }
+
+    /// Stops the sound and the decoders; the waiting happens on the persistent reaper thread.
+    fn shutdown(mut self) {
+        self.stop_inner();
+    }
+}
+
+impl Drop for AudioPlayback {
+    fn drop(&mut self) {
+        self.stop_inner();
     }
 }
 
@@ -897,7 +940,10 @@ impl Player {
         let finish_after = !has_next_audio;
 
         // Reuse the open WASAPI PcmPlayer across consecutive audio pieces to avoid seam pops/stutter.
-        let can_reuse = self.audio.as_ref().is_some_and(|a| !a.pcm.failed() && a.job_tx.is_some());
+        let can_reuse = self
+            .audio
+            .as_ref()
+            .is_some_and(|a| a.pcm.as_ref().is_some_and(|p| !p.failed()) && a.job_tx.is_some());
         if can_reuse {
             if let Some((decoders, job, output_hns)) =
                 prepare_mixer_job(ffmpeg, item, rate, finish_after, live_mode)
@@ -1253,7 +1299,7 @@ fn spawn_multi_track_mixer(
     let (job_tx, job_rx) = channel::<MixerJob>();
     let first_abort = first_job.abort.clone();
 
-    let _ = std::thread::Builder::new().name("zc-audio-mix".into()).spawn(move || {
+    if let Err(error) = std::thread::Builder::new().name("zc-audio-mix".into()).spawn(move || {
         let chunk_samples = MIX_CHUNK_FRAMES * MIX_CHANNELS;
         let chunk_bytes = chunk_samples * size_of::<f32>();
         let mut mix_out = vec![0.0_f32; chunk_samples];
@@ -1357,10 +1403,12 @@ fn spawn_multi_track_mixer(
                 }
             }
         }
-    });
+    }) {
+        tracing::warn!(%error, "could not spawn audio mixer thread");
+    }
 
     AudioPlayback {
-        pcm,
+        pcm: Some(pcm),
         decoders,
         stop,
         began: Instant::now(),

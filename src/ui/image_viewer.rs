@@ -2,13 +2,12 @@
 //! with previous/next navigation across the active filtered list, metadata (file name, date,
 //! size), Show in folder, Copy path, and keyboard shortcuts (`Esc`, `Left`, `Right`).
 
-use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    ClipboardItem, Context, FocusHandle, FontFeatures, FontWeight, InteractiveElement as _,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, ParentElement, Render, Role,
+    ClipboardItem, Context, FocusHandle, FontWeight, InteractiveElement as _, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, ParentElement, Render, Role,
     SharedString, StatefulInteractiveElement as _, Styled, StyledImage as _, WeakEntity, Window,
     div, img, px, rgb,
 };
@@ -16,12 +15,9 @@ use gpui::{
 use zc_core::display::{civil_from_days, format_size, month_abbr};
 
 use super::clips::{ClipFile, age};
-use super::components::{
-    button::{button, button_icon},
-    card::kbd,
-};
+use super::components::button::{button, button_disabled, button_icon, button_icon_disabled};
 use super::icons::icon;
-use super::theme;
+use super::{shortcut_hint, tabular_features, theme};
 use crate::app::{NoticeLevel, Tab, ZeroClipApp};
 
 /// How long the Copy path button displays a "Copied" confirmation before resetting.
@@ -40,6 +36,11 @@ pub struct ImageViewerView {
     focused_generation: Option<u64>,
     /// Timestamp of the last "Copy path" click for transient confirmation feedback.
     copied_at: Option<Instant>,
+    /// Cached result of `current.path.is_file()` populated off the UI thread so `render()` never
+    /// hits the filesystem synchronously. `None` while the background check is in flight.
+    current_exists: Option<bool>,
+    /// Bumped whenever the active screenshot changes so stale existence checks are discarded.
+    check_gen: u64,
 }
 
 impl ImageViewerView {
@@ -53,7 +54,29 @@ impl ImageViewerView {
             focus: None,
             focused_generation: None,
             copied_at: None,
+            current_exists: None,
+            check_gen: 0,
         }
+    }
+
+    /// Checks off the UI thread whether the currently selected screenshot exists on disk.
+    fn check_current_exists(&mut self, cx: &mut Context<Self>) {
+        self.check_gen = self.check_gen.wrapping_add(1);
+        let check_gen = self.check_gen;
+        self.current_exists = None;
+        let Some(path) = self.current().map(|f| f.path.clone()) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let exists = cx.background_executor().spawn(async move { path.is_file() }).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.check_gen == check_gen {
+                    this.current_exists = Some(exists);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Opens the screenshot at `index` inside `items`.
@@ -62,6 +85,7 @@ impl ImageViewerView {
         self.items = items;
         self.index = if self.items.is_empty() { 0 } else { index.min(self.items.len() - 1) };
         self.copied_at = None;
+        self.check_current_exists(cx);
         cx.notify();
     }
 
@@ -83,6 +107,7 @@ impl ImageViewerView {
         if let Some(next) = step_index(self.index, self.items.len(), delta) {
             self.index = next;
             self.copied_at = None;
+            self.check_current_exists(cx);
             self.sync_selected_clip(cx);
             cx.notify();
         }
@@ -174,20 +199,6 @@ fn format_meta(modified: Option<SystemTime>, size_bytes: u64) -> String {
     }
 }
 
-fn tabular_features() -> FontFeatures {
-    FontFeatures(Arc::new(vec![("tnum".to_owned(), 1)]))
-}
-
-fn shortcut_hint(keys: &[&'static str], action: &'static str) -> gpui::Div {
-    div().flex().flex_row().items_center().gap_1().children(keys.iter().map(|k| kbd(*k))).child(
-        div()
-            .ml(px(2.))
-            .text_size(px(theme::TEXT_CAPTION))
-            .text_color(rgb(theme::MUTED_FG))
-            .child(action),
-    )
-}
-
 fn nav_button(
     id: &'static str,
     label: &'static str,
@@ -231,30 +242,15 @@ fn disabled_nav_button(
     icon_first: bool,
     aria: &'static str,
 ) -> gpui::Stateful<gpui::Div> {
-    let base = div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(aria)
-        .h(px(theme::CONTROL_H))
-        .px_3()
-        .flex()
-        .flex_none()
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .gap_2()
-        .whitespace_nowrap()
-        .rounded(px(theme::RADIUS_MD))
-        .bg(rgb(theme::MUTED))
-        .border_1()
-        .border_color(rgb(theme::BORDER_SUBTLE))
-        .text_size(px(theme::TEXT_BODY))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(theme::TEXT_DIM))
-        .opacity(0.5)
-        .cursor_default();
-    let glyph = icon(icon_name, theme::TEXT_DIM).size(px(14.));
-    if icon_first { base.child(glyph).child(label) } else { base.child(label).child(glyph) }
+    if icon_first {
+        button_icon_disabled(id, icon_name, label).aria_label(aria).flex_none().whitespace_nowrap()
+    } else {
+        button_disabled(id, label)
+            .aria_label(aria)
+            .flex_none()
+            .whitespace_nowrap()
+            .child(icon(icon_name, theme::TEXT_DIM).size(px(14.)))
+    }
 }
 
 impl Render for ImageViewerView {
@@ -394,10 +390,11 @@ impl Render for ImageViewerView {
                 }),
             );
 
-        let canvas = match &current {
-            Some(item) if item.path.is_file() => canvas
+        let canvas = match (&current, self.current_exists) {
+            (Some(item), Some(true)) => canvas
                 .child(img(item.path.clone()).w_full().h_full().object_fit(ObjectFit::Contain)),
-            Some(item) => canvas.child(
+            (Some(_), None) => canvas,
+            (Some(item), Some(false)) => canvas.child(
                 div()
                     .max_w(px(460.))
                     .mx_4()
@@ -427,7 +424,7 @@ impl Render for ImageViewerView {
                             )),
                     ),
             ),
-            None => canvas.child(
+            (None, _) => canvas.child(
                 div()
                     .flex()
                     .flex_col()

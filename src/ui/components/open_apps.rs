@@ -6,27 +6,54 @@ use std::path::Path;
 use zc_core::auto_clip::AutoClips;
 use zc_core::profile::{GameProfile, ProfileSet, exe_name};
 use zc_core::settings::{AppTrack, MAX_APP_TRACKS};
-use zc_win::process::{OpenApp, list_open_apps};
+use zc_win::process::OpenApp;
 
-/// The last listing of open windows. Filled on the first show and on Refresh only.
+/// The last listing of open windows, populated off the UI thread via
+/// [`Self::begin_refresh`] and [`Self::finish_refresh`].
 #[derive(Default)]
 pub struct OpenAppsList {
     apps: Vec<OpenApp>,
     loaded: bool,
+    loading: bool,
+    generation: u64,
 }
 
 impl OpenAppsList {
-    pub fn refresh(&mut self) {
-        self.apps = list_open_apps();
-        self.loaded = true;
+    /// Cached open windows from the last completed background enumeration (never blocks).
+    pub fn apps(&self) -> &[OpenApp] {
+        &self.apps
     }
 
-    /// The windows listed last, listing them first if that never happened.
-    pub fn apps(&mut self) -> &[OpenApp] {
-        if !self.loaded {
-            self.refresh();
+    /// Whether at least one background listing has completed.
+    pub fn is_loaded(&self) -> bool {
+        self.loaded
+    }
+
+    /// Whether a background enumeration is currently running.
+    pub fn is_loading(&self) -> bool {
+        self.loading
+    }
+
+    /// Marks a background refresh in flight and returns a generation token, or `None` if a
+    /// refresh is already running.
+    pub fn begin_refresh(&mut self) -> Option<u64> {
+        if self.loading {
+            return None;
         }
-        &self.apps
+        self.loading = true;
+        self.generation = self.generation.wrapping_add(1);
+        Some(self.generation)
+    }
+
+    /// Stores the result of a background enumeration if its `generation` is still current.
+    pub fn finish_refresh(&mut self, generation: u64, apps: Vec<OpenApp>) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        self.apps = apps;
+        self.loaded = true;
+        self.loading = false;
+        true
     }
 }
 
@@ -192,5 +219,27 @@ mod tests {
         let mut tracks = vec![track("Discord", "Other.exe", true)];
         assert!(set_audio_track(&mut tracks, "Discord.exe", true));
         assert_eq!(tracks[1].label, "Discord 2");
+    }
+
+    #[test]
+    fn open_apps_list_tracks_async_refresh_state() {
+        let mut list = OpenAppsList::default();
+        assert!(!list.is_loaded());
+        assert!(!list.is_loading());
+        assert!(list.apps().is_empty());
+
+        let gen1 = list.begin_refresh().expect("first refresh starts");
+        assert!(list.is_loading());
+        assert_eq!(list.begin_refresh(), None, "duplicate refresh coalesced");
+
+        assert!(!list.finish_refresh(gen1 + 1, vec![]));
+        assert!(list.is_loading());
+
+        let sample =
+            vec![OpenApp { pid: 1234, exe: "Discord.exe".into(), title: "Discord".into() }];
+        assert!(list.finish_refresh(gen1, sample));
+        assert!(list.is_loaded());
+        assert!(!list.is_loading());
+        assert_eq!(list.apps().len(), 1);
     }
 }

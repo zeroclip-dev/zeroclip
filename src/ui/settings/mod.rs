@@ -2,221 +2,6 @@
 //! validates and applies the draft; Revert throws it away. A Simple | Advanced switch at the top
 //! picks the view: Simple is the few settings most people change, Advanced is the full list.
 
-mod simple;
-
-use std::path::PathBuf;
-use std::time::{Duration, Instant};
-
-use gpui::{
-    AnyElement, Context, FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Render, Role, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    WeakEntity, Window, div, px, rgb, transparent_black,
-};
-use zc_audio::MicDevice;
-use zc_core::control::Command;
-use zc_core::hotkey::{Chord, Key};
-use zc_core::media::{Codec, ContainerFormat};
-use zc_core::settings::{
-    AAC_BITRATES_KBPS, AutoClipSettings, CaptureMode, DvrStorage, MIX_GAIN_DB, MicMode,
-    OutputResolution, Settings, StorageLayout, UiMode,
-};
-use zc_video::capture::MonitorInfo;
-
-use super::components::{
-    button::{button_ghost_icon, button_icon},
-    hotkey_field::{
-        HotkeyFieldEvent, HotkeyFieldProps, ModifierFlags, RawCapture, handle_listening_key,
-        hotkey_field,
-    },
-    number_stepper::{Stepper, number_stepper},
-    save_bar::{SAVED_NOTICE_DURATION, SaveBarProps, save_bar},
-    segmented::segmented,
-    text_field::text_field,
-    toggle::toggle,
-};
-use super::icons::icon;
-use super::theme;
-use super::{dvr_megabytes, dvr_ring_megabytes, effective_ceiling, human_duration};
-use crate::app::ZeroClipApp;
-use crate::update::UpdateState;
-use simple::{
-    MAX_MINUTES, MIN_MINUTES, QUALITIES, bitrate_reference, buffer_bitrate_bps, current_quality,
-    minutes_from_buffer_secs, probe_free_space, quality_line, storage_line,
-};
-
-const MIC_POLL: Duration = Duration::from_secs(2);
-const FREE_SPACE_TTL: Duration = Duration::from_secs(5);
-/// Brief grace window after committing a hotkey before resuming global Raw Input matching, so the
-/// concurrent `WM_INPUT` event for that exact key press cannot fire the old/bound action.
-const HOTKEY_RESUME_GRACE: Duration = Duration::from_millis(150);
-/// How long a GPUI key-down waits for its raw twin before the toolkit fallback commits it.
-const GPUI_KEY_DEFER: Duration = Duration::from_millis(60);
-
-/// Width above which Advanced settings uses a two-column nav + content layout. At 760 px and
-/// narrower it collapses to one column.
-const TWO_COL_MIN_W: f32 = 760.0;
-/// Maximum content column width in Advanced view.
-const CONTENT_MAX_W: f32 = 760.0;
-/// Maximum centered width in Simple view.
-const SIMPLE_MAX_W: f32 = 680.0;
-
-/// Settings sections shown in Advanced view's navigation.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum SettingsSection {
-    #[default]
-    Capture,
-    Audio,
-    AutoClips,
-    Hotkeys,
-    Storage,
-    Advanced,
-}
-
-impl SettingsSection {
-    const ALL: [Self; 6] =
-        [Self::Capture, Self::Audio, Self::AutoClips, Self::Hotkeys, Self::Storage, Self::Advanced];
-
-    fn id(self) -> &'static str {
-        match self {
-            Self::Capture => "nav-capture",
-            Self::Audio => "nav-audio",
-            Self::AutoClips => "nav-auto-clips",
-            Self::Hotkeys => "nav-hotkeys",
-            Self::Storage => "nav-storage",
-            Self::Advanced => "nav-advanced",
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Capture => "Capture",
-            Self::Audio => "Audio",
-            Self::AutoClips => "Auto clips",
-            Self::Hotkeys => "Hotkeys",
-            Self::Storage => "Storage",
-            Self::Advanced => "Advanced",
-        }
-    }
-
-    fn icon(self) -> &'static str {
-        match self {
-            Self::Capture => "film",
-            Self::Audio => "headphones",
-            Self::AutoClips => "gamepad-2",
-            Self::Hotkeys => "sliders-horizontal",
-            Self::Storage => "folder-open",
-            Self::Advanced => "settings",
-        }
-    }
-}
-
-fn is_two_column(viewport_width: f32) -> bool {
-    viewport_width > TWO_COL_MIN_W
-}
-
-/// Settings being edited. Free-text fields (paths, hotkeys) stay strings until saved.
-#[derive(Clone, Debug)]
-pub struct Draft {
-    pub settings: Settings,
-    pub output_dir: String,
-    save_clip: String,
-    toggle_recording: String,
-    screenshot: String,
-    bookmark: String,
-    push_to_talk: String,
-    /// Path to `ffmpeg.exe` for the Editor; empty looks next to ZeroClip, then on `PATH`.
-    ffmpeg_path: String,
-    /// Microphones Windows reports, re-listed every `MIC_POLL` while the screen is open.
-    mics: Vec<MicDevice>,
-    mics_listed: Instant,
-    /// Displays Windows reports. Listed when the draft is made, and by the Refresh button.
-    monitors: Vec<MonitorInfo>,
-    /// Whether the ring folder named here (as typed) is on a spinning disk. Probed when the folder
-    /// changes, not on every frame.
-    ring_drive: Option<(String, bool)>,
-    /// Problems from the last save attempt.
-    pub problems: Vec<String>,
-    /// The user picked "Custom" for the frame rate. UI state only; never saved.
-    fps_custom: bool,
-}
-
-impl Draft {
-    pub fn from_settings(settings: &Settings) -> Self {
-        let hotkeys = &settings.hotkeys;
-        Self {
-            settings: settings.clone(),
-            output_dir: settings
-                .recording
-                .output_dir
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default(),
-            save_clip: hotkeys.save_clip.to_string(),
-            toggle_recording: hotkeys.toggle_recording.to_string(),
-            screenshot: hotkeys.screenshot.to_string(),
-            bookmark: hotkeys.bookmark.to_string(),
-            push_to_talk: hotkeys.push_to_talk.as_ref().map(Chord::to_string).unwrap_or_default(),
-            ffmpeg_path: settings
-                .editor
-                .ffmpeg_path
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default(),
-            mics: zc_audio::list_microphones(),
-            mics_listed: Instant::now(),
-            monitors: zc_video::capture::list_monitors(),
-            ring_drive: None,
-            problems: Vec::new(),
-            fps_custom: false,
-        }
-    }
-
-    /// The settings this draft describes, or everything wrong with it.
-    pub fn build(&self) -> Result<Settings, Vec<String>> {
-        let mut settings = self.settings.clone();
-        let mut problems = Vec::new();
-
-        let dir = self.output_dir.trim();
-        settings.recording.output_dir = (!dir.is_empty()).then(|| PathBuf::from(dir));
-
-        let ffmpeg = self.ffmpeg_path.trim();
-        settings.editor.ffmpeg_path = (!ffmpeg.is_empty()).then(|| PathBuf::from(ffmpeg));
-
-        let mut chord = |label: &str, text: &str| match text.parse::<Chord>() {
-            Ok(chord) => Some(chord),
-            Err(e) => {
-                problems.push(format!("{label} hotkey: {e}."));
-                None
-            }
-        };
-        if let Some(c) = chord("Save clip", &self.save_clip) {
-            settings.hotkeys.save_clip = c;
-        }
-        if let Some(c) = chord("Recording", &self.toggle_recording) {
-            settings.hotkeys.toggle_recording = c;
-        }
-        if let Some(c) = chord("Screenshot", &self.screenshot) {
-            settings.hotkeys.screenshot = c;
-        }
-        if let Some(c) = chord("Bookmark", &self.bookmark) {
-            settings.hotkeys.bookmark = c;
-        }
-        settings.hotkeys.push_to_talk = if self.push_to_talk.trim().is_empty() {
-            None
-        } else {
-            chord("Push-to-talk", &self.push_to_talk)
-        };
-
-        problems.extend(settings.problems());
-        if problems.is_empty() { Ok(settings) } else { Err(problems) }
-    }
-
-    /// Whether saving would change anything.
-    pub fn is_dirty(&self, saved: &Settings) -> bool {
-        self.build().map_or(true, |settings| &settings != saved)
-    }
-}
-
 /// Wires a draft edit to a component callback: `bind!(cx, |d, v: &bool| d.x = *v)`.
 macro_rules! bind {
     ($cx:expr, |$d:ident, $v:ident: $t:ty| $body:expr) => {
@@ -228,99 +13,71 @@ macro_rules! bind {
     };
 }
 
-/// The five configurable global hotkey slots on the Settings screen.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HotkeySlot {
-    SaveClip,
-    ToggleRecording,
-    Screenshot,
-    Bookmark,
-    PushToTalk,
-}
+mod draft;
+mod simple;
+mod widgets;
 
-impl HotkeySlot {
-    const ALL: [Self; 5] =
-        [Self::SaveClip, Self::ToggleRecording, Self::Screenshot, Self::Bookmark, Self::PushToTalk];
+pub use draft::Draft;
 
-    const fn index(self) -> usize {
-        match self {
-            Self::SaveClip => 0,
-            Self::ToggleRecording => 1,
-            Self::Screenshot => 2,
-            Self::Bookmark => 3,
-            Self::PushToTalk => 4,
-        }
-    }
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
-    const fn id(self) -> &'static str {
-        match self {
-            Self::SaveClip => "f-save",
-            Self::ToggleRecording => "f-rec",
-            Self::Screenshot => "f-shot",
-            Self::Bookmark => "f-mark",
-            Self::PushToTalk => "f-ptt",
-        }
-    }
+use gpui::{
+    AnyElement, Context, FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
+    ParentElement, Render, Role, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    WeakEntity, Window, div, px, rgb,
+};
+use zc_core::control::Command;
+use zc_core::hotkey::Key;
+use zc_core::media::{Codec, ContainerFormat};
+use zc_core::settings::{
+    AAC_BITRATES_KBPS, AutoClipSettings, CaptureMode, DvrStorage, MIX_GAIN_DB, MicMode,
+    StorageLayout, UiMode,
+};
 
-    const fn action_label(self) -> &'static str {
-        match self {
-            Self::SaveClip => "Save clip",
-            Self::ToggleRecording => "Start or stop recording",
-            Self::Screenshot => "Screenshot",
-            Self::Bookmark => "Bookmark",
-            Self::PushToTalk => "Push-to-talk",
-        }
-    }
+use super::components::{
+    button::{button_ghost_icon, button_icon, button_icon_disabled},
+    hotkey_field::{
+        HotkeyFieldEvent, HotkeyFieldProps, ModifierFlags, RawCapture, handle_listening_key,
+        hotkey_field,
+    },
+    number_stepper::number_stepper,
+    save_bar::{SAVED_NOTICE_DURATION, SaveBarProps, save_bar},
+    segmented::segmented,
+    text_field::text_field,
+    toggle::toggle,
+};
+use super::theme;
+use super::{
+    configured_audio_tracks, dvr_ram_megabytes, dvr_ring_megabytes, effective_ceiling,
+    human_duration,
+};
+use crate::app::ZeroClipApp;
+use draft::{
+    FPS_PRESETS, HotkeySlot, SettingsSection, duplicate_hotkeys, fps_segment, is_two_column,
+    ring_dir_text,
+};
+use simple::{
+    MAX_MINUTES, MIN_MINUTES, QUALITIES, bitrate_reference, buffer_bitrate_bps, current_quality,
+    minutes_from_buffer_secs, probe_free_space, quality_line, storage_line,
+};
+use widgets::{
+    info_row, labels, nav_item, page_header, resolution_row, section_block, setting_row, stepper,
+    toggle_row, update_now_row, warn_row,
+};
 
-    const fn optional(self) -> bool {
-        matches!(self, Self::PushToTalk)
-    }
+const MIC_POLL: Duration = Duration::from_secs(2);
+const FREE_SPACE_TTL: Duration = Duration::from_secs(5);
+/// Brief grace window after committing a hotkey before resuming global Raw Input matching, so the
+/// concurrent `WM_INPUT` event for that exact key press cannot fire the old/bound action.
+const HOTKEY_RESUME_GRACE: Duration = Duration::from_millis(150);
+/// How long a GPUI key-down waits for its raw twin before the toolkit fallback commits it.
+const GPUI_KEY_DEFER: Duration = Duration::from_millis(60);
 
-    fn get(self, draft: &Draft) -> &str {
-        match self {
-            Self::SaveClip => &draft.save_clip,
-            Self::ToggleRecording => &draft.toggle_recording,
-            Self::Screenshot => &draft.screenshot,
-            Self::Bookmark => &draft.bookmark,
-            Self::PushToTalk => &draft.push_to_talk,
-        }
-    }
-
-    fn set(self, draft: &mut Draft, value: String) {
-        match self {
-            Self::SaveClip => draft.save_clip = value,
-            Self::ToggleRecording => draft.toggle_recording = value,
-            Self::Screenshot => draft.screenshot = value,
-            Self::Bookmark => draft.bookmark = value,
-            Self::PushToTalk => draft.push_to_talk = value,
-        }
-    }
-}
-
-/// Live duplicate-hotkey check over the current draft strings. Mirrors `Settings::problems()` so
-/// conflicting bindings are surfaced immediately inside the Hotkeys card before clicking Save.
-fn duplicate_hotkeys(draft: &Draft) -> (Vec<String>, [bool; 5]) {
-    let parsed: [Option<Chord>; 5] =
-        HotkeySlot::ALL.map(|slot| slot.get(draft).trim().parse::<Chord>().ok());
-    let mut warnings = Vec::new();
-    let mut conflicting = [false; 5];
-    for i in 0..HotkeySlot::ALL.len() {
-        for j in (i + 1)..HotkeySlot::ALL.len() {
-            if let (Some(a), Some(b)) = (&parsed[i], &parsed[j])
-                && a == b
-            {
-                conflicting[i] = true;
-                conflicting[j] = true;
-                warnings.push(format!(
-                    "{} and {} both use {a}.",
-                    HotkeySlot::ALL[i].action_label(),
-                    HotkeySlot::ALL[j].action_label(),
-                ));
-            }
-        }
-    }
-    (warnings, conflicting)
-}
+/// Maximum content column width in Advanced view.
+const CONTENT_MAX_W: f32 = 760.0;
+/// Maximum centered width in Simple view.
+const SIMPLE_MAX_W: f32 = 680.0;
 
 pub struct SettingsView {
     app: WeakEntity<ZeroClipApp>,
@@ -399,9 +156,9 @@ impl SettingsView {
             return;
         };
         let saved_ok = app_entity.update(cx, |app, cx| {
-            app.save_settings();
+            let ok = app.save_settings();
             cx.notify();
-            app.draft.problems.is_empty()
+            ok
         });
         if saved_ok {
             let now = Instant::now();
@@ -662,322 +419,6 @@ impl SettingsView {
     }
 }
 
-/// Where the ring file goes: its own folder, else the output folder (as typed), else the default.
-fn ring_dir_text(draft: &Draft, default_dir: &str) -> String {
-    draft.settings.dvr.ring_dir.as_ref().map_or_else(
-        || {
-            let typed = draft.output_dir.trim();
-            if typed.is_empty() { default_dir.to_owned() } else { typed.to_owned() }
-        },
-        |dir| dir.display().to_string(),
-    )
-}
-
-/// A settings section: heading + one-line description above a bordered card of rows.
-fn section_block(
-    title: &'static str,
-    description: impl Into<SharedString>,
-    rows: Vec<AnyElement>,
-) -> AnyElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(theme::section_heading(title))
-                .child(theme::caption(description)),
-        )
-        .child(settings_card(rows))
-        .into_any_element()
-}
-
-/// A bordered card containing rows separated by 1 px hairlines (never after the last row).
-fn settings_card(rows: Vec<AnyElement>) -> gpui::Div {
-    let mut children: Vec<AnyElement> = Vec::with_capacity(rows.len() * 2);
-    for (idx, row) in rows.into_iter().enumerate() {
-        if idx > 0 {
-            children.push(div().h(px(1.)).bg(rgb(theme::BORDER_SUBTLE)).into_any_element());
-        }
-        children.push(row);
-    }
-    div()
-        .flex()
-        .flex_col()
-        .rounded(px(theme::RADIUS))
-        .bg(rgb(theme::CARD))
-        .border_1()
-        .border_color(rgb(theme::BORDER))
-        .overflow_hidden()
-        .children(children)
-}
-
-/// One row inside a settings card: label + helper copy on the left, control on the right.
-fn setting_row(
-    label: &'static str,
-    helper: impl Into<SharedString>,
-    control: impl IntoElement,
-) -> AnyElement {
-    let helper: SharedString = helper.into();
-    div()
-        .px_4()
-        .py_3()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap_x_4()
-        .gap_y_2()
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(200.))
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(
-                    div()
-                        .text_size(px(theme::TEXT_BODY))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(theme::FG))
-                        .child(label),
-                )
-                .children((!helper.is_empty()).then(|| theme::caption(helper))),
-        )
-        .child(div().flex_shrink_0().child(control))
-        .into_any_element()
-}
-
-/// Quiet informational footnote row inside a settings card.
-fn info_row(text: impl Into<SharedString>) -> AnyElement {
-    div()
-        .px_4()
-        .py(px(10.))
-        .bg(rgb(theme::SURFACE_INSET))
-        .text_size(px(theme::TEXT_CAPTION))
-        .line_height(px(17.))
-        .text_color(rgb(theme::MUTED_FG))
-        .child(text.into())
-        .into_any_element()
-}
-
-/// Calm amber warning row inside a settings card.
-fn warn_row(text: impl Into<SharedString>) -> AnyElement {
-    div()
-        .px_4()
-        .py(px(10.))
-        .bg(rgb(theme::WARN_SOFT))
-        .text_size(px(theme::TEXT_CAPTION))
-        .line_height(px(17.))
-        .text_color(rgb(theme::WARN))
-        .child(text.into())
-        .into_any_element()
-}
-
-/// A switch row with label + helper on the left and the toggle switch on the right.
-/// Output resolution, in both views. Applies the next time capture starts.
-fn resolution_row(
-    id: &'static str,
-    current: OutputResolution,
-    cx: &mut Context<SettingsView>,
-) -> AnyElement {
-    setting_row(
-        "Resolution",
-        "Scales the video down to this height, keeping its shape. Never scales up.",
-        segmented(
-            id,
-            OutputResolution::ALL.iter().map(|r| r.label().into()).collect(),
-            OutputResolution::ALL.iter().position(|r| *r == current),
-            true,
-            bind!(cx, |d, i: &usize| d.settings.video.resolution = OutputResolution::ALL[*i]),
-        ),
-    )
-}
-
-/// "Check now": looks for a newer release immediately and installs it if there is one.
-fn update_now_row(state: &UpdateState, cx: &mut Context<SettingsView>) -> AnyElement {
-    let label = match state {
-        UpdateState::Checking => "Checking…",
-        UpdateState::Downloading(_) => "Downloading…",
-        UpdateState::Available(_) | UpdateState::Ready { .. } => "Install update",
-        UpdateState::None => "Check now",
-    };
-    let idle = !matches!(state, UpdateState::Checking | UpdateState::Downloading(_));
-    let mut b = button_icon("update-now", "refresh", label);
-    if idle {
-        b = b.on_click(cx.listener(|this, _, _, cx| {
-            if let Some(app) = this.app.upgrade() {
-                app.update(cx, |app, cx| app.check_update_now(cx));
-            }
-        }));
-    } else {
-        b = b.opacity(0.6);
-    }
-    setting_row(
-        "Update now",
-        format!(
-            "You have v{}. Installs right away when a newer one is out.",
-            env!("CARGO_PKG_VERSION")
-        ),
-        b,
-    )
-}
-
-fn toggle_row(
-    id: &'static str,
-    label: &'static str,
-    helper: impl Into<SharedString>,
-    on: bool,
-    enabled: bool,
-    on_toggle: impl Fn(&bool, &mut Window, &mut gpui::App) + 'static,
-) -> AnyElement {
-    let mut sw = toggle(id, on, enabled).aria_label(label);
-    if enabled {
-        sw = sw.on_click(move |_, window, cx| on_toggle(&!on, window, cx));
-    }
-    setting_row(label, helper, sw)
-}
-
-/// Frame-rate presets, in segment order; the segment after them is "Custom".
-const FPS_PRESETS: [u32; 3] = [30, 60, 120];
-
-/// Which frame-rate segment is selected: the preset equal to `fps`, else (or when the user chose
-/// Custom) the Custom segment, whose index is `FPS_PRESETS.len()`.
-fn fps_segment(fps: u32, custom: bool) -> usize {
-    if custom {
-        return FPS_PRESETS.len();
-    }
-    FPS_PRESETS.iter().position(|p| *p == fps).unwrap_or(FPS_PRESETS.len())
-}
-
-fn labels<const N: usize>(items: [&str; N]) -> Vec<SharedString> {
-    items.into_iter().map(|s| SharedString::from(s.to_owned())).collect()
-}
-
-fn stepper(min: f64, max: f64, step: f64, suffix: &'static str, enabled: bool) -> Stepper {
-    Stepper { min, max, step, suffix, enabled }
-}
-
-/// The Simple | Advanced switch. Picking a view saves it like any other setting.
-fn view_switch(mode: UiMode, cx: &mut Context<SettingsView>) -> gpui::Div {
-    let selected = match mode {
-        UiMode::Simple => 0,
-        UiMode::Advanced => 1,
-    };
-    segmented(
-        "settings-view",
-        labels(["Simple", "Advanced"]),
-        Some(selected),
-        true,
-        cx.listener(|this: &mut SettingsView, ix: &usize, _, cx| {
-            this.stop_listening(false, cx);
-            let mode = if *ix == 0 { UiMode::Simple } else { UiMode::Advanced };
-            if let Some(app) = this.app.upgrade() {
-                app.update(cx, |app, cx| {
-                    app.set_ui_mode(mode);
-                    cx.notify();
-                });
-            }
-            cx.notify();
-        }),
-    )
-}
-
-/// Top header bar shared by both Simple and Advanced views.
-fn page_header(mode: UiMode, wide: bool, cx: &mut Context<SettingsView>) -> gpui::Div {
-    let subtitle = match mode {
-        UiMode::Simple => "Quick setup for buffer length, quality and shortcuts",
-        UiMode::Advanced => "Capture, audio, hotkeys and storage",
-    };
-    div()
-        .px(px(if wide { 24. } else { 16. }))
-        .py(px(14.))
-        .bg(rgb(theme::BG))
-        .border_b_1()
-        .border_color(rgb(theme::BORDER_SUBTLE))
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap_3()
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(theme::page_title("Settings"))
-                .child(theme::caption(subtitle)),
-        )
-        .child(view_switch(mode, cx))
-}
-
-/// One quiet section-navigation button, used vertically on wide windows and horizontally on narrow ones.
-fn nav_item(
-    item: SettingsSection,
-    active: bool,
-    vertical: bool,
-    cx: &mut Context<SettingsView>,
-) -> gpui::Stateful<gpui::Div> {
-    let label = item.label();
-    let base = div()
-        .id(item.id())
-        .tab_stop(true)
-        .role(Role::Tab)
-        .aria_label(label)
-        .aria_selected(active)
-        .border_1()
-        .border_color(transparent_black())
-        .focus_visible(|s| s.border_color(rgb(theme::RING)))
-        .h(px(theme::CONTROL_H))
-        .px(px(10.))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .rounded(px(theme::RADIUS_MD))
-        .text_size(px(theme::TEXT_BODY))
-        .font_weight(if active { FontWeight::MEDIUM } else { FontWeight::NORMAL })
-        .cursor_pointer();
-    let base = if vertical { base.w_full() } else { base };
-    let (styled, icon_color) = if active {
-        (
-            base.bg(rgb(theme::SURFACE_RAISED))
-                .border_color(rgb(theme::BORDER))
-                .text_color(rgb(theme::FG))
-                .hover(|s| s.bg(rgb(theme::ACCENT)))
-                .active(|s| s.bg(rgb(theme::SURFACE_ACTIVE))),
-            theme::BRAND,
-        )
-    } else {
-        (
-            base.text_color(rgb(theme::MUTED_FG))
-                .hover(|s| s.bg(rgb(theme::SURFACE_RAISED)).text_color(rgb(theme::FG)))
-                .active(|s| s.bg(rgb(theme::ACCENT))),
-            theme::MUTED_FG,
-        )
-    };
-    styled
-        .child(icon(item.icon(), icon_color))
-        .child(label)
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.stop_listening(false, cx);
-            this.section = item;
-            cx.notify();
-        }))
-        .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
-            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
-                this.stop_listening(false, cx);
-                this.section = item;
-                cx.notify();
-            }
-        }))
-}
-
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(app) = self.app.upgrade() else { return div() };
@@ -1018,7 +459,16 @@ impl Render for SettingsView {
             })
             .detach();
         }
-        let (default_dir, output_dir, mics_stale, ring_probe_dir, d, saved, update_state) = {
+        let (
+            default_dir,
+            output_dir,
+            mics_stale,
+            ring_probe_dir,
+            d,
+            saved,
+            update_state,
+            ffmpeg_downloading,
+        ) = {
             let a = app.read(cx);
             let default_dir = a.paths.default_output_dir.display().to_string();
             let d = &a.draft;
@@ -1034,6 +484,7 @@ impl Render for SettingsView {
                 d.clone(),
                 a.settings.clone(),
                 a.update.clone(),
+                a.ffmpeg_downloading,
             )
         };
         if mics_stale {
@@ -1372,25 +823,8 @@ impl Render for SettingsView {
                         }))
                         .into_any_element()
                 } else {
-                    div()
-                        .id("monitor-refresh")
-                        .role(Role::Button)
+                    button_icon_disabled("monitor-refresh", "refresh", "Refresh")
                         .aria_label("Refresh displays")
-                        .h(px(theme::CONTROL_H))
-                        .px_3()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(theme::RADIUS_MD))
-                        .bg(rgb(theme::MUTED))
-                        .border_1()
-                        .border_color(rgb(theme::BORDER_SUBTLE))
-                        .text_size(px(theme::TEXT_BODY))
-                        .text_color(rgb(theme::TEXT_DIM))
-                        .cursor_default()
-                        .gap_2()
-                        .child(icon("refresh", theme::TEXT_DIM).size(px(14.)))
-                        .child("Refresh")
                         .into_any_element()
                 };
                 let fps_sel = fps_segment(video.fps, d.fps_custom);
@@ -1558,6 +992,8 @@ impl Render for SettingsView {
                         ),
                     ),
                 ];
+                let audio_tracks = configured_audio_tracks(&d.settings);
+                let keyframe_interval = video.keyframe_interval();
                 if dvr.storage == DvrStorage::Disk {
                     let dir = ring_dir_text(&d, &default_dir);
                     let on_hdd = d.ring_drive.as_ref().is_some_and(|(p, hdd)| *p == dir && *hdd);
@@ -1571,7 +1007,13 @@ impl Render for SettingsView {
                     dvr_rows.push(info_row(format!(
                         "The ring file, sized for your longest profile ({}), takes about {} MB in {dir}. Applies when ZeroClip restarts.",
                         human_duration(zc_core::Hns::from_secs(i64::from(longest))),
-                        dvr_ring_megabytes(longest, max_kbps, audio.bitrate_kbps),
+                        dvr_ring_megabytes(
+                            longest,
+                            keyframe_interval,
+                            max_kbps,
+                            audio.bitrate_kbps,
+                            audio_tracks,
+                        ),
                     )));
                     if on_hdd {
                         dvr_rows.push(warn_row(
@@ -1601,7 +1043,13 @@ impl Render for SettingsView {
                     dvr_rows.push(info_row(format!(
                         "Buffer length is set per game on the Profiles tab. Default ({}) needs about {} MB at maximum bitrate.",
                         human_duration(profiles.default.buffer()),
-                        dvr_megabytes(profiles.default.buffer_secs, max_kbps),
+                        dvr_ram_megabytes(
+                            profiles.default.buffer_secs,
+                            keyframe_interval,
+                            max_kbps,
+                            audio.bitrate_kbps,
+                            audio_tracks,
+                        ),
                     )));
                 }
 
@@ -2079,29 +1527,24 @@ impl Render for SettingsView {
                         setting_row(
                             "ffmpeg download",
                             "ZeroClip doesn't ship ffmpeg. This fetches the pinned GPL build from its upstream publisher, beside ZeroClip.",
-                            button_icon("ffmpeg-download", "download", "Download ffmpeg")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(app) = this.app.upgrade() {
-                                        app.update(cx, |app, cx| app.download_ffmpeg(cx));
-                                    }
-                                }))
-                                .into_any_element(),
+                            if ffmpeg_downloading {
+                                button_icon_disabled(
+                                    "ffmpeg-download",
+                                    "download",
+                                    "Downloading...",
+                                )
+                                .into_any_element()
+                            } else {
+                                button_icon("ffmpeg-download", "download", "Download ffmpeg")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(app) = this.app.upgrade() {
+                                            app.update(cx, |app, cx| app.download_ffmpeg(cx));
+                                        }
+                                    }))
+                                    .into_any_element()
+                            },
                         ),
                     ],
-                ),
-                section_block(
-                    "Uploads",
-                    "Manage local files after sharing clips online.",
-                    vec![toggle_row(
-                        "del-local",
-                        "Delete local file after verified upload",
-                        "Off by default. Platforms re-encode or remove uploads; the local file stays your master copy.",
-                        d.settings.uploads.delete_local_after_verified_upload,
-                        true,
-                        bind!(cx, |d, v: &bool| {
-                            d.settings.uploads.delete_local_after_verified_upload = *v
-                        }),
-                    )],
                 ),
             ],
         };
@@ -2194,78 +1637,5 @@ impl Render for SettingsView {
             .child(header)
             .child(body)
             .child(bar)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fps_presets_select_themselves_everything_else_is_custom() {
-        for (fps, seg) in [(30, 0), (60, 1), (120, 2), (144, 3), (1, 3), (240, 3)] {
-            assert_eq!(fps_segment(fps, false), seg, "{fps}");
-        }
-        // Choosing Custom keeps the stepper open even on a preset value.
-        assert_eq!(fps_segment(60, true), 3);
-    }
-
-    #[test]
-    fn untouched_draft_is_clean() {
-        let settings = Settings::default();
-        let draft = Draft::from_settings(&settings);
-        assert!(!draft.is_dirty(&settings));
-        assert_eq!(draft.build(), Ok(settings));
-    }
-
-    #[test]
-    fn bad_hotkeys_block_saving() {
-        let mut draft = Draft::from_settings(&Settings::default());
-        draft.save_clip = "Alt+Nope".to_owned();
-        let problems = draft.build().unwrap_err();
-        assert!(problems[0].starts_with("Save clip hotkey"), "{problems:?}");
-    }
-
-    #[test]
-    fn empty_output_dir_means_default() {
-        let mut draft = Draft::from_settings(&Settings::default());
-        draft.output_dir = "  ".to_owned();
-        assert_eq!(draft.build().unwrap().recording.output_dir, None);
-        draft.output_dir = r"D:\Clips".to_owned();
-        assert_eq!(draft.build().unwrap().recording.output_dir, Some(PathBuf::from(r"D:\Clips")));
-    }
-
-    #[test]
-    fn settings_collapses_to_one_column_at_760px() {
-        assert!(!is_two_column(760.0));
-        assert!(!is_two_column(640.0));
-        assert!(is_two_column(761.0));
-        assert!(is_two_column(1280.0));
-    }
-
-    #[test]
-    fn duplicate_hotkeys_flags_conflicts_live_before_save() {
-        let mut draft = Draft::from_settings(&Settings::default());
-        let (warnings, flags) = duplicate_hotkeys(&draft);
-        assert!(warnings.is_empty());
-        assert_eq!(flags, [false; 5]);
-
-        // Order-independent duplicate between Save clip (Alt+F10) and Screenshot (f10+alt).
-        draft.screenshot = "f10+alt".to_owned();
-        let (warnings, flags) = duplicate_hotkeys(&draft);
-        assert_eq!(warnings, vec!["Save clip and Screenshot both use Alt+F10."]);
-        assert_eq!(flags, [true, false, true, false, false]);
-
-        // Duplicate involving optional push-to-talk is also flagged; clearing removes it.
-        draft.screenshot = "Alt+F1".to_owned();
-        draft.push_to_talk = "Alt+F9".to_owned();
-        let (warnings, flags) = duplicate_hotkeys(&draft);
-        assert_eq!(warnings, vec!["Start or stop recording and Push-to-talk both use Alt+F9."]);
-        assert_eq!(flags, [false, true, false, false, true]);
-
-        draft.push_to_talk.clear();
-        let (warnings, flags) = duplicate_hotkeys(&draft);
-        assert!(warnings.is_empty());
-        assert_eq!(flags, [false; 5]);
     }
 }

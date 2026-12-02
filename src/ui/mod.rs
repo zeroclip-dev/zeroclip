@@ -2,6 +2,7 @@
 //! views registered in `components/screens.rs`; this file never needs to change for a new screen.
 
 pub mod art;
+pub(crate) mod audio_util;
 pub mod clip_menu;
 pub mod clips;
 pub mod components;
@@ -38,6 +39,41 @@ gpui::actions!(zeroclip, [ToggleFullscreen]);
 /// OpenType tabular numerals so live counters, timers, and file sizes never jitter horizontally.
 pub fn tabular_features() -> FontFeatures {
     FontFeatures(std::sync::Arc::new(vec![("tnum".to_owned(), 1)]))
+}
+
+/// Strips a trailing `.exe` suffix case-insensitively (e.g. `"cs2.EXE"` -> `"cs2"`).
+#[must_use]
+pub(crate) fn strip_exe_suffix(name: &str) -> &str {
+    let suffix_start = name.len().saturating_sub(4);
+    if name.get(suffix_start..).is_some_and(|s| s.eq_ignore_ascii_case(".exe")) {
+        &name[..suffix_start]
+    } else {
+        name
+    }
+}
+
+/// Whether the Stop button is active: a clip is loaded and playback is either running or parked
+/// past the start of the clip (`!at_start`).
+#[must_use]
+pub(crate) fn can_stop(loaded: bool, playing: bool, at_start: bool) -> bool {
+    loaded && (playing || !at_start)
+}
+
+/// A keyboard-shortcut legend entry: one or more tactile `kbd` chips plus a readable action label.
+pub(crate) fn shortcut_hint(keys: &[&'static str], action: &'static str) -> gpui::Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .children(keys.iter().map(|k| components::card::kbd(*k)))
+        .child(
+            div()
+                .ml(px(2.))
+                .text_size(px(theme::TEXT_CAPTION))
+                .text_color(rgb(theme::MUTED_FG))
+                .child(action),
+        )
 }
 
 fn switch_tab(
@@ -311,20 +347,60 @@ pub fn human_duration(t: Hns) -> String {
     }
 }
 
-/// Approximate DVR memory for `secs` at `max_kbps`, in MB.
-pub fn dvr_megabytes(secs: u32, max_kbps: u32) -> u64 {
-    u64::from(max_kbps) * 1_000 / 8 * u64::from(secs) / 1_000_000
+/// Active audio tracks configured by `settings`: game audio, mic, enabled app tracks, plus
+/// Master when at least one source is enabled. Matches `zc_engine`'s sizing rule.
+#[must_use]
+pub fn configured_audio_tracks(settings: &zc_core::settings::Settings) -> usize {
+    let mut sources = usize::from(settings.audio.game_audio)
+        + usize::from(settings.audio.mic != zc_core::settings::MicMode::Off)
+        + settings.audio.app_tracks.iter().filter(|t| t.enabled).count();
+    if sources > 0 {
+        sources += 1; // Master mix
+    }
+    sources.min(zc_core::media::TrackId::COUNT - 1)
 }
 
-/// Size of the disk-mode ring file for `secs`, in MB. The engine sizes it the same way.
-pub fn dvr_ring_megabytes(secs: u32, max_kbps: u32, audio_kbps: u32) -> u64 {
-    let window = zc_core::Hns::from_secs(i64::from(secs));
-    let config = zc_core::dvr::DvrConfig::for_window(
+/// Approximate DVR memory for `secs`, in MB, accounting for keyframe/GOP headroom and active
+/// audio tracks just as `zc_engine` allocates the rings.
+#[must_use]
+pub fn dvr_ram_megabytes(
+    secs: u32,
+    keyframe_interval: Hns,
+    max_kbps: u32,
+    audio_kbps: u32,
+    audio_tracks: usize,
+) -> u64 {
+    let window = Hns::from_secs(i64::from(secs));
+    let config = zc_core::dvr::DvrConfig::for_window_gop(
         window,
+        keyframe_interval,
         u64::from(max_kbps) * 1_000,
         u64::from(audio_kbps) * 1_000,
     );
-    config.ring_file_bytes() / 1_000_000
+    let slots = audio_tracks.min(zc_core::media::TrackId::COUNT - 1) as u64;
+    let total_bytes = (config.video_bytes as u64)
+        .saturating_add((config.audio_bytes as u64).saturating_mul(slots));
+    total_bytes / 1_000_000
+}
+
+/// Size of the disk-mode ring file for `secs`, in MB. The engine sizes it the same way, scaling
+/// with `audio_tracks` and keyframe headroom.
+#[must_use]
+pub fn dvr_ring_megabytes(
+    secs: u32,
+    keyframe_interval: Hns,
+    max_kbps: u32,
+    audio_kbps: u32,
+    audio_tracks: usize,
+) -> u64 {
+    let window = Hns::from_secs(i64::from(secs));
+    let config = zc_core::dvr::DvrConfig::for_window_gop(
+        window,
+        keyframe_interval,
+        u64::from(max_kbps) * 1_000,
+        u64::from(audio_kbps) * 1_000,
+    );
+    config.ring_file_bytes_for(audio_tracks) / 1_000_000
 }
 
 /// The DVR memory limit the engine really runs under: the setting, capped at a share of this
@@ -347,9 +423,50 @@ mod tests {
     }
 
     #[test]
-    fn dvr_memory_matches_the_bitrate_rule() {
-        // 20 Mbps → 150 MB per minute.
-        assert_eq!(dvr_megabytes(60, 20_000), 150);
-        assert_eq!(dvr_megabytes(300, 20_000), 750);
+    fn strip_exe_suffix_is_case_insensitive_and_utf8_safe() {
+        assert_eq!(strip_exe_suffix("cs2.exe"), "cs2");
+        assert_eq!(strip_exe_suffix("HADES2.EXE"), "HADES2");
+        assert_eq!(strip_exe_suffix("Game.Exe"), "Game");
+        assert_eq!(strip_exe_suffix("Minecraft"), "Minecraft");
+        assert_eq!(strip_exe_suffix("a"), "a");
+        assert_eq!(strip_exe_suffix(""), "");
+        assert_eq!(strip_exe_suffix("café.eXe"), "café");
+        assert_eq!(strip_exe_suffix("日本語"), "日本語");
+    }
+
+    #[test]
+    fn can_stop_requires_loaded_and_playing_or_past_start() {
+        assert!(!can_stop(false, false, true));
+        assert!(!can_stop(false, true, false));
+        assert!(!can_stop(true, false, true));
+        assert!(can_stop(true, true, true));
+        assert!(can_stop(true, true, false));
+        assert!(can_stop(true, false, false));
+    }
+
+    #[test]
+    fn dvr_estimates_include_headroom_and_audio_tracks() {
+        let gop = Hns::from_secs(1);
+        let ram_no_audio = dvr_ram_megabytes(60, gop, 20_000, 192, 0);
+        let ram_with_audio = dvr_ram_megabytes(60, gop, 20_000, 192, 3);
+        // 20 Mbps for 60 s + 1 s GOP + 2 s headroom = 63 s -> 157.5 MB video alone.
+        assert!((155..=165).contains(&ram_no_audio), "got {ram_no_audio}");
+        assert!(ram_with_audio > ram_no_audio);
+
+        let disk_no_audio = dvr_ring_megabytes(60, gop, 20_000, 192, 0);
+        let disk_with_audio = dvr_ring_megabytes(60, gop, 20_000, 192, 3);
+        assert!(disk_with_audio > disk_no_audio);
+    }
+
+    #[test]
+    fn configured_audio_tracks_counts_sources_plus_master() {
+        let mut s = zc_core::settings::Settings::default();
+        s.audio.game_audio = false;
+        s.audio.mic = zc_core::settings::MicMode::Off;
+        s.audio.app_tracks.clear();
+        assert_eq!(configured_audio_tracks(&s), 0);
+
+        s.audio.game_audio = true;
+        assert_eq!(configured_audio_tracks(&s), 2); // game + master
     }
 }

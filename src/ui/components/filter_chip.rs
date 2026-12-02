@@ -2,15 +2,14 @@
 //! trailing count badge. Keyboard-operable with Tab + Enter/Space.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use gpui::{
-    App, ElementId, FontFeatures, FontWeight, InteractiveElement, IntoElement, ParentElement, Role,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, px, rgb,
+    App, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement, Role, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px, rgb,
 };
 
 use super::exe_icon;
-use crate::ui::{icons, theme};
+use crate::ui::{icons, tabular_features, theme};
 
 /// Leading icon displayed before a [`filter_chip`]'s label.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,10 +18,6 @@ pub enum ChipIcon {
     Image(PathBuf),
     /// A Reicon SVG icon name embedded in [`icons`].
     Svg(&'static str),
-}
-
-fn tabular_features() -> FontFeatures {
-    FontFeatures(Arc::new(vec![("tnum".to_owned(), 1)]))
 }
 
 /// Renders a pill-shaped selectable filter chip with optional leading icon, label, and clip count.

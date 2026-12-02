@@ -32,7 +32,7 @@ pub struct GameClosedPrompt {
 
 /// A game's exe file name without `.exe`, for people and for the clip's game tag.
 pub fn display_name(exe: &str) -> &str {
-    exe.strip_suffix(".exe").or_else(|| exe.strip_suffix(".EXE")).unwrap_or(exe)
+    super::strip_exe_suffix(exe)
 }
 
 /// Drops the game-closed prompt once the engine moved on (timeout, another game, or the hotkey

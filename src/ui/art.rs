@@ -10,7 +10,7 @@
 //! 3. **Executable icon** cached via [`crate::ui::components::exe_icon`].
 //! 4. **Fallback** — styled gradient badge with no image file.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -71,20 +71,57 @@ enum CacheEntry {
     Ready(ResolvedArt),
 }
 
+/// Maximum cached artwork entries kept in memory per view.
+const MAX_ART_CACHE_ENTRIES: usize = 128;
+
 /// Asynchronous, non-blocking artwork cache owned by a GPUI view.
 ///
 /// Cache misses spawn a lookup on GPUI's background executor and call `cx.notify()` once the
-/// result lands; callers render the fallback immediately in the meantime.
+/// result lands; callers render the fallback immediately in the meantime. Both lookup tables are
+/// bounded to [`MAX_ART_CACHE_ENTRIES`] with LRU eviction so long sessions stay bounded.
 #[derive(Default)]
 pub struct ArtCache {
     /// Per `(game, clip_thumb)` lookup state.
     entries: HashMap<CacheKey, CacheEntry>,
+    /// LRU order for `entries` (least-recently-used at the front).
+    entry_order: VecDeque<CacheKey>,
     /// Games for which Steam artwork has already been found, keyed by lowercased game name, so a
     /// newly generated clip thumbnail does not re-trigger Steam disk discovery.
     steam_hits: HashMap<String, ResolvedArt>,
+    /// LRU order for `steam_hits` (least-recently-used at the front).
+    steam_order: VecDeque<String>,
+}
+
+fn touch_lru<K: PartialEq>(order: &mut VecDeque<K>, key: K) {
+    if let Some(pos) = order.iter().position(|existing| *existing == key) {
+        order.remove(pos);
+    }
+    order.push_back(key);
 }
 
 impl ArtCache {
+    fn insert_entry(&mut self, key: CacheKey, entry: CacheEntry) {
+        if !self.entries.contains_key(&key) {
+            while self.entries.len() >= MAX_ART_CACHE_ENTRIES {
+                let Some(oldest) = self.entry_order.pop_front() else { break };
+                self.entries.remove(&oldest);
+            }
+        }
+        touch_lru(&mut self.entry_order, key.clone());
+        self.entries.insert(key, entry);
+    }
+
+    fn insert_steam_hit(&mut self, game_lower: String, art: ResolvedArt) {
+        if !self.steam_hits.contains_key(&game_lower) {
+            while self.steam_hits.len() >= MAX_ART_CACHE_ENTRIES {
+                let Some(oldest) = self.steam_order.pop_front() else { break };
+                self.steam_hits.remove(&oldest);
+            }
+        }
+        touch_lru(&mut self.steam_order, game_lower.clone());
+        self.steam_hits.insert(game_lower, art);
+    }
+
     /// Returns cached artwork for `request` if ready, or kicks off a background lookup and
     /// returns `None` until it finishes.
     pub fn get_or_load<V: 'static>(
@@ -97,27 +134,29 @@ impl ArtCache {
         if game_lower.is_empty() {
             return None;
         }
-        if let Some(hit) = self.steam_hits.get(&game_lower) {
-            return Some(hit);
+        if self.steam_hits.contains_key(&game_lower) {
+            touch_lru(&mut self.steam_order, game_lower.clone());
+            return self.steam_hits.get(&game_lower);
         }
         let key =
             CacheKey { game_lower: game_lower.clone(), clip_thumb: request.clip_thumb.clone() };
         if self.entries.contains_key(&key) {
+            touch_lru(&mut self.entry_order, key.clone());
             return match self.entries.get(&key) {
                 Some(CacheEntry::Ready(art)) => Some(art),
                 _ => None,
             };
         }
-        self.entries.insert(key.clone(), CacheEntry::Loading);
+        self.insert_entry(key.clone(), CacheEntry::Loading);
         cx.spawn(async move |this, cx| {
             let resolved =
                 cx.background_executor().spawn(async move { resolve_offline(&request) }).await;
             let _ = this.update(cx, |view, cx| {
                 let cache = of(view);
                 if matches!(resolved.source, ArtSource::SteamHero(_)) {
-                    cache.steam_hits.insert(game_lower, resolved.clone());
+                    cache.insert_steam_hit(game_lower, resolved.clone());
                 }
-                cache.entries.insert(key, CacheEntry::Ready(resolved));
+                cache.insert_entry(key, CacheEntry::Ready(resolved));
                 cx.notify();
             });
         })
@@ -530,10 +569,10 @@ fn cached_steam_path() -> Option<PathBuf> {
     STEAM_PATH.get_or_init(query_steam_path_from_registry).clone()
 }
 
-/// Queries `SteamPath` via `reg.exe` without flashing a console window, keeping `src/` free of
-/// `unsafe` Win32 calls.
+/// Queries `SteamPath` via `System32\reg.exe` without flashing a console window, keeping `src/`
+/// free of `unsafe` Win32 calls and immune to `PATH` hijacking.
 fn query_steam_path_from_registry() -> Option<PathBuf> {
-    let mut cmd = Command::new("reg.exe");
+    let mut cmd = Command::new(zc_win::system_directory().join("reg.exe"));
     cmd.args(["query", r"HKCU\Software\Valve\Steam", "/v", "SteamPath"]);
     #[cfg(windows)]
     {
@@ -577,8 +616,7 @@ fn strip_ascii_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
 /// Strips directory prefix and trailing `.exe` for display or title matching.
 #[must_use]
 pub fn clean_game_stem(game: &str) -> &str {
-    let name = exe_name(game).trim();
-    name.strip_suffix(".exe").or_else(|| name.strip_suffix(".EXE")).unwrap_or(name)
+    super::strip_exe_suffix(exe_name(game).trim())
 }
 
 /// Ensures `game` ends with `.exe` when querying running processes or icon caches.
@@ -856,5 +894,42 @@ mod tests {
         assert_eq!(res.display_name, None);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn art_cache_evicts_least_recently_used_entries_at_capacity() {
+        let mut cache = ArtCache::default();
+        for i in 0..(MAX_ART_CACHE_ENTRIES + 5) {
+            let key = CacheKey { game_lower: format!("game-{i}"), clip_thumb: None };
+            cache.insert_entry(key, CacheEntry::Ready(ResolvedArt::default()));
+            cache.insert_steam_hit(format!("steam-{i}"), ResolvedArt::default());
+        }
+        assert_eq!(cache.entries.len(), MAX_ART_CACHE_ENTRIES);
+        assert_eq!(cache.entry_order.len(), MAX_ART_CACHE_ENTRIES);
+        assert_eq!(cache.steam_hits.len(), MAX_ART_CACHE_ENTRIES);
+        assert_eq!(cache.steam_order.len(), MAX_ART_CACHE_ENTRIES);
+
+        // Oldest 5 entries were evicted; newest survive.
+        for i in 0..5 {
+            assert!(
+                !cache
+                    .entries
+                    .contains_key(&CacheKey { game_lower: format!("game-{i}"), clip_thumb: None })
+            );
+            assert!(!cache.steam_hits.contains_key(&format!("steam-{i}")));
+        }
+        // Touching the current oldest keeps it alive across one more insertion.
+        let kept = CacheKey { game_lower: "game-5".into(), clip_thumb: None };
+        touch_lru(&mut cache.entry_order, kept.clone());
+        cache.insert_entry(
+            CacheKey { game_lower: "game-new".into(), clip_thumb: None },
+            CacheEntry::Ready(ResolvedArt::default()),
+        );
+        assert!(cache.entries.contains_key(&kept));
+        assert!(
+            !cache
+                .entries
+                .contains_key(&CacheKey { game_lower: "game-6".into(), clip_thumb: None })
+        );
     }
 }

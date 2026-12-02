@@ -66,13 +66,7 @@ pub struct ToastText {
 
 /// Strips a trailing `.exe` suffix case-insensitively and trims surrounding whitespace.
 fn clean_game_name(name: &str) -> &str {
-    let trimmed = name.trim();
-    let suffix_start = trimmed.len().saturating_sub(4);
-    if trimmed.get(suffix_start..).is_some_and(|s| s.eq_ignore_ascii_case(".exe")) {
-        &trimmed[..suffix_start]
-    } else {
-        trimmed
-    }
+    crate::ui::strip_exe_suffix(name.trim())
 }
 
 /// What the card says.

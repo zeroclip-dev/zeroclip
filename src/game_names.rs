@@ -7,9 +7,14 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Mutex;
 
 use zc_core::game_name::clean_exe_name;
 use zc_core::profile::exe_name;
+
+/// Serializes read-modify-write updates to `game_names.json` so concurrent lookups never clobber
+/// each other's cached entries. Never held across network requests.
+static CACHE_LOCK: Mutex<()> = Mutex::new(());
 
 /// The title for `exe`, or `None` when nothing better than [`clean_exe_name`] was found.
 pub fn lookup(cache_file: &Path, exe: &str) -> Option<String> {
@@ -17,14 +22,16 @@ pub fn lookup(cache_file: &Path, exe: &str) -> Option<String> {
         return Some(title);
     }
     let key = exe_name(exe).to_ascii_lowercase();
-    let mut cache = read_cache(cache_file);
-    if let Some(known) = cache.get(&key) {
-        return (!known.is_empty()).then(|| known.clone());
+    {
+        let _guard = CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cache = read_cache(cache_file);
+        if let Some(known) = cache.get(&key) {
+            return (!known.is_empty()).then(|| known.clone());
+        }
     }
     // A failed request leaves the cache alone; an answer, even "no match", is kept.
     let found = steam_store_search(&clean_exe_name(exe)).ok()?;
-    cache.insert(key, found.clone().unwrap_or_default());
-    write_cache(cache_file, &cache);
+    update_cache(cache_file, key, found.clone().unwrap_or_default());
     found
 }
 
@@ -97,13 +104,17 @@ fn read_cache(path: &Path) -> HashMap<String, String> {
         .unwrap_or_default()
 }
 
+fn update_cache(path: &Path, key: String, value: String) {
+    let _guard = CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = read_cache(path);
+    cache.insert(key, value);
+    write_cache(path, &cache);
+}
+
 fn write_cache(path: &Path, cache: &HashMap<String, String>) {
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
     // A cache that fails to save only costs one more lookup next time.
-    if let Ok(text) = serde_json::to_string(cache) {
-        let _ = std::fs::write(path, text);
+    if let Ok(bytes) = serde_json::to_vec(cache) {
+        let _ = crate::paths::write_atomic(path, &bytes);
     }
 }
 
@@ -139,5 +150,31 @@ mod tests {
     #[test]
     fn terms_are_percent_encoded() {
         assert_eq!(percent_encode("Rainbow Six & Co"), "Rainbow%20Six%20%26%20Co");
+    }
+
+    #[test]
+    fn concurrent_cache_updates_preserve_every_entry() {
+        let dir = std::env::temp_dir().join(format!("zc-game-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache_file = dir.join("game_names.json");
+
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let path = cache_file.clone();
+                scope.spawn(move || {
+                    update_cache(&path, format!("game{i}.exe"), format!("Game {i}"));
+                });
+            }
+        });
+
+        let cache = read_cache(&cache_file);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(cache.len(), 8);
+        for i in 0..8 {
+            assert_eq!(
+                cache.get(&format!("game{i}.exe")).map(String::as_str),
+                Some(format!("Game {i}").as_str())
+            );
+        }
     }
 }

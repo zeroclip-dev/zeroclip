@@ -48,9 +48,7 @@ fn sync_window_size(app: &mut app::ZeroClipApp, window: &gpui::Window) -> bool {
 }
 
 fn save_window_size(app: &app::ZeroClipApp) {
-    if let Err(error) = settings_store::save(&app.paths.settings_file, &app.settings) {
-        tracing::warn!(%error, "couldn't save window dimensions");
-    }
+    settings_store::save_async(&app.paths.settings_file, &app.settings);
 }
 
 fn main() -> anyhow::Result<()> {
@@ -97,6 +95,16 @@ fn main() -> anyhow::Result<()> {
 
     let settings = settings_store::load(&paths.settings_file);
 
+    let started = match app::start_engine(&paths, &settings) {
+        Ok(started) => started,
+        Err(error) => {
+            tracing::error!(%error, "couldn't start ZeroClip");
+            let _ = zc_win::notify::error("ZeroClip couldn't start", &format!("{error:#}"));
+            drop(_log_guard);
+            return Err(error);
+        }
+    };
+
     gpui_platform::application().with_assets(ui::icons::Icons).run(move |cx| {
         cx.bind_keys([gpui::KeyBinding::new("f11", ui::ToggleFullscreen, None)]);
         let display_bounds = cx
@@ -121,14 +129,8 @@ fn main() -> anyhow::Result<()> {
                 ..Default::default()
             },
             |window, cx| {
-                let app = cx.new(|cx| match app::ZeroClipApp::new(paths, settings, recorder, cx) {
-                    Ok(app) => app,
-                    Err(error) => {
-                        tracing::error!(%error, "couldn't start ZeroClip");
-                        // ponytail: a failed engine start has no error screen yet; exit.
-                        std::process::exit(1);
-                    }
-                });
+                let app =
+                    cx.new(|cx| app::ZeroClipApp::new(paths, settings, started, recorder, cx));
                 let resize_gen = Rc::new(Cell::new(0_u64));
                 let pending_disk = Rc::new(Cell::new(false));
                 {
@@ -172,6 +174,7 @@ fn main() -> anyhow::Result<()> {
         );
         if let Err(error) = opened {
             tracing::error!(%error, "couldn't open the window");
+            let _ = zc_win::notify::error("ZeroClip couldn't start", &format!("{error:#}"));
             cx.quit();
         }
         cx.on_window_closed(|cx, _| {
@@ -181,5 +184,6 @@ fn main() -> anyhow::Result<()> {
         })
         .detach();
     });
+    settings_store::flush();
     Ok(())
 }

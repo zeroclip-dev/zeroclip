@@ -80,14 +80,11 @@ impl ShareLinks {
         })
     }
 
-    /// Writes to a temp file next to `path` and renames it over, so a crash can't leave half a file.
+    /// Writes to a unique temp file next to `path`, flushes it, and renames it over, so a crash
+    /// or concurrent save can't leave half a file.
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self).map_err(io::Error::other)?)?;
-        std::fs::rename(&tmp, path)
+        let bytes = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
+        crate::paths::write_atomic(path, &bytes)
     }
 
     /// Records a link shared at `now`.

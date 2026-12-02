@@ -150,6 +150,11 @@ impl<V> ThumbCache<V> {
         best.map(|(_, v)| v)
     }
 
+    /// Removes and returns every cached value so callers can release GPU textures cleanly.
+    pub fn take_all(&mut self) -> Vec<V> {
+        self.entries.drain().map(|(_, (_, v))| v).collect()
+    }
+
     fn next_stamp(&mut self) -> u64 {
         self.clock = self.clock.saturating_add(1);
         self.clock
@@ -240,5 +245,18 @@ mod tests {
         assert_eq!(cache.nearest_for_path(&clip_a, Hns::from_secs(4)), Some(&"a-5s"));
         // Uncached file returns None
         assert_eq!(cache.nearest_for_path(Path::new("other.mp4"), Hns::from_secs(1)), None);
+    }
+
+    #[test]
+    fn take_all_drains_all_entries_and_empties_cache() {
+        let mut cache = ThumbCache::new(4);
+        let p = PathBuf::from("a.mp4");
+        cache.insert(ThumbKey::new(p.clone(), Hns::from_secs(0)), 10);
+        cache.insert(ThumbKey::new(p.clone(), Hns::from_secs(2)), 20);
+        let mut drained = cache.take_all();
+        drained.sort_unstable();
+        assert_eq!(drained, vec![10, 20]);
+        assert_eq!(cache.len(), 0);
+        assert!(cache.take_all().is_empty());
     }
 }

@@ -200,7 +200,7 @@ impl Render for HomeView {
             return div().into_any_element();
         };
         let dir = entity.read(cx).output_dir();
-        entity.update(cx, |app, _| app.clips.ensure_scanned(&dir));
+        super::clips::ensure_scanned_async(&entity, dir, cx);
         let (
             game,
             recording,
@@ -210,6 +210,7 @@ impl Render for HomeView {
             thumb_dir,
             icons_dir,
             ffmpeg_path,
+            scanned,
         ) = {
             let app = entity.read(cx);
             (
@@ -221,6 +222,7 @@ impl Render for HomeView {
                 app.paths.db_file.parent().map(|data| data.join("thumbs")),
                 app.paths.icons_dir.clone(),
                 app.settings.editor.ffmpeg_path.clone(),
+                app.clips.is_scanned(),
             )
         };
         // The session starts when a game is first seen and ends when it goes.
@@ -251,6 +253,10 @@ impl Render for HomeView {
         });
 
         if let Some(thumb_dir) = &thumb_dir {
+            if scanned {
+                let live = Thumbs::live_paths(thumb_dir, recent.iter().chain(banner_clip.iter()));
+                self.thumbs.prune(&live);
+            }
             self.thumbs.ensure(
                 recent.iter().chain(banner_clip.iter()),
                 thumb_dir,

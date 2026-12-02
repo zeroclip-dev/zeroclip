@@ -1,7 +1,6 @@
 //! Turning pieces of the timeline into files with ffmpeg. Runs on a background thread. Video is
 //! stream-copied; only a piece with an audio edit has that track re-encoded.
 
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -10,7 +9,10 @@ use anyhow::Result;
 use zc_core::Hns;
 use zc_core::media::Codec;
 use zc_editor::concat::{StreamInfo, check_compatible};
-use zc_editor::ffmpeg::{CancelToken, Ffmpeg, FfmpegError, GapSpec, trim_args, trim_exact_args};
+use zc_editor::ffmpeg::{
+    CancelToken, EncodeSnapshot, Ffmpeg, FfmpegError, GapSpec, encode_snapshot, gap_args_with,
+    trim_args_ex, trim_exact_args_ex,
+};
 
 use super::model::{PiecePlan, scratch_name};
 
@@ -62,39 +64,24 @@ struct Made {
     scratch: bool,
 }
 
-/// Converts single-audio-track trim args (`-map 0:a:0?`) into all-audio-tracks trim args
-/// (`-map 0:a?`) so an intermediate trimmed file preserves tracks `1..` before
-/// [`Ffmpeg::edit_audio_rebuilding_master`] mixes them into a new Master track.
-fn preserve_all_audio_tracks(mut args: Vec<OsString>) -> Vec<OsString> {
-    for arg in &mut args {
-        if arg == "0:a:0?" {
-            *arg = OsString::from("0:a?");
-        }
-    }
-    args
-}
-
-/// Trims `source` to `[start, end)` preserving every audio track (`0:a?`) so a subsequent
-/// [`Ffmpeg::edit_audio_rebuilding_master`] pass still has tracks `1..` available.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper forwarding cancel + progress callback"
-)]
-fn trim_preserving_all_audio(
-    ffmpeg: &Ffmpeg,
+/// Builds ffmpeg args for trimming `source` to `[start, end)`, preserving either every audio
+/// track (`keep_all_audio = true`, for a subsequent Master rebuild) or track 0 only, and using
+/// `encode` consistently when re-encoding an exact cut.
+fn trim_piece_args(
     source: &Path,
     start: Hns,
     end: Hns,
     output: &Path,
     exact: Option<Codec>,
-    cancel: &CancelToken,
-    on_progress: &dyn Fn(f32),
-) -> Result<(), FfmpegError> {
-    let args = match exact {
-        Some(codec) => trim_exact_args(source, start, end, output, codec)?,
-        None => trim_args(source, start, end, output)?,
-    };
-    ffmpeg.run_args_with_progress(preserve_all_audio_tracks(args), end - start, cancel, on_progress)
+    keep_all_audio: bool,
+    encode: EncodeSnapshot,
+) -> Result<Vec<std::ffi::OsString>, FfmpegError> {
+    match exact {
+        Some(codec) => {
+            trim_exact_args_ex(source, start, end, output, codec, keep_all_audio, encode)
+        }
+        None => trim_args_ex(source, start, end, output, keep_all_audio),
+    }
 }
 
 /// What the ffmpeg-made gap of `plan` must look like to join the clip pieces beside it: the
@@ -172,6 +159,7 @@ fn make(
     info: &StreamInfo,
     tag: &str,
     exact: Option<Codec>,
+    encode: EncodeSnapshot,
     created: &mut Vec<PathBuf>,
     cancel: &CancelToken,
     on_video_progress: &dyn Fn(f32),
@@ -181,7 +169,9 @@ fn make(
         // Black and silent from ffmpeg's own generators; no source file is read.
         let path = scratch_name(output, &format!("{tag}g"));
         created.push(path.clone());
-        ffmpeg.make_gap_with_progress(&gap_spec(plan, info), &path, cancel, on_video_progress)?;
+        let spec = gap_spec(plan, info);
+        let args = gap_args_with(&spec, &path, encode)?;
+        ffmpeg.run_args_with_progress(args, spec.duration, cancel, on_video_progress)?;
         return Ok(Made { path, scratch: true });
     }
     let keep_all_audio = plan.rebuild_master && plan.tracks.len() > 1;
@@ -189,47 +179,28 @@ fn make(
         (Some(codec), _) => {
             let path = scratch_name(output, &format!("{tag}t"));
             created.push(path.clone());
-            if keep_all_audio {
-                trim_preserving_all_audio(
-                    ffmpeg,
-                    source,
-                    plan.range.0,
-                    plan.range.1,
-                    &path,
-                    Some(codec),
-                    cancel,
-                    on_video_progress,
-                )?;
-            } else {
-                ffmpeg.trim_exact_with_progress(
-                    source,
-                    plan.range.0,
-                    plan.range.1,
-                    &path,
-                    codec,
-                    cancel,
-                    on_video_progress,
-                )?;
-            }
+            let args = trim_piece_args(
+                source,
+                plan.range.0,
+                plan.range.1,
+                &path,
+                Some(codec),
+                keep_all_audio,
+                encode,
+            )?;
+            ffmpeg.run_args_with_progress(
+                args,
+                plan.range.1 - plan.range.0,
+                cancel,
+                on_video_progress,
+            )?;
             Made { path, scratch: true }
         }
         (None, Some((start, end))) => {
             let path = scratch_name(output, &format!("{tag}t"));
             created.push(path.clone());
-            if keep_all_audio {
-                trim_preserving_all_audio(
-                    ffmpeg,
-                    source,
-                    start,
-                    end,
-                    &path,
-                    None,
-                    cancel,
-                    on_video_progress,
-                )?;
-            } else {
-                ffmpeg.trim_with_progress(source, start, end, &path, cancel, on_video_progress)?;
-            }
+            let args = trim_piece_args(source, start, end, &path, None, keep_all_audio, encode)?;
+            ffmpeg.run_args_with_progress(args, end - start, cancel, on_video_progress)?;
             Made { path, scratch: true }
         }
         (None, None) => Made { path: source.to_owned(), scratch: false },
@@ -300,6 +271,9 @@ pub fn run(
     // (same codec, pixel format, parameter sets) gives one set of video parameters at the seams.
     // The same goes for a piece off a keyframe. A plain stream copy of the rest is safe.
     let exact = plans.iter().any(|p| p.reencode || p.gap);
+    // Capture one encoder snapshot for the whole export run so a GPU probe completing mid-export
+    // never mixes CPU and GPU segments across pieces or gaps.
+    let encode = encode_snapshot();
     let mut created = Vec::new();
     let result = build(
         ffmpeg,
@@ -308,6 +282,7 @@ pub fn run(
         infos,
         output,
         exact,
+        encode,
         run,
         &mut created,
         base_frac,
@@ -340,6 +315,7 @@ fn build(
     infos: &[StreamInfo],
     output: &Path,
     exact: bool,
+    encode: EncodeSnapshot,
     run: u32,
     created: &mut Vec<PathBuf>,
     base_frac: f32,
@@ -374,6 +350,7 @@ fn build(
             info,
             &tag,
             codec,
+            encode,
             created,
             cancel,
             &on_v,
@@ -412,18 +389,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn preserve_all_audio_tracks_rewrites_master_only_map() {
-        let raw = trim_args(
+    fn trim_piece_args_maps_all_audio_and_honours_encode_snapshot() {
+        let snap = EncodeSnapshot { h264_gpu: Some("nvenc"), hevc_gpu: None, threads: 4 };
+        let copy_all = trim_piece_args(
             Path::new("in.mp4"),
             Hns::from_secs(1),
             Hns::from_secs(5),
             Path::new("out.mp4"),
+            None,
+            true,
+            snap,
         )
         .unwrap();
-        let all = preserve_all_audio_tracks(raw);
-        let strs: Vec<String> = all.iter().map(|a| a.to_string_lossy().into_owned()).collect();
-        assert!(strs.windows(2).any(|w| w == ["-map", "0:a?"]));
-        assert!(!strs.iter().any(|s| s == "0:a:0?"));
+        let copy_strs: Vec<String> =
+            copy_all.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(copy_strs.windows(2).any(|w| w == ["-map", "0:a?"]));
+        assert!(!copy_strs.iter().any(|s| s == "0:a:0?"));
+
+        let exact_h264 = trim_piece_args(
+            Path::new("in.mp4"),
+            Hns::from_secs(1),
+            Hns::from_secs(5),
+            Path::new("out.mp4"),
+            Some(Codec::H264),
+            true,
+            snap,
+        )
+        .unwrap();
+        let exact_strs: Vec<String> =
+            exact_h264.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(exact_strs.windows(2).any(|w| w == ["-map", "0:a?"]));
+        assert!(exact_strs.windows(2).any(|w| w == ["-c:v", "h264_nvenc"]));
+
+        let exact_hevc = trim_piece_args(
+            Path::new("in.mp4"),
+            Hns::from_secs(1),
+            Hns::from_secs(5),
+            Path::new("out.mp4"),
+            Some(Codec::Hevc),
+            false,
+            snap,
+        )
+        .unwrap();
+        let hevc_strs: Vec<String> =
+            exact_hevc.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(hevc_strs.windows(2).any(|w| w == ["-map", "0:a:0?"]));
+        assert!(hevc_strs.windows(2).any(|w| w == ["-c:v", "libx265"]));
     }
 
     #[test]

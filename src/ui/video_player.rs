@@ -13,18 +13,22 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Bounds, Context, DispatchPhase, FocusHandle, FontFeatures, FontWeight, InteractiveElement as _,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ObjectFit, ParentElement, Render, Role, ScrollDelta, ScrollWheelEvent, SharedString,
-    StatefulInteractiveElement as _, Styled, StyledImage as _, WeakEntity, Window, canvas, div,
-    img, px, relative, rgb, rgba, transparent_black,
+    Bounds, Context, DispatchPhase, FocusHandle, FontWeight, InteractiveElement as _, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
+    ParentElement, Render, Role, ScrollWheelEvent, SharedString, StatefulInteractiveElement as _,
+    Styled, StyledImage as _, WeakEntity, Window, canvas, div, img, px, relative, rgb, rgba,
+    transparent_black,
 };
 use zc_core::Hns;
 use zc_core::settings::PlayerSettings;
 use zc_editor::ffmpeg::{Ffmpeg, FfmpegError};
 
+use super::audio_util::{
+    VOLUME_STEP, clamp_volume, effective_volume_percent, fraction_to_volume, scale_pcm_chunk,
+    scroll_volume_delta, step_volume, volume_gain, volume_icon, volume_to_fraction,
+};
 use super::components::{
-    button::{button, button_icon, button_primary_icon},
+    button::{button, button_disabled, button_icon, button_primary_icon},
     card::kbd,
     segmented::segmented,
     slider::{SliderState, slider},
@@ -35,7 +39,7 @@ use super::editor::player::{
     read_chunk, spawn_pcm_decoder,
 };
 use super::icons::icon;
-use super::theme;
+use super::{can_stop, shortcut_hint, tabular_features, theme};
 use crate::app::ZeroClipApp;
 
 const TICK: Duration = Duration::from_millis(16);
@@ -51,8 +55,6 @@ const FRAME_STEP: Hns = Hns::from_millis(33);
 const FULLSCREEN_IDLE_HIDE: Duration = Duration::from_millis(2_500);
 const BOOST: f64 = 2.0;
 const SPEEDS: [f64; 5] = [0.5, 1.0, 1.25, 1.5, 2.0];
-/// Volume keyboard step in percentage points (`Up` / `Down`).
-const VOLUME_STEP: i32 = 5;
 /// Debounce before flushing rapid slider/key volume changes to `settings.toml`.
 const PERSIST_DEBOUNCE: Duration = Duration::from_millis(200);
 /// Frames processed per live audio chunk (~21 ms at 48 kHz for responsive volume and mute).
@@ -479,7 +481,7 @@ impl VideoPlayerView {
     /// Stops playback, shuts down audio processes, and seeks the playhead back to the start.
     fn stop(&mut self, cx: &mut Context<Self>) {
         let ready = self.ffmpeg.is_some() && self.problem.is_none();
-        if !can_stop(ready, self.player.playing, self.player.playhead) {
+        if !can_stop(ready, self.player.playing, self.player.playhead <= Hns::ZERO) {
             return;
         }
         self.hold = None;
@@ -542,7 +544,6 @@ impl VideoPlayerView {
             return;
         }
         self.scrubbing = false;
-        self.scrub_drag.set(false);
         self.scrub_drag.set(false);
         let pending = self.scrub_pending.take();
         if std::mem::take(&mut self.scrub_resume) {
@@ -718,11 +719,12 @@ fn live_audio(
     // The device opens on its own thread while the decoder starts.
     let pcm = zc_audio::PcmPlayer::new();
     let writer = pcm.writer();
-    let (decoder, mut dec_out) = spawn_pcm_decoder(ffmpeg, path, from, duration_secs, track, rate)?;
+    let (mut decoder, mut dec_out) =
+        spawn_pcm_decoder(ffmpeg, path, from, duration_secs, track, rate)?;
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = stop.clone();
-    let _ = std::thread::Builder::new().name("zc-player-audio".into()).spawn(move || {
+    let spawned = std::thread::Builder::new().name("zc-player-audio".into()).spawn(move || {
         let chunk_samples = AUDIO_CHUNK_FRAMES * MIX_CHANNELS;
         let frame_bytes = MIX_CHANNELS * size_of::<f32>();
         let mut raw_buf = vec![0u8; chunk_samples * size_of::<f32>()];
@@ -746,88 +748,14 @@ fn live_audio(
         }
         writer.finish();
     });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "couldn't start player audio thread");
+        let _ = decoder.kill();
+        let _ = decoder.wait();
+        return None;
+    }
 
     Some(AudioPlayback::new(pcm, vec![decoder], stop))
-}
-
-/// Clamps a volume percentage into `0..=100`.
-fn clamp_volume(percent: u8) -> u8 {
-    percent.min(100)
-}
-
-/// Effective audible volume percentage (`0` when muted, else clamped `0..=100`).
-fn effective_volume_percent(percent: u8, muted: bool) -> u8 {
-    if muted { 0 } else { clamp_volume(percent) }
-}
-
-/// Converts a `0..=100` volume percentage and mute flag into a linear PCM gain in `0.0..=1.0`.
-///
-/// Uses a quadratic perceptual taper (`(p / 100)^2`) so 50% sounds roughly half as loud (-12 dB)
-/// rather than barely quieter (-6 dB), while keeping 0% exact silence and 100% exact unity gain.
-fn volume_gain(percent: u8, muted: bool) -> f32 {
-    if muted {
-        return 0.0;
-    }
-    let normalized = f32::from(clamp_volume(percent)) / 100.0;
-    normalized * normalized
-}
-
-/// Steps `percent` by `delta` percentage points, clamped to `0..=100`.
-fn step_volume(percent: u8, delta: i32) -> u8 {
-    (i32::from(clamp_volume(percent)) + delta).clamp(0, 100) as u8
-}
-
-/// Slider position (`0.0..=1.0`) for the current volume and mute state.
-fn volume_to_fraction(percent: u8, muted: bool) -> f32 {
-    f32::from(effective_volume_percent(percent, muted)) / 100.0
-}
-
-/// Converts a slider drag fraction (`0.0..=1.0`) into a whole percentage (`0..=100`).
-fn fraction_to_volume(frac: f32) -> u8 {
-    if !frac.is_finite() {
-        return 0;
-    }
-    (frac.clamp(0.0, 1.0) * 100.0).round() as u8
-}
-
-/// Picks the Reicon speaker icon name for the current volume and mute state.
-fn volume_icon(percent: u8, muted: bool) -> &'static str {
-    let eff = effective_volume_percent(percent, muted);
-    if eff == 0 {
-        "volume-x"
-    } else if eff <= 50 {
-        "volume-1"
-    } else {
-        "volume-2"
-    }
-}
-
-/// Scales interleaved `f32` PCM samples in place, linearly ramping gain from `start_gain` to
-/// `end_gain` across the chunk's frames so volume and mute transitions never click.
-fn scale_pcm_chunk(samples: &mut [f32], start_gain: f32, end_gain: f32, channels: usize) {
-    if channels == 0 || samples.is_empty() {
-        return;
-    }
-    let start = if start_gain.is_finite() { start_gain.clamp(0.0, 1.0) } else { 0.0 };
-    let end = if end_gain.is_finite() { end_gain.clamp(0.0, 1.0) } else { 0.0 };
-    if start == 0.0 && end == 0.0 {
-        samples.fill(0.0);
-        return;
-    }
-    let frames = samples.len() / channels;
-    let denom = frames.saturating_sub(1).max(1) as f32;
-    for f in 0..frames {
-        let gain = if (end - start).abs() <= f32::EPSILON {
-            end
-        } else {
-            start + (end - start) * (f as f32 / denom)
-        };
-        let base = f * channels;
-        for ch in 0..channels {
-            let s = samples[base + ch];
-            samples[base + ch] = if s.is_finite() { (s * gain).clamp(-1.0, 1.0) } else { 0.0 };
-        }
-    }
 }
 
 /// Builds user-facing labels for every audio stream reported by `ffprobe` (`0` is Master).
@@ -870,13 +798,6 @@ fn is_compact_controls(viewport_width: f32, has_bookmarks: bool) -> bool {
     viewport_width < threshold
 }
 
-/// Whether the Stop button is active: a clip is loaded and playback is either running or parked
-/// past the start of the clip.
-#[must_use]
-fn can_stop(ready: bool, playing: bool, playhead: Hns) -> bool {
-    ready && (playing || playhead > Hns::ZERO)
-}
-
 /// Maps a player key press to `(target_time, pause_before_seek)`, clamped to `0..=duration`.
 /// Frame-step keys (`,` / `.`) set `pause_before_seek = true` so stepping stays crisp.
 #[must_use]
@@ -901,22 +822,6 @@ fn seek_target_for_key(key: &str, shift: bool, now: Hns, duration: Hns) -> Optio
     Some((target.clamp(Hns::ZERO, max), pause_first))
 }
 
-/// Maps vertical scroll wheel delta to a volume step (`+VOLUME_STEP` up, `-VOLUME_STEP` down).
-#[must_use]
-fn scroll_volume_delta(delta: ScrollDelta) -> i32 {
-    let y = match delta {
-        ScrollDelta::Lines(p) => p.y,
-        ScrollDelta::Pixels(p) => f32::from(p.y),
-    };
-    if y > 0.0 {
-        VOLUME_STEP
-    } else if y < 0.0 {
-        -VOLUME_STEP
-    } else {
-        0
-    }
-}
-
 /// Whether the fullscreen control bar should auto-hide after [`FULLSCREEN_IDLE_HIDE`] of
 /// inactivity while playing without an active scrub or open track menu.
 #[must_use]
@@ -928,10 +833,6 @@ fn should_hide_fullscreen_controls(
     idle: Duration,
 ) -> bool {
     fullscreen && playing && !scrubbing && !track_menu_open && idle >= FULLSCREEN_IDLE_HIDE
-}
-
-fn tabular_features() -> FontFeatures {
-    super::tabular_features()
 }
 
 fn clock(t: Hns) -> String {
@@ -963,46 +864,17 @@ fn group_label(text: &'static str) -> gpui::Div {
         .child(text)
 }
 
-/// A keyboard-shortcut legend entry: one or more tactile `kbd` chips plus a readable action label.
-fn shortcut_hint(keys: &[&'static str], action: &'static str) -> gpui::Div {
-    div().flex().flex_row().items_center().gap_1().children(keys.iter().map(|k| kbd(*k))).child(
-        div()
-            .ml(px(2.))
-            .text_size(px(theme::TEXT_CAPTION))
-            .text_color(rgb(theme::MUTED_FG))
-            .child(action),
-    )
-}
-
 /// A disabled secondary button shell matching [`button`]'s geometry while clearly non-interactive.
 fn disabled_transport(
     id: &'static str,
     label: &'static str,
     aria: &'static str,
 ) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .role(Role::Button)
+    button_disabled(id, label)
         .aria_label(aria)
         .h(px(theme::CONTROL_H_LG))
-        .px_3()
-        .flex()
         .flex_none()
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .gap_2()
         .whitespace_nowrap()
-        .rounded(px(theme::RADIUS_MD))
-        .bg(rgb(theme::MUTED))
-        .border_1()
-        .border_color(rgb(theme::BORDER_SUBTLE))
-        .text_size(px(theme::TEXT_BODY))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(theme::TEXT_DIM))
-        .opacity(0.55)
-        .cursor_default()
-        .child(label)
 }
 
 impl Render for VideoPlayerView {
@@ -1640,7 +1512,7 @@ impl Render for VideoPlayerView {
             }
         };
 
-        let stop_enabled = can_stop(ready, playing, at);
+        let stop_enabled = can_stop(ready, playing, at <= Hns::ZERO);
         let stop = {
             let base = div()
                 .id("player-stop")
@@ -2191,6 +2063,8 @@ impl Render for VideoPlayerView {
 
 #[cfg(test)]
 mod tests {
+    use gpui::ScrollDelta;
+
     use super::*;
 
     #[test]
@@ -2319,13 +2193,12 @@ mod tests {
 
     #[test]
     fn stop_button_is_disabled_when_unloaded_or_stopped_at_zero() {
-        assert!(!can_stop(false, false, Hns::ZERO));
-        assert!(!can_stop(false, true, Hns::from_secs(5)));
-        assert!(!can_stop(true, false, Hns::ZERO));
-        assert!(!can_stop(true, false, Hns::from_secs(-1)));
-        assert!(can_stop(true, true, Hns::ZERO));
-        assert!(can_stop(true, true, Hns::from_secs(5)));
-        assert!(can_stop(true, false, Hns::from_millis(1)));
+        assert!(!can_stop(false, false, true));
+        assert!(!can_stop(false, true, false));
+        assert!(!can_stop(true, false, true));
+        assert!(can_stop(true, true, true));
+        assert!(can_stop(true, true, false));
+        assert!(can_stop(true, false, false));
     }
 
     #[test]

@@ -5,11 +5,11 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
-    Role, SharedString, StatefulInteractiveElement, Styled, Window, div, px, rgb,
+    AnyElement, App, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px, rgb,
 };
 
-use super::button::{button, button_primary_if};
+use super::button::{button, button_disabled, button_primary_if};
 use super::status_dot::status_dot;
 use crate::ui::icons::icon;
 use crate::ui::theme;
@@ -66,26 +66,7 @@ pub fn save_bar(
     let revert: AnyElement = if props.dirty {
         on_activate(button("revert", "Revert"), on_revert).into_any_element()
     } else {
-        div()
-            .id("revert")
-            .tab_stop(false)
-            .role(Role::Button)
-            .aria_label("Revert")
-            .h(px(theme::CONTROL_H))
-            .px_3()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(theme::RADIUS_MD))
-            .bg(rgb(theme::MUTED))
-            .border_1()
-            .border_color(rgb(theme::BORDER_SUBTLE))
-            .text_size(px(theme::TEXT_BODY))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(theme::TEXT_DIM))
-            .cursor_default()
-            .child("Revert")
-            .into_any_element()
+        button_disabled("revert", "Revert").into_any_element()
     };
 
     let status_note: Option<AnyElement> =

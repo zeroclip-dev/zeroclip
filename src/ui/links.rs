@@ -14,7 +14,7 @@ use gpui::{
 use zc_destinations::litterbox::{self, LinkCheck};
 
 use super::clips::age;
-use super::components::button::button_icon;
+use super::components::button::{button_icon, button_icon_disabled};
 use super::icons::icon;
 use super::theme;
 use crate::app::{NoticeLevel, Tab, ZeroClipApp};
@@ -185,6 +185,8 @@ impl Render for LinksView {
         let links = links.unwrap_or_default();
         let now = now_secs();
         let checking = !self.in_flight.is_empty();
+        let has_expired =
+            links.iter().any(|link| matches!(self.state(link, now), LinkState::Expired));
 
         let header = div()
             .flex()
@@ -252,13 +254,16 @@ impl Render for LinksView {
                                 .child("Checking\u{2026}"),
                         )
                     })
-                    .child(
+                    .child(if has_expired {
                         button_icon("links-clear", "trash-2", "Clear expired")
-                            .when(links.is_empty(), |b| b.opacity(0.45).cursor_default())
                             .flex_none()
                             .whitespace_nowrap()
-                            .on_click(cx.listener(|this, _, _, cx| this.clear_expired(cx))),
-                    )
+                            .on_click(cx.listener(|this, _, _, cx| this.clear_expired(cx)))
+                    } else {
+                        button_icon_disabled("links-clear", "trash-2", "Clear expired")
+                            .flex_none()
+                            .whitespace_nowrap()
+                    })
                     .child(
                         button_icon("links-close", "x", "Close")
                             .flex_none()
@@ -356,13 +361,10 @@ impl Render for LinksView {
                             })
                             .on_click(cx.listener(move |this, _, _, cx| this.copy(url.clone(), cx)))
                     } else {
-                        button_icon(("link-copy", idx), "copy", "Copy link")
+                        button_icon_disabled(("link-copy", idx), "copy", "Copy link")
                             .h(px(28.))
                             .flex_none()
                             .whitespace_nowrap()
-                            .tab_stop(false)
-                            .opacity(0.4)
-                            .cursor_default()
                     };
                     let open_btn = if live {
                         let url = link.url.clone();
@@ -374,13 +376,10 @@ impl Render for LinksView {
                                 this.open_in_browser(&url, cx);
                             }))
                     } else {
-                        button_icon(("link-open", idx), "link", "Open")
+                        button_icon_disabled(("link-open", idx), "link", "Open")
                             .h(px(28.))
                             .flex_none()
                             .whitespace_nowrap()
-                            .tab_stop(false)
-                            .opacity(0.4)
-                            .cursor_default()
                     };
                     let url = link.url.clone();
                     let remove_btn = button_icon(("link-remove", idx), "x", "Remove")

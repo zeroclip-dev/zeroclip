@@ -6,17 +6,16 @@
 //! All state transitions come back through a single callback with [`HotkeyFieldEvent`].
 
 use std::rc::Rc;
-use std::sync::Arc;
 
 use gpui::{
-    App, FocusHandle, FontFeatures, FontWeight, InteractiveElement, KeyDownEvent, Modifiers,
+    App, FocusHandle, FontWeight, InteractiveElement, KeyDownEvent, Modifiers,
     ModifiersChangedEvent, MouseButton, MouseDownEvent, NavigationDirection, ParentElement, Role,
     SharedString, StatefulInteractiveElement, Styled, Window, div, px, rgb,
 };
 use zc_core::hotkey::{Chord, Key};
 
 use crate::ui::components::status_dot::status_dot;
-use crate::ui::theme;
+use crate::ui::{tabular_features, theme};
 
 /// Short hint shown when the user presses a key that cannot be bound.
 pub const UNSUPPORTED_KEY_HINT: &str = "That key can't be used";
@@ -408,10 +407,6 @@ pub fn hotkey_aria_label(
             trimmed.parse::<Chord>().map_or_else(|_| trimmed.to_owned(), |c| c.to_string());
         format!("{action_label} hotkey, {display}. Press to change")
     }
-}
-
-fn tabular_features() -> FontFeatures {
-    FontFeatures(Arc::new(vec![("tnum".to_owned(), 1)]))
 }
 
 fn key_cap(label: impl Into<SharedString>, active_tint: bool) -> gpui::Div {
