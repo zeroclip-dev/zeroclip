@@ -23,13 +23,33 @@ use windows::Win32::System::Threading::{
 use windows::core::w;
 use zc_core::Hns;
 use zc_core::media::TrackId;
-use zc_core::mix::{MixInput, sample_index};
+use zc_core::mix::{MIX_RATE, MixInput, sample_index};
 use zc_core::ports::{AudioStart, SourceError};
 use zc_core::sink::PacketSink;
 use zc_core::time::SampleTimeline;
 use zc_win::error::WinResultExt;
 
 use crate::aac::AacEncoder;
+
+/// Channel count of the shared Master `MixBus` (interleaved stereo).
+pub(crate) const MIX_CHANNELS: u16 = 2;
+
+/// Validates that `config` matches the shared `MixBus` format (`MIX_RATE` Hz, `MIX_CHANNELS` ch).
+pub(crate) fn validate_mix_config(config: &AudioStart) -> Result<(), SourceError> {
+    if config.sample_rate != MIX_RATE {
+        return Err(SourceError::Unsupported(format!(
+            "master mix requires {MIX_RATE} Hz (got {} Hz)",
+            config.sample_rate
+        )));
+    }
+    if config.channels != MIX_CHANNELS {
+        return Err(SourceError::Unsupported(format!(
+            "master mix requires {MIX_CHANNELS} channels (got {})",
+            config.channels
+        )));
+    }
+    Ok(())
+}
 
 /// 16-bit PCM, which the AAC encoder takes directly.
 pub(crate) fn pcm16_format(rate: u32, channels: u16) -> WAVEFORMATEX {
@@ -115,7 +135,12 @@ impl Stream {
             flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
         }
         let event = Event::new()?;
-        // SAFETY: plain COM calls on a fresh client with a valid format.
+        // Shadow `client` after `event` so Rust's reverse-declaration drop order always drops
+        // `client` before `event` (closing `event`'s HANDLE) on every error path after
+        // `SetEventHandle`.
+        let client = client;
+        // SAFETY: plain COM calls on a fresh client with a valid format; `client` drops before
+        // `event` on every error path and in `Stream`'s field drop order.
         unsafe {
             client
                 .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 1_000_000, 0, format, None)
@@ -212,9 +237,20 @@ impl Encode {
     }
 
     /// Also writes every captured block into `mix`, at the sample this track's PTS names.
-    pub(crate) fn with_mix(mut self, mix: Option<MixInput>) -> Self {
+    ///
+    /// # Errors
+    /// Returns [`SourceError::Unsupported`] if `mix` is `Some` and this encoder's sample rate or
+    /// channel count does not match the shared mix bus.
+    pub(crate) fn with_mix(mut self, mix: Option<MixInput>) -> Result<Self, SourceError> {
+        if mix.is_some() {
+            validate_mix_config(&AudioStart {
+                sample_rate: self.rate,
+                channels: u16::try_from(self.channels).unwrap_or(0),
+                bitrate_bps: 0,
+            })?;
+        }
         self.mix = mix;
-        self
+        Ok(self)
     }
 
     /// One captured buffer: `None` PCM means silence; `None` QPC means WASAPI had no
@@ -356,6 +392,18 @@ mod tests {
         fn push(&self, packet: PacketRef<'_>) {
             self.0.lock().unwrap().push(packet.to_packet());
         }
+    }
+
+    #[test]
+    fn validate_mix_config_rejects_mismatched_rate_or_channels() {
+        let ok = AudioStart { sample_rate: MIX_RATE, channels: MIX_CHANNELS, bitrate_bps: 192_000 };
+        assert!(validate_mix_config(&ok).is_ok());
+
+        let bad_rate = AudioStart { sample_rate: 44_100, ..ok };
+        assert!(matches!(validate_mix_config(&bad_rate), Err(SourceError::Unsupported(_))));
+
+        let bad_ch = AudioStart { channels: 1, ..ok };
+        assert!(matches!(validate_mix_config(&bad_ch), Err(SourceError::Unsupported(_))));
     }
 
     #[test]

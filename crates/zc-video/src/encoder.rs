@@ -9,24 +9,27 @@
 //! No `IMF*` interface is `Send` in windows-rs, so an encoder is created and used on
 //! one thread.
 
-use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::E_NOTIMPL;
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
     CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
     CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncMPVSceneDetection, CODECAPI_AVEncVideoForceKeyFrame,
-    CODECAPI_AVLowLatencyMode, ICodecAPI, IMF2DBuffer, IMFActivate, IMFDXGIDeviceManager,
-    IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFShutdown, IMFTransform,
-    METransformDrainComplete, METransformHaveOutput, METransformNeedInput,
-    MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
+    CODECAPI_AVLowLatencyMode, ICodecAPI, IMF2DBuffer, IMFActivate, IMFAsyncCallback,
+    IMFAsyncCallback_Impl, IMFAsyncResult, IMFDXGIDeviceManager, IMFMediaEventGenerator,
+    IMFMediaType, IMFSample, IMFShutdown, IMFTrackedSample, IMFTransform, METransformDrainComplete,
+    METransformHaveOutput, METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE,
+    MF_E_NO_SAMPLE_TIMESTAMP, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
     MF_EVENT_FLAG_NO_WAIT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
     MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
     MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
     MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
     MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType,
-    MFCreateSample, MFMediaType_Video, MFNominalRange_16_235, MFSampleExtension_CleanPoint,
+    MFCreateTrackedSample, MFMediaType_Video, MFNominalRange_16_235, MFSampleExtension_CleanPoint,
     MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG_HARDWARE,
     MFT_ENUM_FLAG_SORTANDFILTER, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
@@ -36,15 +39,17 @@ use windows::Win32::Media::MediaFoundation::{
     MFVideoTransferMatrix_BT709, eAVEncCommonRateControlMode_PeakConstrainedVBR,
     eAVEncH264VProfile_High, eAVEncH265VProfile_Main_420_8, eAVEncMPVSceneDetection_None,
 };
-use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Com::{CoTaskMemFree, IAgileObject, IAgileObject_Impl};
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{GUID, Interface};
+use windows_core::{Ref, implement};
 use zc_core::Hns;
 use zc_core::media::{Codec, PacketMeta, PacketRef, TrackId};
 use zc_core::ports::{SourceError, VideoStart};
 use zc_core::sink::PacketSink;
 use zc_win::error::WinResultExt;
 
+use crate::convert::SlotTracker;
 use crate::device::adapter_desc;
 
 fn subtype(codec: Codec) -> GUID {
@@ -140,13 +145,99 @@ pub enum EncoderEvent {
     Other,
 }
 
+/// Wrapper allowing a pre-allocated tracked `IMFSample` to move between the encoder thread and
+/// Media Foundation's MTA release-callback thread via [`SamplePool`].
+#[derive(Debug)]
+struct MtaSample(IMFSample);
+
+// SAFETY: Every thread touching `MtaSample` (the `zc-video` encoder thread and Media Foundation's
+// async callback workers) runs in the process-wide COM MTA (`COINIT_MULTITHREADED`), and access
+// to each slot is strictly serialized by `SamplePool`'s `Mutex` and `SlotTracker`'s acquire/release
+// handoff (the sample is never used concurrently by two threads).
+unsafe impl Send for MtaSample {}
+
+/// Holds idle pre-allocated tracked `IMFSample`s until [`HwEncoder::submit`] checks them out and
+/// [`SampleReleaseCallback::Invoke`] returns them after the MFT releases its reference.
+#[derive(Debug)]
+struct SamplePool {
+    samples: Mutex<Vec<Option<MtaSample>>>,
+    slots: Arc<SlotTracker>,
+    shutting_down: AtomicBool,
+}
+
+impl SamplePool {
+    fn new(samples: Vec<IMFSample>, slots: Arc<SlotTracker>) -> Self {
+        Self {
+            samples: Mutex::new(samples.into_iter().map(|s| Some(MtaSample(s))).collect()),
+            slots,
+            shutting_down: AtomicBool::new(false),
+        }
+    }
+
+    fn take(&self, slot: usize) -> Option<IMFSample> {
+        let mut guard = self.samples.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.get_mut(slot)?.take().map(|s| s.0)
+    }
+
+    fn put(&self, slot: usize, sample: IMFSample) {
+        let mut guard = self.samples.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = guard.get_mut(slot) {
+            *entry = Some(MtaSample(sample));
+        }
+    }
+
+    fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+        let mut guard = self.samples.lock().unwrap_or_else(PoisonError::into_inner);
+        for entry in guard.iter_mut() {
+            *entry = None;
+        }
+    }
+}
+
+/// `IMFAsyncCallback` registered via `IMFTrackedSample::SetAllocator` so each NV12 ring slot is
+/// recycled only after the hardware encoder MFT releases its reference to the input sample.
+#[implement(IMFAsyncCallback, IAgileObject)]
+struct SampleReleaseCallback {
+    slot: usize,
+    pool: Arc<SamplePool>,
+}
+
+impl IAgileObject_Impl for SampleReleaseCallback_Impl {}
+
+impl IMFAsyncCallback_Impl for SampleReleaseCallback_Impl {
+    fn GetParameters(&self, _pdwflags: *mut u32, _pdwqueue: *mut u32) -> windows_core::Result<()> {
+        // Returning E_NOTIMPL tells Media Foundation to use default callback flags and work queue.
+        Err(E_NOTIMPL.into())
+    }
+
+    fn Invoke(&self, async_result: Ref<IMFAsyncResult>) -> windows_core::Result<()> {
+        if self.pool.shutting_down.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if let Some(ar) = async_result.as_ref() {
+            // SAFETY: `IMFTrackedSample` invokes this callback with an `IMFAsyncResult` whose
+            // object is the recycled `IMFSample` with a fresh reference count.
+            if let Ok(obj) = unsafe { ar.GetObject() }
+                && let Ok(sample) = obj.cast::<IMFSample>()
+            {
+                // Return the sample BEFORE marking the slot free (`Ordering::Release`) so the
+                // converter + encoder never see a free slot whose sample isn't back in `pool` yet.
+                self.pool.put(self.slot, sample);
+                self.pool.slots.release(self.slot);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A hardware encoder MFT, fed NV12 textures from the converter's ring, producing
 /// encoded packets.
 ///
 /// Configured with peak-constrained VBR, a fixed GOP (never scene-adaptive), no
 /// B-frames and low latency. Input is zero-copy: the MFT gets our D3D11 device
-/// through a DXGI device manager, and each NV12 texture is wrapped in a sample once,
-/// up front.
+/// through a DXGI device manager, and each NV12 texture is wrapped in a tracked sample
+/// (`MFCreateTrackedSample`) up front so slots are only reused once the MFT releases them.
 #[derive(Debug)]
 pub struct HwEncoder {
     codec: Codec,
@@ -155,13 +246,16 @@ pub struct HwEncoder {
     codec_api: ICodecAPI,
     activate: IMFActivate,
     _manager: IMFDXGIDeviceManager,
-    samples: Vec<IMFSample>,
+    pool: Arc<SamplePool>,
+    callbacks: Vec<IMFAsyncCallback>,
     frame_duration: Hns,
+    last_input_pts: Option<Hns>,
+    last_output_pts: Option<Hns>,
 }
 
 impl HwEncoder {
     /// Opens a hardware encoder for `config.codec` on `device`, encoding `size`
-    /// pixels, with one input sample per texture in `inputs`.
+    /// pixels, with one tracked input sample per texture in `inputs`.
     ///
     /// # Errors
     /// No such hardware encoder, or it rejected the configuration.
@@ -170,6 +264,7 @@ impl HwEncoder {
         config: &VideoStart,
         size: (u32, u32),
         inputs: &[ID3D11Texture2D],
+        slots: Arc<SlotTracker>,
     ) -> Result<Self, SourceError> {
         let codec = config.codec;
         let activate = enum_encoders(device, codec)?.into_iter().next().ok_or_else(|| {
@@ -177,7 +272,7 @@ impl HwEncoder {
         })?;
         // A failed open (the codec ladder tries several) must still release the MFT, which
         // holds the GPU encoder session until `ShutdownObject`.
-        Self::open(device, config, size, inputs, activate.clone()).inspect_err(|_| {
+        Self::open(device, config, size, inputs, slots, activate.clone()).inspect_err(|_| {
             // SAFETY: shutting down an activate object we own; failures have no remedy.
             let _ = unsafe { activate.ShutdownObject() };
         })
@@ -188,6 +283,7 @@ impl HwEncoder {
         config: &VideoStart,
         size: (u32, u32),
         inputs: &[ID3D11Texture2D],
+        slots: Arc<SlotTracker>,
         activate: IMFActivate,
     ) -> Result<Self, SourceError> {
         let codec = config.codec;
@@ -310,7 +406,7 @@ impl HwEncoder {
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
                 .context("START_OF_STREAM")?;
 
-            // One sample per ring texture, made once, so the hot path creates nothing.
+            // One tracked sample per ring texture, made once, so the hot path allocates nothing.
             let samples = inputs
                 .iter()
                 .map(|texture| -> windows::core::Result<IMFSample> {
@@ -318,12 +414,17 @@ impl HwEncoder {
                         MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, texture, 0, false)?;
                     buffer
                         .SetCurrentLength(buffer.cast::<IMF2DBuffer>()?.GetContiguousLength()?)?;
-                    let sample = MFCreateSample()?;
+                    let tracked = MFCreateTrackedSample()?;
+                    let sample: IMFSample = tracked.cast()?;
                     sample.AddBuffer(&buffer)?;
                     Ok(sample)
                 })
                 .collect::<windows::core::Result<Vec<_>>>()
                 .context("encoder input samples")?;
+            let pool = Arc::new(SamplePool::new(samples, slots));
+            let callbacks: Vec<IMFAsyncCallback> = (0..inputs.len())
+                .map(|slot| SampleReleaseCallback { slot, pool: Arc::clone(&pool) }.into())
+                .collect();
 
             let events: IMFMediaEventGenerator =
                 transform.cast().context("IMFMediaEventGenerator")?;
@@ -335,8 +436,11 @@ impl HwEncoder {
                 codec_api,
                 activate,
                 _manager: manager,
-                samples,
+                pool,
+                callbacks,
                 frame_duration: Hns(Hns::PER_SECOND / i64::from(config.fps.max(1))),
+                last_input_pts: None,
+                last_output_pts: None,
             })
         }
     }
@@ -370,21 +474,58 @@ impl HwEncoder {
     }
 
     /// Queues the NV12 texture in ring `slot`, captured at raw time `pts`. Only call
-    /// after [`EncoderEvent::NeedInput`].
+    /// after [`EncoderEvent::NeedInput`]. The slot is released back to the converter's pool only
+    /// once the MFT drops its reference to the tracked sample.
     ///
     /// # Errors
-    /// Encoder faults, or a slot out of range.
+    /// Encoder faults, or a slot out of range / not available in the pool.
     pub fn submit(&mut self, slot: usize, pts: Hns) -> Result<(), SourceError> {
-        let sample = self
-            .samples
+        let callback = self
+            .callbacks
             .get(slot)
             .ok_or_else(|| SourceError::Other(format!("no encoder input for slot {slot}")))?;
-        // SAFETY: plain COM calls on a live sample and transform.
-        unsafe {
-            sample.SetSampleTime(pts.ticks()).context("SetSampleTime")?;
-            sample.SetSampleDuration(self.frame_duration.ticks()).context("SetSampleDuration")?;
-            self.transform.ProcessInput(0, sample, 0).context("ProcessInput")
+        let Some(sample) = self.pool.take(slot) else {
+            return Err(SourceError::Other(format!("encoder sample for slot {slot} still in use")));
+        };
+        let tracked: IMFTrackedSample = match sample.cast() {
+            Ok(t) => t,
+            Err(e) => {
+                self.pool.put(slot, sample);
+                self.pool.slots.release(slot);
+                return Err(e).context("IMFTrackedSample");
+            }
+        };
+        // SAFETY: plain COM calls on a live sample and transform. Before `SetAllocator` succeeds,
+        // any error puts `sample` back and releases `slot`; once `SetAllocator` succeeds, dropping
+        // `sample` and `tracked` arms the callback so MF returns `sample` and releases `slot` as
+        // soon as the MFT releases its reference (including immediately if `ProcessInput` fails).
+        let prep = unsafe {
+            sample
+                .SetSampleTime(pts.ticks())
+                .context("SetSampleTime")
+                .and_then(|()| {
+                    sample
+                        .SetSampleDuration(self.frame_duration.ticks())
+                        .context("SetSampleDuration")
+                })
+                .and_then(|()| tracked.SetAllocator(callback, None).context("SetAllocator"))
+        };
+        if let Err(e) = prep {
+            drop(tracked);
+            self.pool.put(slot, sample);
+            self.pool.slots.release(slot);
+            return Err(e);
         }
+        // SAFETY: plain COM call on a live sample and transform.
+        let res = unsafe { self.transform.ProcessInput(0, &sample, 0) }.context("ProcessInput");
+        // Drop our references so the MFT holds the only live reference; once the MFT releases it,
+        // `SampleReleaseCallback::Invoke` returns the sample to `self.pool` and frees `slot`.
+        drop(tracked);
+        drop(sample);
+        if res.is_ok() {
+            self.last_input_pts = Some(pts);
+        }
+        res
     }
 
     /// Takes one encoded packet and pushes it into `sink`. Only call after
@@ -404,6 +545,11 @@ impl HwEncoder {
                 match unsafe { self.transform.ProcessOutput(0, &mut out, &mut status) } {
                     Ok(()) => return Ok(()),
                     Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE && attempt == 0 => {
+                        // Drop any sample/events the MFT placed in `out[0]` before retrying so
+                        // the second `ProcessOutput` call cannot leak COM references.
+                        let _ = out[0].pSample.take();
+                        let _ = out[0].pEvents.take();
+                        out[0].dwStatus = 0;
                         // The encoder settled its output format (e.g. after the first frame).
                         // SAFETY: plain COM calls on a live transform.
                         unsafe {
@@ -419,13 +565,10 @@ impl HwEncoder {
             }
             Ok(())
         })();
-        // SAFETY: both fields are `ManuallyDrop`; each is taken or dropped exactly
-        // once, on every path out of the call above (the MFT may fill them even when it
-        // fails). Skipping this leaks a sample or event collection per call.
-        let sample = unsafe {
-            ManuallyDrop::drop(&mut out[0].pEvents);
-            ManuallyDrop::take(&mut out[0].pSample)
-        };
+        // Take both `Option`s out of `ManuallyDrop` on every path (the MFT may fill them even on
+        // error) so COM references are always released exactly once.
+        let _ = out[0].pEvents.take();
+        let sample = out[0].pSample.take();
         processed?;
         let Some(sample) = sample else { return Ok(false) };
         let mut emitted_keyframe = false;
@@ -433,7 +576,27 @@ impl HwEncoder {
         // buffer stays locked while the slice is alive and is unlocked right after.
         unsafe {
             let keyframe = sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0;
-            let pts = Hns(sample.GetSampleTime().context("GetSampleTime")?);
+            let pts = match sample.GetSampleTime() {
+                Ok(t) => {
+                    let pts = Hns(t);
+                    self.last_output_pts = Some(pts);
+                    pts
+                }
+                Err(e) if e.code() == MF_E_NO_SAMPLE_TIMESTAMP => {
+                    let fallback = self
+                        .last_output_pts
+                        .map(|last| last + self.frame_duration)
+                        .or(self.last_input_pts)
+                        .unwrap_or(Hns::ZERO);
+                    tracing::debug!(
+                        ?fallback,
+                        "encoder output sample lacked a timestamp; using fallback PTS"
+                    );
+                    self.last_output_pts = Some(fallback);
+                    fallback
+                }
+                Err(e) => return Err(e).context("GetSampleTime"),
+            };
             let duration = Hns(sample.GetSampleDuration().unwrap_or(self.frame_duration.ticks()));
             let buffer = sample.ConvertToContiguousBuffer().context("ConvertToContiguousBuffer")?;
             let mut data = std::ptr::null_mut();
@@ -500,6 +663,9 @@ impl HwEncoder {
 
 impl Drop for HwEncoder {
     fn drop(&mut self) {
+        // Prevent any release callbacks fired during MFT shutdown from re-inserting samples into
+        // the pool, and release all idle samples before shutting down the transform.
+        self.pool.begin_shutdown();
         // SAFETY: shutting down objects we own; failures here have no remedy.
         unsafe {
             if let Ok(shutdown) = self.transform.cast::<IMFShutdown>() {

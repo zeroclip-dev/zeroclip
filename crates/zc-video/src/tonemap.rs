@@ -12,8 +12,8 @@ use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
     D3D11_BUFFER_DESC, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT, ID3D11Buffer,
-    ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView, ID3D11Texture2D,
-    ID3D11VertexShader,
+    ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView,
+    ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::core::{PCSTR, s};
@@ -22,6 +22,9 @@ use zc_win::error::WinResultExt;
 
 /// scRGB's 1.0 is this many nits.
 const SCRGB_WHITE_NITS: f32 = 80.0;
+
+/// Maximum cached input SRVs (WGC's frame pool holds 2 textures).
+const SRV_CACHE_CAP: usize = 4;
 
 /// A full-screen triangle, and the HDR → SDR pixel shader.
 const HLSL: &str = r"
@@ -56,6 +59,12 @@ pub struct ToneMapper {
     params: ID3D11Buffer,
     /// The output texture and its render-target view; remade when the size changes.
     target: Option<(ID3D11Texture2D, ID3D11RenderTargetView, (u32, u32))>,
+    /// Cached shader resource views keyed by source texture identity so steady-state HDR frames
+    /// don't create a COM view per frame.
+    srvs: Vec<(ID3D11Texture2D, ID3D11ShaderResourceView)>,
+    /// Bit pattern of the last `scale` uploaded to `params`, so `UpdateSubresource` only runs
+    /// when `sdr_white` changes.
+    last_scale_bits: Option<u32>,
 }
 
 /// The bytes a blob holds.
@@ -131,7 +140,14 @@ impl ToneMapper {
             pixel: pixel.ok_or_else(missing)?,
             params: params.ok_or_else(missing)?,
             target: None,
+            srvs: Vec::with_capacity(SRV_CACHE_CAP),
+            last_scale_bits: None,
         })
+    }
+
+    /// Drops cached input SRVs (for example, when WGC restarts its capture session).
+    pub fn clear_input_cache(&mut self) {
+        self.srvs.clear();
     }
 
     /// Draws `source` (a float scRGB frame) into the BGRA8 output and returns it. `sdr_white` is
@@ -177,12 +193,29 @@ impl ToneMapper {
             if let (Some(texture), Some(view)) = (texture, view) {
                 self.target = Some((texture, view, size));
             }
+            self.srvs.clear();
         }
+        let srv = if let Some((_, cached)) = self.srvs.iter().find(|(t, _)| t == source) {
+            cached.clone()
+        } else {
+            let mut created = None;
+            // SAFETY: `source` is a valid D3D11 texture on this device and `created` is a valid
+            // out-parameter.
+            unsafe { self.device.CreateShaderResourceView(source, None, Some(&mut created)) }
+                .context("CreateShaderResourceView")?;
+            let created =
+                created.ok_or_else(|| SourceError::Other("no shader resource view".into()))?;
+            if self.srvs.len() >= SRV_CACHE_CAP {
+                self.srvs.remove(0);
+            }
+            self.srvs.push((source.clone(), created.clone()));
+            created
+        };
         let Some((texture, view, _)) = &self.target else {
             return Err(SourceError::Other("no tone-map target".into()));
         };
         let scale = [SCRGB_WHITE_NITS / sdr_white.max(SCRGB_WHITE_NITS), 0.0, 0.0, 0.0];
-        let mut input = None;
+        let scale_bits = scale[0].to_bits();
         let viewport = D3D11_VIEWPORT {
             Width: size.0 as f32,
             Height: size.1 as f32,
@@ -193,16 +226,16 @@ impl ToneMapper {
         // are alive for the draw, and the bindings are cleared again so the video processor
         // can read the target afterwards.
         unsafe {
-            self.device
-                .CreateShaderResourceView(source, None, Some(&mut input))
-                .context("CreateShaderResourceView")?;
-            self.context.UpdateSubresource(&self.params, 0, None, scale.as_ptr().cast(), 0, 0);
+            if self.last_scale_bits != Some(scale_bits) {
+                self.context.UpdateSubresource(&self.params, 0, None, scale.as_ptr().cast(), 0, 0);
+                self.last_scale_bits = Some(scale_bits);
+            }
             self.context.IASetInputLayout(None);
             self.context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             self.context.VSSetShader(&self.vertex, None);
             self.context.PSSetShader(&self.pixel, None);
             self.context.PSSetConstantBuffers(0, Some(&[Some(self.params.clone())]));
-            self.context.PSSetShaderResources(0, Some(&[input]));
+            self.context.PSSetShaderResources(0, Some(&[Some(srv)]));
             self.context.RSSetViewports(Some(&[viewport]));
             self.context.OMSetRenderTargets(Some(&[Some(view.clone())]), None);
             self.context.Draw(3, 0);

@@ -26,6 +26,7 @@ use windows::Win32::System::Com::StructuredStorage::{
 use windows::Win32::System::Com::{BLOB, IAgileObject};
 use windows::Win32::System::Variant::VT_BLOB;
 use windows::core::{IUnknown, Interface, Ref, implement};
+use zc_core::Hns;
 use zc_core::media::TrackId;
 use zc_core::mix::MixInput;
 use zc_core::ports::{AudioStart, SourceError};
@@ -143,6 +144,118 @@ pub(crate) fn setup(
 ) -> Result<(Apartment, MediaFoundation, Encode), SourceError> {
     let apartment = Apartment::multithreaded()?;
     let mf = MediaFoundation::start()?;
-    let encode = Encode::new(track, config)?.with_mix(mix);
+    let encode = Encode::new(track, config)?.with_mix(mix)?;
     Ok((apartment, mf, encode))
+}
+
+/// Paces retries for process-loopback activation. Pure: the caller passes the time, so the
+/// cadence is testable without a clock.
+#[derive(Debug)]
+pub(crate) struct ResolveTimer {
+    next: Hns,
+    every: Hns,
+}
+
+impl ResolveTimer {
+    pub(crate) fn new(every: Hns) -> Self {
+        Self { next: Hns::ZERO, every }
+    }
+
+    /// `true` once per `every`; the first call is always due. After a long pause it fires once
+    /// and restarts the interval from `now`, without catching up.
+    pub(crate) fn due(&mut self, now: Hns) -> bool {
+        if now < self.next {
+            return false;
+        }
+        self.next = now + self.every;
+        true
+    }
+
+    /// Starts the cooldown interval from `now`.
+    pub(crate) fn arm(&mut self, now: Hns) {
+        self.next = now + self.every;
+    }
+
+    /// Clears any pending cooldown so the next [`due`](Self::due) fires immediately.
+    pub(crate) fn reset(&mut self) {
+        self.next = Hns::ZERO;
+    }
+}
+
+/// Tracks failed loopback activations so a broken PID backs off while a different non-zero PID
+/// retries immediately without waiting out the old PID's cooldown.
+#[derive(Debug)]
+pub(crate) struct PidRetry {
+    failed_pid: u32,
+    timer: ResolveTimer,
+}
+
+impl PidRetry {
+    pub(crate) fn new(every: Hns) -> Self {
+        Self { failed_pid: 0, timer: ResolveTimer::new(every) }
+    }
+
+    /// Whether capture should try activating `pid` at `now`.
+    pub(crate) fn should_try(&mut self, pid: u32, now: Hns) -> bool {
+        if pid == 0 {
+            self.failed_pid = 0;
+            self.timer.reset();
+            return false;
+        }
+        if pid != self.failed_pid {
+            self.failed_pid = 0;
+            self.timer.reset();
+            return true;
+        }
+        self.timer.due(now)
+    }
+
+    /// Records that activating or streaming `pid` failed at `now`, starting the cooldown.
+    pub(crate) fn record_failure(&mut self, pid: u32, now: Hns) {
+        self.failed_pid = pid;
+        self.timer.arm(now);
+    }
+
+    /// Clears any failure backoff after a successful activation.
+    pub(crate) fn record_success(&mut self) {
+        self.failed_pid = 0;
+        self.timer.reset();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_timer_fires_once_per_interval() {
+        let mut timer = ResolveTimer::new(Hns::from_secs(2));
+        let s = Hns::from_secs;
+        assert!(timer.due(s(10)), "the first call is due");
+        assert!(!timer.due(s(11)), "1 s later is too soon");
+        assert!(!timer.due(s(11) + Hns::from_millis(999)));
+        assert!(timer.due(s(12)), "2 s after the first");
+        assert!(timer.due(s(30)), "a long pause fires once");
+        assert!(!timer.due(s(30)), "and does not catch up");
+    }
+
+    #[test]
+    fn pid_retry_backs_off_same_pid_and_bypasses_for_new_pid() {
+        let s = Hns::from_secs;
+        let mut retry = PidRetry::new(Hns::from_secs(2));
+
+        assert!(!retry.should_try(0, s(10)), "pid 0 is never activated");
+        assert!(retry.should_try(100, s(10)), "first attempt for pid 100 runs immediately");
+        retry.record_failure(100, s(10));
+
+        assert!(!retry.should_try(100, s(11)), "same pid backs off during cooldown");
+        assert!(retry.should_try(200, s(11)), "new pid bypasses cooldown immediately");
+
+        retry.record_failure(200, s(11));
+        assert!(!retry.should_try(200, s(12)), "new failed pid uses its own cooldown");
+        assert!(retry.should_try(200, s(13)), "same pid retries once cooldown expires");
+
+        retry.record_success();
+        assert!(retry.should_try(200, s(13)), "success clears cooldown");
+    }
 }

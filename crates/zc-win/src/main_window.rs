@@ -14,9 +14,8 @@ use std::time::Duration;
 use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetWindow,
-    GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, SHOW_WINDOW_CMD,
-    SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindowAsync, WS_EX_TOOLWINDOW,
+    AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetWindowThreadProcessId, IsIconic,
+    SHOW_WINDOW_CMD, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindowAsync,
 };
 use windows::core::BOOL;
 use zc_core::ports::SourceError;
@@ -165,7 +164,7 @@ unsafe extern "system" fn match_other_window(hwnd: HWND, lparam: LPARAM) -> BOOL
     if pid == 0 || pid == search.own_pid {
         return BOOL(1);
     }
-    let title = window_title(hwnd);
+    let title = crate::process::window_title(hwnd).unwrap_or_default();
     if title != TITLE {
         return BOOL(1);
     }
@@ -178,13 +177,7 @@ unsafe extern "system" fn match_other_window(hwnd: HWND, lparam: LPARAM) -> BOOL
 }
 
 fn is_top_level_candidate(hwnd: HWND) -> bool {
-    // SAFETY: `GetWindow` / `GetWindowLongPtrW` safely inspect window relationship and style flags
-    // on the `hwnd` provided by `EnumWindows`.
-    unsafe {
-        let has_owner = GetWindow(hwnd, GW_OWNER).is_ok_and(|owner| !owner.0.is_null());
-        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        !has_owner && (style & WS_EX_TOOLWINDOW.0) == 0
-    }
+    !crate::process::has_owner(hwnd) && !crate::process::is_tool_window(hwnd)
 }
 
 fn find_own_window() -> Option<HWND> {
@@ -213,23 +206,11 @@ unsafe extern "system" fn match_own_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let mut pid = 0_u32;
     // SAFETY: `hwnd` is a window handle the system passed in; `pid` is a valid out-pointer.
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-    if pid != search.pid || window_title(hwnd) != TITLE {
+    if pid != search.pid || crate::process::window_title(hwnd).as_deref() != Some(TITLE) {
         return BOOL(1);
     }
     search.found = Some(hwnd);
     BOOL(0)
-}
-
-/// The window's title, or an empty string when it has none or the call fails.
-fn window_title(hwnd: HWND) -> String {
-    let mut buffer = [0_u16; 256];
-    // SAFETY: `buffer` is a writable array of `buffer.len()` UTF-16 units, and the call writes at
-    // most that many (including the terminator).
-    let length = unsafe { GetWindowTextW(hwnd, &mut buffer) };
-    usize::try_from(length).map_or_else(
-        |_| String::new(),
-        |n| String::from_utf16_lossy(&buffer[..n.min(buffer.len())]),
-    )
 }
 
 #[cfg(test)]

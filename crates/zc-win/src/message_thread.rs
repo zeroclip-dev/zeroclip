@@ -59,6 +59,20 @@ impl MessageThread {
         S: FnOnce(HWND) -> Result<(), SourceError> + Send + 'static,
         H: FnMut(&WindowMessage) + Send + 'static,
     {
+        Self::spawn_with_guard(name, setup, handler)
+    }
+
+    /// Like [`spawn`](Self::spawn), except `setup` may return a RAII guard `G` (for example,
+    /// `SetWinEventHook` handles) that stays alive on the message thread for the full message loop
+    /// and is dropped on that same thread right before the message-only window is destroyed.
+    ///
+    /// # Errors
+    /// Window creation or `setup` failures.
+    pub fn spawn_with_guard<G, S, H>(name: &str, setup: S, handler: H) -> Result<Self, SourceError>
+    where
+        S: FnOnce(HWND) -> Result<G, SourceError> + Send + 'static,
+        H: FnMut(&WindowMessage) + Send + 'static,
+    {
         let (tx, rx) = mpsc::sync_channel::<Result<u32, SourceError>>(1);
         let mut handler = handler;
         let handle = std::thread::Builder::new()
@@ -89,12 +103,15 @@ impl MessageThread {
                         return;
                     }
                 };
-                if let Err(e) = setup(hwnd) {
-                    // SAFETY: the window was created on this thread just above.
-                    let _ = unsafe { DestroyWindow(hwnd) };
-                    let _ = tx.send(Err(e));
-                    return;
-                }
+                let _guard = match setup(hwnd) {
+                    Ok(guard) => guard,
+                    Err(e) => {
+                        // SAFETY: the window was created on this thread just above.
+                        let _ = unsafe { DestroyWindow(hwnd) };
+                        let _ = tx.send(Err(e));
+                        return;
+                    }
+                };
                 // SAFETY: plain FFI call. The queue already exists (CreateWindowExW
                 // made it), so a WM_QUIT posted after this can't be lost.
                 let _ = tx.send(Ok(unsafe { GetCurrentThreadId() }));
@@ -112,6 +129,7 @@ impl MessageThread {
                     // handler lets DefWindowProc clean up after WM_INPUT.
                     unsafe { DispatchMessageW(&msg) };
                 }
+                drop(_guard);
                 // SAFETY: the window was created on this thread.
                 let _ = unsafe { DestroyWindow(hwnd) };
             })

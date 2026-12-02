@@ -142,8 +142,10 @@ impl AacEncoder {
         let frames = u32::try_from(pcm.len() / ch).unwrap_or(u32::MAX);
         self.feed(frames, pts, sink, |dst, first, n| {
             let src = &pcm[first as usize * ch..(first + n) as usize * ch];
-            // SAFETY: `dst` holds at least `n * ch` i16s (checked by `feed`).
-            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst.cast::<i16>(), src.len()) };
+            let byte_len = std::mem::size_of_val(src);
+            // SAFETY: `dst` is non-null and holds at least `byte_len` bytes (verified against
+            // `max_length` in `feed`). Copying as bytes avoids alignment preconditions on `dst`.
+            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr().cast::<u8>(), dst, byte_len) };
         })
     }
 
@@ -156,8 +158,10 @@ impl AacEncoder {
     ) -> Result<(), SourceError> {
         let ch = usize::from(self.channels);
         self.feed(frames, pts, sink, |dst, _, n| {
-            // SAFETY: `dst` holds at least `n * ch` i16s (checked by `feed`).
-            unsafe { std::ptr::write_bytes(dst.cast::<i16>(), 0, n as usize * ch) };
+            let byte_len = n as usize * ch * size_of::<i16>();
+            // SAFETY: `dst` is non-null and holds at least `byte_len` bytes (verified against
+            // `max_length` in `feed`). Zeroing as bytes avoids alignment preconditions on `dst`.
+            unsafe { std::ptr::write_bytes(dst, 0, byte_len) };
         })
     }
 
@@ -174,14 +178,25 @@ impl AacEncoder {
         let mut done = 0u32;
         while done < frames {
             let n = (frames - done).min(self.input_frames);
-            // SAFETY: the buffer is locked while written and holds `input_frames`
-            // frames, so `n` frames fit.
+            let needed = n * block;
+            // SAFETY: the buffer is locked while written, checked for null and `max_len >= needed`,
+            // and unlocked before setting length or returning on error.
             unsafe {
                 let mut data = std::ptr::null_mut();
-                self.input_buffer.Lock(&mut data, None, None).context("Lock (PCM)")?;
+                let mut max_len = 0u32;
+                self.input_buffer
+                    .Lock(&mut data, Some(&mut max_len), None)
+                    .context("Lock (PCM)")?;
+                if data.is_null() || max_len < needed {
+                    let _ = self.input_buffer.Unlock();
+                    return Err(SourceError::Other(format!(
+                        "PCM input buffer invalid (null={}, max_len={max_len}, needed={needed})",
+                        data.is_null()
+                    )));
+                }
                 fill(data, done, n);
                 self.input_buffer.Unlock().context("Unlock (PCM)")?;
-                self.input_buffer.SetCurrentLength(n * block).context("SetCurrentLength")?;
+                self.input_buffer.SetCurrentLength(needed).context("SetCurrentLength")?;
                 let time = pts + self.frame_time(u64::from(done));
                 self.input.SetSampleTime(time.ticks()).context("SetSampleTime")?;
                 self.input

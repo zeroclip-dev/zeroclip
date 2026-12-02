@@ -22,7 +22,7 @@ use zc_core::watchdog::HealthEvent;
 use zc_win::com::Apartment;
 use zc_win::mf::MediaFoundation;
 
-use crate::capture::{Encode, Mmcss, Worker};
+use crate::capture::{Encode, Mmcss, Worker, validate_mix_config};
 
 /// How often the mixer wakes up. Its output lags real time by [`MIX_LAG`], which is far more
 /// than one tick, so a late wake-up only moves the mix forward a little later.
@@ -67,6 +67,7 @@ impl AudioSource for MasterMix {
         _health: Emit<HealthEvent>,
     ) -> Result<(), SourceError> {
         self.stop();
+        validate_mix_config(config)?;
         // The mix starts `MIX_LAG` behind now, and before any block a source writes. Sources
         // start first, so their first real blocks come after this point, and the track has
         // no hole at its start. A bus the engine reuses after a stop is already anchored where

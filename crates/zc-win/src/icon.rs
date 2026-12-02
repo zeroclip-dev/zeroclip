@@ -78,20 +78,25 @@ fn read_icon(icon: &windows::Win32::UI::WindowsAndMessaging::HICON) -> Option<Ic
         rgba = vec![0_u8; width as usize * height as usize * 4];
         // SAFETY: a screen DC for GetDIBits.
         let dc = unsafe { GetDC(None) };
-        // SAFETY: `rgba` holds width*height 32-bit pixels, as `header` asks; `dc` is live.
-        let lines = unsafe {
-            GetDIBits(
-                dc,
-                parts.hbmColor,
-                0,
-                height as u32,
-                Some(rgba.as_mut_ptr().cast()),
-                &raw mut header,
-                DIB_RGB_COLORS,
-            )
+        let lines = if dc.is_invalid() {
+            0
+        } else {
+            // SAFETY: `rgba` holds width*height 32-bit pixels, as `header` asks; `dc` is live.
+            let lines = unsafe {
+                GetDIBits(
+                    dc,
+                    parts.hbmColor,
+                    0,
+                    height as u32,
+                    Some(rgba.as_mut_ptr().cast()),
+                    &raw mut header,
+                    DIB_RGB_COLORS,
+                )
+            };
+            // SAFETY: `dc` came from GetDC(None) just above.
+            unsafe { ReleaseDC(None, dc) };
+            lines
         };
-        // SAFETY: `dc` came from GetDC(None) just above.
-        unsafe { ReleaseDC(None, dc) };
         if lines == 0 {
             rgba.clear();
         }

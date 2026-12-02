@@ -88,6 +88,36 @@ pub fn decode(lparam: LPARAM, mut emit: impl FnMut(OsEvent)) {
     }
 }
 
+/// Stack-allocated button transitions from a single `RAWMOUSE` report (no heap allocation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MouseButtons {
+    items: [(Key, bool); 6],
+    len: usize,
+}
+
+impl MouseButtons {
+    /// Decoded `(key, down)` transitions.
+    #[must_use]
+    pub fn as_slice(&self) -> &[(Key, bool)] {
+        &self.items[..self.len]
+    }
+
+    /// Whether no watched mouse buttons transitioned in this report.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl IntoIterator for MouseButtons {
+    type Item = (Key, bool);
+    type IntoIter = std::iter::Take<std::array::IntoIter<(Key, bool), 6>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.into_iter().take(self.len)
+    }
+}
+
 /// The button transitions in a `RAWMOUSE::usButtonFlags` value, as virtual keys:
 /// middle → [`Key::MOUSE3`], back → [`Key::MOUSE4`], forward → [`Key::MOUSE5`].
 /// Left/right clicks are ignored — nobody binds a hotkey to them.
@@ -96,7 +126,7 @@ pub fn decode(lparam: LPARAM, mut emit: impl FnMut(OsEvent)) {
 /// = 0x0040, `_UP` = 0x0080, `RI_MOUSE_BUTTON_5_DOWN` = 0x0100, `_UP` = 0x0200; see
 /// [`RAWMOUSE`](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-rawmouse).)
 #[must_use]
-pub fn mouse_buttons(button_flags: u16) -> Vec<(Key, bool)> {
+pub fn mouse_buttons(button_flags: u16) -> MouseButtons {
     const TABLE: [(u16, Key, bool); 6] = [
         (0x0010, Key::MOUSE3, true),
         (0x0020, Key::MOUSE3, false),
@@ -105,8 +135,15 @@ pub fn mouse_buttons(button_flags: u16) -> Vec<(Key, bool)> {
         (0x0100, Key::MOUSE5, true),
         (0x0200, Key::MOUSE5, false),
     ];
-    // Mouse moves (no button bits) give an empty Vec, which doesn't allocate.
-    TABLE.iter().filter(|(bit, ..)| button_flags & bit != 0).map(|&(_, k, d)| (k, d)).collect()
+    let mut items = [(Key::MOUSE3, false); 6];
+    let mut len = 0;
+    for &(bit, key, down) in &TABLE {
+        if button_flags & bit != 0 {
+            items[len] = (key, down);
+            len += 1;
+        }
+    }
+    MouseButtons { items, len }
 }
 
 #[cfg(test)]
@@ -115,9 +152,12 @@ mod tests {
 
     #[test]
     fn mouse_side_buttons_map_to_virtual_keys() {
-        assert_eq!(mouse_buttons(0x0040), [(Key::MOUSE4, true)]);
-        assert_eq!(mouse_buttons(0x0200), [(Key::MOUSE5, false)]);
-        assert_eq!(mouse_buttons(0x0010 | 0x0080), [(Key::MOUSE3, true), (Key::MOUSE4, false)]);
+        assert_eq!(mouse_buttons(0x0040).as_slice(), [(Key::MOUSE4, true)]);
+        assert_eq!(mouse_buttons(0x0200).as_slice(), [(Key::MOUSE5, false)]);
+        assert_eq!(
+            mouse_buttons(0x0010 | 0x0080).as_slice(),
+            [(Key::MOUSE3, true), (Key::MOUSE4, false)]
+        );
         assert!(mouse_buttons(0x0001 | 0x0002).is_empty(), "left clicks are ignored");
     }
 }

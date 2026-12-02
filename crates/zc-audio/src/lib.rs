@@ -34,6 +34,7 @@ mod game;
 mod loopback;
 mod mic;
 mod mix;
+mod notify;
 mod render;
 
 pub use app::AppAudioSource;

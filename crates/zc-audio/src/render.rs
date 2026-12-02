@@ -41,6 +41,7 @@ use zc_win::com::Apartment;
 use zc_win::error::WinResultExt;
 
 use crate::capture::{Event, Mmcss};
+use crate::notify::DefaultDeviceWatcher;
 
 /// Sample rate of the PCM the caller writes.
 pub const PCM_RATE: u32 = 48_000;
@@ -356,6 +357,9 @@ fn open() -> Result<Render, SourceError> {
 /// if the default output endpoint is unplugged or switched mid-playback.
 fn run(shared: &Shared) -> Result<(), SourceError> {
     let _apartment = Apartment::multithreaded()?;
+    let default_watcher = DefaultDeviceWatcher::new(eRender)
+        .inspect_err(|e| tracing::debug!(%e, "couldn't watch default playback device changes"))
+        .ok();
     let mut r = open()?;
     let _mmcss = Mmcss::join();
     let mut base_audible = Hns::ZERO;
@@ -377,7 +381,14 @@ fn run(shared: &Shared) -> Result<(), SourceError> {
             std::thread::sleep(Duration::from_millis(5));
         }
 
-        match run_device(&r, shared, base_audible, &mut audible, &mut ever_started) {
+        match run_device(
+            &r,
+            shared,
+            default_watcher.as_ref(),
+            base_audible,
+            &mut audible,
+            &mut ever_started,
+        ) {
             Ok(()) => return Ok(()),
             Err(e) if is_recoverable_device_error(&e) => {
                 // SAFETY: plain COM call; nothing to do if the invalidated client fails to stop.
@@ -386,7 +397,12 @@ fn run(shared: &Shared) -> Result<(), SourceError> {
                 base_audible = audible;
                 tracing::info!(%e, "preview audio output device changed; reopening");
                 match reopen_render(shared)? {
-                    Some(next) => r = next,
+                    Some(next) => {
+                        if let Some(watcher) = &default_watcher {
+                            let _ = watcher.take_changed();
+                        }
+                        r = next;
+                    }
                     None => return Ok(()),
                 }
             }
@@ -399,6 +415,7 @@ fn run(shared: &Shared) -> Result<(), SourceError> {
 fn run_device(
     r: &Render,
     shared: &Shared,
+    default_watcher: Option<&DefaultDeviceWatcher>,
     base_audible: Hns,
     audible: &mut Hns,
     ever_started: &mut bool,
@@ -409,6 +426,13 @@ fn run_device(
     unsafe { r.client.Start() }.context("IAudioClient::Start")?;
     let clock_rate = i64::try_from(r.clock_rate).unwrap_or(i64::MAX);
     while !shared.stop.load(Ordering::Acquire) {
+        if default_watcher.is_some_and(DefaultDeviceWatcher::take_changed) {
+            return Err(SourceError::Platform {
+                context: "OnDefaultDeviceChanged".into(),
+                code: AUDCLNT_E_DEVICE_INVALIDATED.0,
+                message: "default audio output changed".into(),
+            });
+        }
         r.event.wait(20);
         fill(r, shared, &mut silence_frames)?;
         let (mut position, mut qpc) = (0u64, 0u64);
@@ -471,9 +495,16 @@ fn fill(r: &Render, shared: &Shared, silence_frames: &mut u64) -> Result<(), Sou
         return Ok(());
     }
     // SAFETY: GetBuffer hands out `total` frames of f32 stereo (our stream format), valid and
-    // exclusively ours until ReleaseBuffer; the slice isn't used after it.
+    // exclusively ours until ReleaseBuffer; we verify non-null and alignment before creating the
+    // slice, and never use it after ReleaseBuffer.
     unsafe {
         let ptr = r.render.GetBuffer(total).context("GetBuffer")?;
+        if ptr.is_null() || !(ptr as usize).is_multiple_of(align_of::<f32>()) {
+            let _ = r.render.ReleaseBuffer(0, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32);
+            return Err(SourceError::Other(
+                "IAudioRenderClient::GetBuffer returned an invalid pointer".into(),
+            ));
+        }
         let out = std::slice::from_raw_parts_mut(ptr.cast::<f32>(), total as usize * PCM_CHANNELS);
         let (data, pad) = out.split_at_mut(real as usize * PCM_CHANNELS);
         if real > 0 {

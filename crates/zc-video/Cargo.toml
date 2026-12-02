@@ -12,6 +12,7 @@ zc-core.workspace = true
 zc-win.workspace = true
 tracing.workspace = true
 image.workspace = true
+windows-core.workspace = true
 windows = { workspace = true, features = [
     "Foundation",
     "Graphics",

@@ -18,7 +18,7 @@
 //! ([`MediaFoundation`]) for the hardware encoder.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -44,22 +44,66 @@ use crate::capture::{CapturedFrame, WgcCapture, capture_item, hdr_sdr_white};
 use crate::convert::NvConverter;
 use crate::device::create_device;
 use crate::encoder::{EncoderEvent, HwEncoder, probe};
-use crate::screenshot::{crop_bgra, save_png, staging_copy};
+use crate::screenshot::{
+    ReusableCropStaging, crop_to_staging, read_staging_bgra, save_png, staging_copy,
+};
 use crate::tonemap::ToneMapper;
 
 type CropJob = (ID3D11Texture2D, (u32, u32), [f32; 4], SyncSender<Crop>);
 /// A staging copy of one frame, and its size.
 type Shot = Result<(ID3D11Texture2D, (u32, u32)), SourceError>;
 
-/// A cropped copy of a frame in system memory: tightly packed BGRA, width, height.
-type Crop = Result<(Vec<u8>, u32, u32), SourceError>;
+/// A GPU-staged crop handed off to the OCR caller thread for `Map` + CPU readback: staging
+/// texture + dims/format, the device context to map it on, and the pipeline device generation.
+type Crop = Result<(ReusableCropStaging, ID3D11DeviceContext, u64), SourceError>;
 
-/// A wait for a crop of the newest frame (for OCR): the region, and where to send the pixels.
-/// Lives across restarts of the pipeline, so a reader handed out once keeps working.
-#[derive(Debug, Default)]
+/// How long after an OCR crop request `keep_latest` stays warm so polling OCR sees frames even on
+/// a static screen without paying a per-frame VRAM copy when OCR is idle.
+const OCR_ACTIVE_WINDOW: Hns = Hns::from_secs(5);
+
+/// A wait for a crop of the newest frame (for OCR): the region, where to send the staged texture,
+/// and a single-slot staging texture cache returned after readback. Lives across restarts of the
+/// pipeline, so a reader handed out once keeps working.
+#[derive(Debug)]
 struct CropSlot {
     wanted: AtomicBool,
+    /// QPC ticks of the last OCR crop request (`i64::MIN` before any request).
+    last_active_ticks: AtomicI64,
+    /// Incremented whenever the pipeline creates a new D3D11 device so old staging textures are
+    /// never reused across devices.
+    device_gen: AtomicU64,
+    reuse_staging: Mutex<Option<(u64, ReusableCropStaging)>>,
     request: Mutex<Option<([f32; 4], SyncSender<Crop>)>>,
+}
+
+impl Default for CropSlot {
+    fn default() -> Self {
+        Self {
+            wanted: AtomicBool::new(false),
+            last_active_ticks: AtomicI64::new(i64::MIN),
+            device_gen: AtomicU64::new(0),
+            reuse_staging: Mutex::new(None),
+            request: Mutex::new(None),
+        }
+    }
+}
+
+impl CropSlot {
+    fn is_active(&self, now: Hns) -> bool {
+        if self.wanted.load(Ordering::Acquire) {
+            return true;
+        }
+        let last = self.last_active_ticks.load(Ordering::Acquire);
+        last != i64::MIN && now.ticks().saturating_sub(last) <= OCR_ACTIVE_WINDOW.ticks()
+    }
+
+    fn reset_device(&self) -> u64 {
+        let generation = self.device_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Ok(mut reuse) = self.reuse_staging.lock() {
+            *reuse = None;
+        }
+        generation
+    }
 }
 
 /// A GPU copy of the newest accepted frame: the texture, its buffer size, and the
@@ -92,8 +136,36 @@ struct Shared {
 /// from a game without dropping.
 const QUEUE_DEPTH: usize = 4;
 
-/// How long WGC may send nothing before capture is restarted (see `run`).
+/// Initial duration WGC may send nothing before capture is restarted (see `run`).
 const STALL: Duration = Duration::from_secs(3);
+
+/// Cap for exponential backoff on repeated static-screen WGC stall restarts.
+const MAX_STALL: Duration = Duration::from_secs(60);
+
+/// Exponential backoff for static-screen WGC stall restarts (`3s -> 6s -> 12s -> 24s -> 48s -> 60s`),
+/// resetting immediately once any real frame arrives.
+#[derive(Debug)]
+struct StallBackoff {
+    current: Duration,
+}
+
+impl StallBackoff {
+    fn new() -> Self {
+        Self { current: STALL }
+    }
+
+    fn delay(&self) -> Duration {
+        self.current
+    }
+
+    fn on_stall(&mut self) {
+        self.current = self.current.saturating_mul(2).min(MAX_STALL);
+    }
+
+    fn reset(&mut self) {
+        self.current = STALL;
+    }
+}
 
 /// Minimum gap between "dropping frames" warnings.
 const DROP_WARN_EVERY: Duration = Duration::from_secs(5);
@@ -224,6 +296,7 @@ impl VideoSource for GpuVideoSource {
         let slot = Arc::clone(&self.crop);
         Some(Arc::new(move |region: [f32; 4]| -> Option<String> {
             let (tx, rx) = mpsc::sync_channel(1);
+            slot.last_active_ticks.store(clock::now().ticks(), Ordering::Release);
             *slot.request.lock().ok()? = Some((region, tx));
             slot.wanted.store(true, Ordering::Release);
             let Ok(crop) = rx.recv_timeout(Duration::from_millis(500)) else {
@@ -234,8 +307,17 @@ impl VideoSource for GpuVideoSource {
                 }
                 return None;
             };
-            let (bgra, width, height) = crop.ok()?;
-            crate::ocr::read_text(&bgra, width, height)
+            let (staged, context, generation) = crop.ok()?;
+            let (width, height) = staged.size;
+            let bgra = read_staging_bgra(&context, &staged.texture, width, height).ok();
+            // Return the staging texture to the cache after `Unmap` if the D3D11 device is still
+            // the same generation.
+            if slot.device_gen.load(Ordering::Acquire) == generation
+                && let Ok(mut reuse) = slot.reuse_staging.lock()
+            {
+                *reuse = Some((generation, staged));
+            }
+            crate::ocr::read_text(bgra?, width, height)
         }))
     }
 }
@@ -280,12 +362,29 @@ impl FrameHandler {
         }
         let slot = match self.sdr_frame(frame) {
             Ok(texture) => {
-                self.keep_latest(&texture, frame.size);
+                // Only pay the VRAM copy when a screenshot was requested or OCR is active.
+                if self.shared.screenshot_wanted.load(Ordering::Acquire)
+                    || self.shared.crop.is_active(frame.time)
+                {
+                    self.keep_latest(&texture, frame.size);
+                }
                 self.converter.convert(&texture, frame.size)
             }
             Err(e) => Err(e),
         };
-        self.hand_off(slot, frame.time);
+        match slot {
+            Ok(Some(slot)) => self.hand_off(Ok(slot), frame.time),
+            Ok(None) => self.drop_frame(frame.time),
+            Err(e) => self.hand_off(Err(e), frame.time),
+        }
+    }
+
+    /// Drops cached input views/SRVs after a WGC capture restart so old pool textures aren't held.
+    fn on_capture_restarted(&mut self) {
+        self.converter.clear_input_cache();
+        if let Some(tonemap) = &mut self.tonemap {
+            tonemap.clear_input_cache();
+        }
     }
 
     /// The frame as BGRA8: itself, or tone-mapped when it came from an HDR display.
@@ -404,18 +503,23 @@ impl FrameHandler {
                 self.dropping = false;
                 self.last = Some(time);
             }
-            Ok(Err(TrySendError::Disconnected(_))) => {}
-            Ok(Err(TrySendError::Full(_))) | Err(_) => {
-                if let Err(e) = &sent {
-                    if self.warn_due() {
-                        tracing::warn!(%e, "dropping frames: conversion failed");
-                    }
-                    // SAFETY: plain COM call on a live device.
-                    if let Err(lost) = unsafe { self.device.GetDeviceRemovedReason() } {
-                        (self.health)(HealthEvent::EncoderFault { hresult: lost.code().0 });
-                    }
-                } else if self.warn_due() {
+            Ok(Err(TrySendError::Disconnected((slot, _)))) => {
+                self.converter.release_slot(slot);
+            }
+            Ok(Err(TrySendError::Full((slot, _)))) => {
+                self.converter.release_slot(slot);
+                if self.warn_due() {
                     tracing::warn!("dropping frames: the encoder isn't keeping up");
+                }
+                self.note_drop();
+            }
+            Err(e) => {
+                if self.warn_due() {
+                    tracing::warn!(%e, "dropping frames: conversion failed");
+                }
+                // SAFETY: plain COM call on a live device.
+                if let Err(lost) = unsafe { self.device.GetDeviceRemovedReason() } {
+                    (self.health)(HealthEvent::EncoderFault { hresult: lost.code().0 });
                 }
                 self.note_drop();
             }
@@ -447,7 +551,8 @@ fn run(
             return;
         }
     };
-    let Pipeline { device, context, codec, size, mut encoder, handler, frames, item } = pipeline;
+    let Pipeline { device, context, codec, size, mut encoder, handler, frames, item, device_gen } =
+        pipeline;
 
     // Protected content (HDCP) can block starting capture; retry with backoff.
     let mut backoff = Backoff::hdcp();
@@ -483,6 +588,7 @@ fn run(
     let mut next_report = Instant::now() + Duration::from_secs(5);
     let mut submitted = 0u64;
     let (mut seen, mut last_frame_at) = (0u64, Instant::now());
+    let mut stall_backoff = StallBackoff::new();
     let result = (|| -> Result<(), SourceError> {
         while !shared.stop.load(Ordering::Acquire) {
             if Instant::now() >= next_report {
@@ -504,15 +610,21 @@ fn run(
             let now_seen = shared.seen.load(Ordering::Relaxed);
             if now_seen != seen {
                 (seen, last_frame_at) = (now_seen, Instant::now());
+                stall_backoff.reset();
             }
-            // Changing the main display can leave WGC open but silent (seen on
-            // 2026-10-05: 0 frames for 30 s, capture "open", device fine). A still
-            // screen is silent too, so restarting costs it one cheap re-open every
-            // few seconds and gets a fresh frame either way.
-            // ponytail: stall timer; react to WM_DISPLAYCHANGE once the Phase 2
-            // message thread exists.
-            if capture.is_some() && last_frame_at.elapsed() >= STALL {
-                tracing::debug!("no frames from WGC for {STALL:?}; restarting capture");
+            // Changing the main display can leave WGC open but silent. A still screen is silent
+            // too, so check device health first and back off stall restarts exponentially until a
+            // real frame arrives.
+            if capture.is_some() && last_frame_at.elapsed() >= stall_backoff.delay() {
+                // SAFETY: plain COM call on a live device.
+                unsafe { device.GetDeviceRemovedReason() }.context("D3D11 device removed")?;
+                let waited = stall_backoff.delay();
+                stall_backoff.on_stall();
+                tracing::debug!(
+                    ?waited,
+                    next_stall = ?stall_backoff.delay(),
+                    "no frames from WGC; restarting capture"
+                );
                 capture = None;
                 retry_at = Instant::now();
                 last_frame_at = Instant::now();
@@ -529,6 +641,9 @@ fn run(
                 match capture_item(config.target).and_then(|item| try_capture(&item)) {
                     Ok(c) => {
                         tracing::debug!("capture running");
+                        if let Ok(mut h) = handler.lock() {
+                            h.on_capture_restarted();
+                        }
                         capture = Some(c);
                         backoff.reset();
                     }
@@ -560,9 +675,18 @@ fn run(
                 let _ = tx.try_send(shot);
             }
             if let Some((texture, content, region, tx)) = pending_crop {
-                // ponytail: maps on this thread; a tiny region at a few Hz. Move it to the
-                // caller if the GPU wait ever shows up in the encoder's timings.
-                let _ = tx.try_send(crop_bgra(&device, &context, &texture, content, region));
+                // Only enqueue the GPU `CopySubresourceRegion` on the encoder thread; the OCR
+                // caller thread performs `Map` and CPU `Vec` readback off this thread.
+                let reuse = shared
+                    .crop
+                    .reuse_staging
+                    .try_lock()
+                    .ok()
+                    .and_then(|mut slot| slot.take())
+                    .and_then(|(generation, cached)| (generation == device_gen).then_some(cached));
+                let staged = crop_to_staging(&device, &context, &texture, content, region, reuse)
+                    .map(|s| (s, context.clone(), device_gen));
+                let _ = tx.try_send(staged);
             }
             // ponytail: a 1 ms poll; switch to IMFAsyncCallback/BeginGetEvent if it
             // shows up in profiles.
@@ -606,6 +730,7 @@ fn run(
         }
         Ok(())
     })();
+    let exited_ok = result.is_ok();
     if let Err(e) = result {
         tracing::error!(%e, "video encoder fault");
         let hresult = match e {
@@ -614,9 +739,15 @@ fn run(
         };
         health(HealthEvent::EncoderFault { hresult });
     }
-    // Stop capture first so nothing new arrives, then flush what's in the encoder.
+    // Stop capture first so nothing new arrives, then flush what's in the encoder only if the
+    // loop exited cleanly and the D3D11 device is still healthy (draining a faulted or removed
+    // GPU encoder wastes up to 2 s or hangs).
     drop(capture);
-    encoder.drain(&**sink);
+    // SAFETY: plain COM call on a live device.
+    let device_ok = unsafe { device.GetDeviceRemovedReason() }.is_ok();
+    if exited_ok && device_ok {
+        encoder.drain(&**sink);
+    }
 }
 
 /// Everything the encoder thread builds before capture starts.
@@ -630,6 +761,7 @@ struct Pipeline {
     handler: Arc<Mutex<FrameHandler>>,
     frames: mpsc::Receiver<(usize, Hns)>,
     item: windows::Graphics::Capture::GraphicsCaptureItem,
+    device_gen: u64,
 }
 
 impl Pipeline {
@@ -639,6 +771,7 @@ impl Pipeline {
         shared: &Arc<Shared>,
     ) -> Result<Self, SourceError> {
         let (device, context) = create_device()?;
+        let device_gen = shared.crop.reset_device();
         let item = capture_item(config.target)?;
         let size = item
             .Size()
@@ -667,6 +800,7 @@ impl Pipeline {
                 &VideoStart { codec, ..*config },
                 size_out,
                 converter.textures(),
+                converter.slots(),
             ) {
                 Ok(encoder) => break encoder,
                 Err(e) => {
@@ -699,7 +833,17 @@ impl Pipeline {
             latest: None,
             tonemap: None,
         }));
-        Ok(Self { device, context, codec, size: size_out, encoder, handler, frames, item })
+        Ok(Self {
+            device,
+            context,
+            codec,
+            size: size_out,
+            encoder,
+            handler,
+            frames,
+            item,
+            device_gen,
+        })
     }
 }
 
@@ -711,5 +855,37 @@ mod tests {
     #[test]
     fn a_stopped_source_declares_no_format() {
         assert_eq!(GpuVideoSource::new().format(), None);
+    }
+
+    #[test]
+    fn stall_backoff_doubles_to_cap_and_resets_on_frame() {
+        let mut backoff = StallBackoff::new();
+        assert_eq!(backoff.delay(), Duration::from_secs(3));
+        backoff.on_stall();
+        assert_eq!(backoff.delay(), Duration::from_secs(6));
+        backoff.on_stall();
+        assert_eq!(backoff.delay(), Duration::from_secs(12));
+        backoff.on_stall();
+        assert_eq!(backoff.delay(), Duration::from_secs(24));
+        backoff.on_stall();
+        assert_eq!(backoff.delay(), Duration::from_secs(48));
+        backoff.on_stall();
+        assert_eq!(backoff.delay(), Duration::from_secs(60));
+        backoff.on_stall();
+        assert_eq!(backoff.delay(), Duration::from_secs(60));
+        backoff.reset();
+        assert_eq!(backoff.delay(), Duration::from_secs(3));
+    }
+
+    #[test]
+    fn crop_slot_is_active_only_when_requested_or_recently_polled() {
+        let slot = CropSlot::default();
+        assert!(!slot.is_active(Hns::from_secs(10)));
+        slot.wanted.store(true, Ordering::Release);
+        assert!(slot.is_active(Hns::from_secs(10)));
+        slot.wanted.store(false, Ordering::Release);
+        slot.last_active_ticks.store(Hns::from_secs(10).ticks(), Ordering::Release);
+        assert!(slot.is_active(Hns::from_secs(14)));
+        assert!(!slot.is_active(Hns::from_secs(16)));
     }
 }

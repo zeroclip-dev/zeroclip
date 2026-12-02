@@ -21,6 +21,7 @@ use zc_win::error::WinResultExt;
 use zc_win::mf::MediaFoundation;
 
 use crate::capture::{Encode, Mmcss, Stream, Worker, pcm16_format};
+use crate::notify::DefaultDeviceWatcher;
 
 /// Audio track 3: the microphone, gated by push-to-talk.
 ///
@@ -185,19 +186,28 @@ impl AudioSource for MicSource {
             let setup = (|| {
                 let apartment = Apartment::multithreaded()?;
                 let mf = MediaFoundation::start()?;
-                let encode = Encode::new(TrackId::Mic, &config)?.with_mix(mix);
+                let encode = Encode::new(TrackId::Mic, &config)?.with_mix(mix)?;
+                let default_watcher = if device.is_none() {
+                    DefaultDeviceWatcher::new(eCapture)
+                        .inspect_err(|e| {
+                            tracing::debug!(%e, "couldn't watch default microphone changes");
+                        })
+                        .ok()
+                } else {
+                    None
+                };
                 // A missing mic isn't fatal: the loop below keeps trying (a dock, a USB plug).
                 let stream = open_mic(&config, device.as_deref())
                     .inspect_err(
                         |e| tracing::warn!(%e, "microphone not available yet; will keep trying"),
                     )
                     .ok();
-                Ok((apartment, mf, encode, stream))
+                Ok((apartment, mf, encode, default_watcher, stream))
             })();
-            let (_apartment, _mf, mut encode, stream) = match setup {
+            let (_apartment, _mf, mut encode, default_watcher, stream) = match setup {
                 Ok(parts) => {
                     ready(Ok(()));
-                    if parts.3.is_some() {
+                    if parts.4.is_some() {
                         tracing::info!("microphone capturing");
                     }
                     parts
@@ -207,7 +217,8 @@ impl AudioSource for MicSource {
             let _mmcss = Mmcss::join();
             let ch = usize::from(config.channels);
             // A second of scratch space, allocated once: WASAPI buffers are far smaller.
-            let mut pcm = vec![0i16; config.sample_rate as usize * ch];
+            let max_frames = config.sample_rate as usize;
+            let mut pcm = vec![0i16; max_frames * ch];
             let mut floats = vec![0f32; pcm.len()];
             let mut compressor = use_compressor.then(|| {
                 Compressor::new(CompressorParams {
@@ -216,10 +227,18 @@ impl AudioSource for MicSource {
                     ..CompressorParams::default()
                 })
             });
+            let mut comp_active = false;
             let mut stream = stream;
             // While the mic is away, retry once a second but keep the track continuous.
             let mut retry_at = Hns::ZERO;
             while !stop.load(Ordering::Acquire) {
+                if default_watcher.as_ref().is_some_and(DefaultDeviceWatcher::take_changed)
+                    && stream.is_some()
+                {
+                    tracing::info!("default microphone changed; reopening");
+                    stream = None;
+                    retry_at = Hns::ZERO;
+                }
                 let Some(s) = &stream else {
                     // Silence up to 100 ms ago, so the mic track has no hole (as game audio).
                     if let Err(e) = encode.pad_silence(zc_win::clock::now(), &*sink) {
@@ -235,6 +254,9 @@ impl AudioSource for MicSource {
                         .inspect_err(|e| tracing::debug!(%e, "mic still unavailable"))
                         .ok();
                     if stream.is_some() {
+                        if let Some(watcher) = &default_watcher {
+                            let _ = watcher.take_changed();
+                        }
                         tracing::info!("microphone capturing again");
                     }
                     continue;
@@ -245,28 +267,46 @@ impl AudioSource for MicSource {
                     tracing::warn!(%e, "microphone silence failed");
                 }
                 let result = s.read(|data, frames, qpc| {
-                    let n = (frames as usize * ch).min(pcm.len());
-                    let buf = &mut pcm[..n];
+                    let open = gate.load(Ordering::Relaxed);
                     match data {
-                        Some(data) if gate.load(Ordering::Relaxed) => {
-                            buf.copy_from_slice(&data[..n])
+                        Some(data) if open => {
+                            let mut offset_frames = 0usize;
+                            let total_frames = (data.len() / ch).min(frames as usize);
+                            while offset_frames < total_frames {
+                                let chunk_frames = (total_frames - offset_frames).min(max_frames);
+                                let start = offset_frames * ch;
+                                let n = chunk_frames * ch;
+                                let buf = &mut pcm[..n];
+                                buf.copy_from_slice(&data[start..start + n]);
+                                if let Some(c) = &mut compressor {
+                                    let f = &mut floats[..n];
+                                    for (f, s) in f.iter_mut().zip(buf.iter()) {
+                                        *f = f32::from(*s) / 32_768.0;
+                                    }
+                                    c.process(f);
+                                    for (s, f) in buf.iter_mut().zip(f.iter()) {
+                                        *s = (f.clamp(-1.0, 1.0) * 32_767.0) as i16;
+                                    }
+                                    comp_active = true;
+                                }
+                                let chunk_qpc = if offset_frames == 0 { qpc } else { None };
+                                encode.push(Some(buf), chunk_frames as u32, chunk_qpc, &*sink)?;
+                                offset_frames += chunk_frames;
+                            }
+                            Ok(())
                         }
-                        // A closed gate (or silence) writes zeros: same length, same timestamps.
-                        _ => buf.fill(0),
+                        // Muted or silent: reset compressor envelope and skip writing zeros into
+                        // the shared `MixBus`.
+                        _ => {
+                            if comp_active {
+                                if let Some(c) = &mut compressor {
+                                    *c = Compressor::new(c.params());
+                                }
+                                comp_active = false;
+                            }
+                            encode.push(None, frames, qpc, &*sink)
+                        }
                     }
-                    if gate.load(Ordering::Relaxed)
-                        && let Some(c) = &mut compressor
-                    {
-                        let f = &mut floats[..n];
-                        for (f, s) in f.iter_mut().zip(buf.iter()) {
-                            *f = f32::from(*s) / 32_768.0;
-                        }
-                        c.process(f);
-                        for (s, f) in buf.iter_mut().zip(f.iter()) {
-                            *s = (f.clamp(-1.0, 1.0) * 32_767.0) as i16;
-                        }
-                    }
-                    encode.push(Some(buf), (n / ch) as u32, qpc, &*sink)
                 });
                 if let Err(e) = result {
                     match &e {

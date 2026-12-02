@@ -15,7 +15,8 @@ use zc_core::watchdog::HealthEvent;
 use zc_win::error::WinResultExt;
 
 use crate::capture::{Mmcss, Stream, Worker, pcm16_format};
-use crate::loopback;
+use crate::loopback::{self, PidRetry};
+use crate::notify::DefaultDeviceWatcher;
 
 /// Track 1: the focused game's audio via WASAPI *process loopback*, include mode:
 /// only the target process and its children are captured, so Discord, music
@@ -104,32 +105,56 @@ impl AudioSource for GameAudioSource {
             let (mut current, mut stream) = (0u32, None::<Stream>);
             // Set once process loopback turns out to be unsupported (pre-20348).
             let mut endpoint = false;
-            // Endpoint mode, and a failed process activation, retry once a second, not on every loop.
-            let mut retry_at = Hns::ZERO;
+            let mut default_watcher = None::<DefaultDeviceWatcher>;
+            // Per-PID retry backoff so switching to a new target PID retries immediately.
+            let mut pid_retry = PidRetry::new(Hns::from_secs(1));
+            // Endpoint-fallback retry pacing.
+            let mut endpoint_retry_at = Hns::ZERO;
             while !stop.load(Ordering::Acquire) {
                 let want = target.load(Ordering::Relaxed);
                 if endpoint {
+                    if default_watcher.is_none() {
+                        default_watcher = DefaultDeviceWatcher::new(eRender)
+                            .inspect_err(|e| {
+                                tracing::debug!(%e, "couldn't watch default playback changes");
+                            })
+                            .ok();
+                    }
+                    if default_watcher.as_ref().is_some_and(DefaultDeviceWatcher::take_changed)
+                        && stream.is_some()
+                    {
+                        tracing::info!("default playback device changed; reopening loopback");
+                        stream = None;
+                        endpoint_retry_at = Hns::ZERO;
+                    }
                     // Targets don't matter any more; (re)open after a device change.
                     let now = zc_win::clock::now();
-                    if stream.is_none() && now >= retry_at {
+                    if stream.is_none() && now >= endpoint_retry_at {
                         stream = open_endpoint_loopback(&format)
                             .inspect_err(|e| tracing::debug!(%e, "playback device unavailable"))
                             .ok();
-                        retry_at = now + Hns::from_secs(1);
+                        if stream.is_some()
+                            && let Some(watcher) = &default_watcher
+                        {
+                            let _ = watcher.take_changed();
+                        }
+                        endpoint_retry_at = now + Hns::from_secs(1);
                     }
-                } else if want != current && (want == 0 || zc_win::clock::now() >= retry_at) {
+                } else if want != current {
                     // A retarget leaves a gap, which the silence below fills.
                     stream = None;
                     // `current` is the pid only once its stream runs; a failure leaves it at 0
-                    // so the next try (after `retry_at`) goes again, as the app track does.
+                    // so `pid_retry` backs off for the same PID while letting a new PID try
+                    // immediately.
                     current = 0;
-                    if want != 0 {
+                    if pid_retry.should_try(want, zc_win::clock::now()) {
                         match loopback::activate(want).and_then(|c| Stream::start(c, true, &format))
                         {
                             Ok(s) => {
                                 tracing::info!(pid = want, "capturing game audio");
                                 stream = Some(s);
                                 current = want;
+                                pid_retry.record_success();
                             }
                             Err(SourceError::Unsupported(e)) => {
                                 tracing::info!(%e, "falling back to whole-system loopback");
@@ -137,7 +162,7 @@ impl AudioSource for GameAudioSource {
                             }
                             Err(e) => {
                                 tracing::warn!(pid = want, %e, "can't capture this process's audio");
-                                retry_at = zc_win::clock::now() + Hns::from_secs(1);
+                                pid_retry.record_failure(want, zc_win::clock::now());
                             }
                         }
                     }
@@ -154,9 +179,14 @@ impl AudioSource for GameAudioSource {
                         {
                             // Device unplugged or switched: drop the stream and re-activate.
                             tracing::warn!(%e, "game audio capture stopped");
+                            let failed_pid = current;
                             stream = None;
                             current = 0;
-                            retry_at = zc_win::clock::now() + Hns::from_secs(1);
+                            if endpoint {
+                                endpoint_retry_at = zc_win::clock::now() + Hns::from_secs(1);
+                            } else {
+                                pid_retry.record_failure(failed_pid, zc_win::clock::now());
+                            }
                         }
                     }
                     None => std::thread::sleep(Duration::from_millis(100)),

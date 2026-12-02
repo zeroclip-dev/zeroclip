@@ -70,6 +70,12 @@ pub struct MonitorInfo {
 
 /// Every display, in `EnumDisplayMonitors` order. An empty list if the enumeration fails.
 fn monitors() -> Vec<HMONITOR> {
+    /// `EnumDisplayMonitors` callback that appends each enumerated monitor to the `Vec<HMONITOR>`
+    /// pointed to by `data`.
+    ///
+    /// # Safety
+    /// Only invoked synchronously by `EnumDisplayMonitors` with the `&mut Vec<HMONITOR>` pointer
+    /// passed by `monitors`.
     unsafe extern "system" fn collect(
         monitor: HMONITOR,
         _hdc: HDC,

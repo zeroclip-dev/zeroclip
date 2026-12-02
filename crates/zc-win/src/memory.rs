@@ -12,7 +12,9 @@
 //! [`PageLock`] unpins the pages and takes the raise back, so restarts don't pile it up.
 
 use std::ffi::c_void;
+use std::marker::PhantomData;
 use std::ptr;
+use std::sync::{Mutex, PoisonError};
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Memory::{VirtualLock, VirtualUnlock};
@@ -28,14 +30,42 @@ use crate::error::WinResultExt;
 /// pages can be two more than its length needs.
 const PAGE_SLACK: usize = 2 * 4096;
 
+/// Serializes all process working-set reads and writes (`GetProcessWorkingSetSize` /
+/// `SetProcessWorkingSetSize`) and tracks the cumulative bytes raised by live locks.
+static WORKING_SET_LOCK: Mutex<usize> = Mutex::new(0);
+
 /// A region pinned in RAM. Dropping it unpins the region and returns the working-set room that
 /// [`lock`] raised for it.
+///
+/// # Drop-order contract
+/// Because `PageLock` erases the lifetime of the slice passed to [`lock`] (required by
+/// `zc_core::ports::LockMemory`), the caller **must** drop `PageLock` before the backing region is
+/// freed, moved, or unmapped (for example, by declaring `PageLock` fields ahead of buffer fields
+/// in the owning struct). Prefer [`lock_scoped`] / [`ScopedPageLock`] whenever the borrow can be
+/// kept in scope.
 #[derive(Debug)]
 pub struct PageLock {
     /// Start of the pinned region. Only handed back to `VirtualUnlock`, never dereferenced.
     ptr: *const c_void,
     /// Length of the pinned region, in bytes. Zero for an empty region, which pins nothing.
     len: usize,
+}
+
+/// A lifetime-bound page-locked region. Because `'a` borrows the backing slice, the compiler
+/// guarantees this guard drops before the region can be freed or mutated.
+#[derive(Debug)]
+pub struct ScopedPageLock<'a> {
+    _inner: PageLock,
+    _region: PhantomData<&'a [u8]>,
+}
+
+/// Pins `region` in RAM for the borrow lifetime `'a` until the returned guard is dropped. An empty
+/// region pins nothing.
+///
+/// # Errors
+/// Same as [`lock`]: working-set quota raise or `VirtualLock` failures.
+pub fn lock_scoped<'a>(region: &'a [u8]) -> Result<ScopedPageLock<'a>, SourceError> {
+    Ok(ScopedPageLock { _inner: lock(region)?, _region: PhantomData })
 }
 
 // SAFETY: the pointer is never read through. It is only passed back to `VirtualUnlock`, which
@@ -57,6 +87,11 @@ impl Drop for PageLock {
 }
 
 /// Pins `region` in RAM until the returned guard is dropped. An empty region pins nothing.
+///
+/// # Drop-order contract
+/// The returned [`PageLock`] does not carry `region`'s lifetime; callers **must** drop it before
+/// `region`'s backing allocation is freed or unmapped. Prefer [`lock_scoped`] when a borrowed
+/// lifetime is possible.
 ///
 /// # Errors
 /// If the working-set quota can't be raised, or the pages can't be locked (for example, the
@@ -101,15 +136,25 @@ fn raise_for(len: usize) -> usize {
 
 /// Raises the process's minimum and maximum working set by `extra` bytes each.
 fn raise_working_set(extra: usize) -> Result<(), SourceError> {
+    let mut raised = WORKING_SET_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let (min, max) = working_set()?;
-    set_working_set(min.saturating_add(extra), max.saturating_add(extra))
+    set_working_set(min.saturating_add(extra), max.saturating_add(extra))?;
+    *raised = raised.saturating_add(extra);
+    Ok(())
 }
 
 /// Takes back `extra` bytes of an earlier raise. Best effort: if the call fails, the minimum
 /// stays higher, which only keeps more of the process resident.
 fn lower_working_set(extra: usize) {
-    if let Ok((min, max)) = working_set() {
-        let _ = set_working_set(min.saturating_sub(extra), max.saturating_sub(extra));
+    let mut raised = WORKING_SET_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let take_back = extra.min(*raised);
+    if take_back == 0 {
+        return;
+    }
+    if let Ok((min, max)) = working_set()
+        && set_working_set(min.saturating_sub(take_back), max.saturating_sub(take_back)).is_ok()
+    {
+        *raised -= take_back;
     }
 }
 
@@ -127,6 +172,7 @@ fn working_set() -> Result<(usize, usize), SourceError> {
 /// window's UI memory once it hides to the tray. Hot pages (capture, encode) fault straight back,
 /// locked DVR pages stay put, and nothing is freed, only made trimmable.
 pub fn trim_working_set() {
+    let _guard = WORKING_SET_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let _ = set_working_set(usize::MAX, usize::MAX);
 }
 
@@ -155,6 +201,10 @@ mod tests {
         let buf = vec![0u8; 1 << 20];
         let pin = lock(&buf).expect("a 1 MiB buffer should lock");
         drop(pin);
+        assert_eq!(working_set().expect("query the working set"), before);
+
+        let scoped = lock_scoped(&buf).expect("scoped 1 MiB buffer should lock");
+        drop(scoped);
         assert_eq!(working_set().expect("query the working set"), before);
     }
 

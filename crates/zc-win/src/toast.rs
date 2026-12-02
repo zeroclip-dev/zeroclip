@@ -35,14 +35,14 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow, MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GWL_EXSTYLE, GetForegroundWindow,
-    GetMessageW, GetWindowLongPtrW, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, KillTimer,
-    MA_NOACTIVATE, MSG, PostMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetTimer, SetWindowDisplayAffinity,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow,
-    WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_TIMER,
-    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-    WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE,
+    GetForegroundWindow, GetMessageW, GetWindowLongPtrW, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST,
+    KillTimer, MA_NOACTIVATE, MSG, PostMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetTimer,
+    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_LBUTTONDOWN,
+    WM_MOUSEACTIVATE, WM_NCHITTEST, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::w;
 
@@ -121,9 +121,10 @@ fn enqueue_toast(slot: &mut Option<Toast>, toast: Toast) -> bool {
     true
 }
 
-/// The overlay window, if it has been made. Other Win32 helpers use it as an owner window.
+/// The overlay window, lazily spawning its thread on first use. Other Win32 helpers use it as an
+/// owner window (for example, [`crate::notify::error`] before any toast has been shown).
 pub(crate) fn window() -> Option<HWND> {
-    WINDOW.get()?.as_ref().ok().map(|h| HWND(*h as *mut c_void))
+    WINDOW.get_or_init(spawn_window).as_ref().ok().map(|h| HWND(*h as *mut c_void))
 }
 
 /// Starts the window thread and waits for it to say whether the window exists.
@@ -171,7 +172,10 @@ fn make_window() -> Result<HWND, String> {
         )
         .map_err(|e| e.to_string())?;
         // Before it is ever shown, so a capture never sees it. No affinity, no card.
-        SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).map_err(|e| e.to_string())?;
+        if let Err(e) = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) {
+            let _ = DestroyWindow(hwnd);
+            return Err(e.to_string());
+        }
         Ok(hwnd)
     }
 }
@@ -220,6 +224,19 @@ impl Live {
     fn frame(&self) -> Option<(u8, f32)> {
         animation_frame(self.started.elapsed(), self.hold, self.fade)
     }
+
+    /// Snapshot of the fields `present` needs, so `LIVE` is never held borrowed across Win32 calls.
+    fn present_target(&self) -> PresentTarget {
+        PresentTarget { dc: self.dc, size: self.size, at: self.at, scale: self.scale }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PresentTarget {
+    dc: HDC,
+    size: SIZE,
+    at: POINT,
+    scale: f32,
 }
 
 thread_local! {
@@ -441,7 +458,13 @@ fn render(toast: &Toast, target: TargetMonitor) -> Option<Live> {
     // and after GDI text rendering so no Rust slice aliases GDI calls.
     unsafe {
         let screen = GetDC(None);
-        let dc = CreateCompatibleDC(Some(screen));
+        let dc = CreateCompatibleDC((!screen.is_invalid()).then_some(screen));
+        if dc.is_invalid() {
+            if !screen.is_invalid() {
+                ReleaseDC(None, screen);
+            }
+            return None;
+        }
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -456,11 +479,18 @@ fn render(toast: &Toast, target: TargetMonitor) -> Option<Live> {
         };
         let mut bits: *mut c_void = std::ptr::null_mut();
         let made = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0);
-        ReleaseDC(None, screen);
+        if !screen.is_invalid() {
+            ReleaseDC(None, screen);
+        }
         let Ok(bitmap) = made else {
             let _ = DeleteDC(dc);
             return None;
         };
+        if bits.is_null() {
+            let _ = DeleteObject(bitmap.into());
+            let _ = DeleteDC(dc);
+            return None;
+        }
         let old = SelectObject(dc, bitmap.into());
         let _ = GdiFlush();
 
@@ -573,10 +603,10 @@ fn render(toast: &Toast, target: TargetMonitor) -> Option<Live> {
 }
 
 /// Puts the card on screen at constant alpha `alpha` and vertical settle offset fraction.
-fn present(hwnd: HWND, live: &Live, alpha: u8, y_offset_frac: f32) {
+fn present(hwnd: HWND, target: PresentTarget, alpha: u8, y_offset_frac: f32) {
     let at = POINT {
-        x: live.at.x,
-        y: live.at.y + (y_offset_frac * SETTLE_PX * live.scale).round() as i32,
+        x: target.at.x,
+        y: target.at.y + (y_offset_frac * SETTLE_PX * target.scale).round() as i32,
     };
     let blend = BLENDFUNCTION {
         BlendOp: AC_SRC_OVER as u8,
@@ -584,22 +614,24 @@ fn present(hwnd: HWND, live: &Live, alpha: u8, y_offset_frac: f32) {
         SourceConstantAlpha: alpha,
         AlphaFormat: AC_SRC_ALPHA as u8,
     };
-    // SAFETY: `hwnd` is our window; the pointers are to locals and to `live`, all alive across the
-    // call; the screen DC is released right after.
+    // SAFETY: `hwnd` is our window; the pointers are to locals and `target.dc` is owned by the
+    // live bitmap on this thread; the screen DC is released right after when valid.
     unsafe {
         let screen = GetDC(None);
         let _ = UpdateLayeredWindow(
             hwnd,
-            Some(screen),
+            (!screen.is_invalid()).then_some(screen),
             Some(&at),
-            Some(&live.size),
-            Some(live.dc),
+            Some(&target.size),
+            Some(target.dc),
             Some(&POINT::default()),
             COLORREF(0),
             Some(&blend),
             ULW_ALPHA,
         );
-        ReleaseDC(None, screen);
+        if !screen.is_invalid() {
+            ReleaseDC(None, screen);
+        }
     }
 }
 
@@ -617,19 +649,27 @@ fn dismiss(hwnd: HWND) {
         let _ = KillTimer(Some(hwnd), TICK);
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
-    if let Some(old) = LIVE.with_borrow_mut(Option::take) {
+    if let Some(old) = LIVE.with(|cell| cell.try_borrow_mut().ok().and_then(|mut l| l.take())) {
         old.free();
     }
 }
 
+/// Window procedure for the overlay toast window.
+///
+/// # Safety
+/// Invoked by Win32 message dispatch on the `zc-toast` thread with a valid window handle and
+/// message parameters. Never panics across the FFI boundary.
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_SHOW => {
             let toast = PENDING.lock().ok().and_then(|mut p| p.take());
             let Some(toast) = toast else { return LRESULT(0) };
             // A plain card never knocks an alert off the screen.
-            let alert_up =
-                LIVE.with_borrow(|l| l.as_ref().is_some_and(|l| l.alert && l.frame().is_some()));
+            let alert_up = LIVE.with(|cell| {
+                cell.try_borrow()
+                    .ok()
+                    .is_some_and(|l| l.as_ref().is_some_and(|l| l.alert && l.frame().is_some()))
+            });
             if alert_up && !toast.alert {
                 return LRESULT(0);
             }
@@ -653,47 +693,65 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 );
             }
             let (alpha, y_off) = live.frame().unwrap_or((255, 0.0));
-            present(hwnd, &live, alpha, y_off);
+            present(hwnd, live.present_target(), alpha, y_off);
             // SAFETY: `hwnd` is our window. SW_SHOWNOACTIVATE shows it without taking focus.
             unsafe {
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 SetTimer(Some(hwnd), TICK, 16, None);
             }
             raise(hwnd);
-            if let Some(old) = LIVE.with_borrow_mut(|l| l.replace(live)) {
+            let old = LIVE.with(|cell| match cell.try_borrow_mut() {
+                Ok(mut slot) => slot.replace(live),
+                Err(_) => {
+                    live.free();
+                    None
+                }
+            });
+            if let Some(old) = old {
                 old.free();
             }
             LRESULT(0)
         }
         WM_TIMER if wp.0 == TICK => {
-            let done = LIVE.with_borrow_mut(|slot| {
-                let Some(live) = slot.as_mut() else { return true };
+            // Compute the step and release the `LIVE` borrow BEFORE calling `UpdateLayeredWindow`
+            // or `SetWindowPos`, either of which can synchronously re-enter `wndproc`.
+            let step = LIVE.with(|cell| {
+                let Ok(mut slot) = cell.try_borrow_mut() else { return None };
+                let Some(live) = slot.as_mut() else { return Some((true, None, false)) };
                 live.ticks += 1;
                 match live.frame() {
                     Some((alpha, y_off)) => {
-                        present(hwnd, live, alpha, y_off);
+                        let frame = (live.present_target(), alpha, y_off);
                         // Some games take the top-most place back; get above them again.
-                        if live.ticks % RAISE_EVERY == 0 {
-                            raise(hwnd);
-                        }
-                        false
+                        let should_raise = live.ticks.is_multiple_of(RAISE_EVERY);
+                        Some((false, Some(frame), should_raise))
                     }
-                    None => true,
+                    None => Some((true, None, false)),
                 }
             });
-            if done {
-                dismiss(hwnd);
+            if let Some((done, frame, should_raise)) = step {
+                if let Some((target, alpha, y_off)) = frame {
+                    present(hwnd, target, alpha, y_off);
+                }
+                if should_raise {
+                    raise(hwnd);
+                }
+                if done {
+                    dismiss(hwnd);
+                }
             }
             LRESULT(0)
         }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_NCHITTEST => {
             let (sx, sy) = decode_lparam_point(lp);
-            let on_close = LIVE.with_borrow(|l| {
-                l.as_ref().is_some_and(|live| {
-                    live.alert
-                        && live.frame().is_some()
-                        && hit_test_close(sx, sy, live.at, live.close)
+            let on_close = LIVE.with(|cell| {
+                cell.try_borrow().ok().is_some_and(|l| {
+                    l.as_ref().is_some_and(|live| {
+                        live.alert
+                            && live.frame().is_some()
+                            && hit_test_close(sx, sy, live.at, live.close)
+                    })
                 })
             });
             LRESULT(if on_close { HTCLIENT as isize } else { HTTRANSPARENT as isize })
@@ -701,8 +759,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_LBUTTONDOWN => {
             // The click's position is the low and high words of `lp`, in client pixels.
             let (x, y) = decode_lparam_point(lp);
-            let hit = LIVE.with_borrow(|l| {
-                l.as_ref().and_then(|l| l.close).is_some_and(|r| point_in_rect(x, y, r))
+            let hit = LIVE.with(|cell| {
+                cell.try_borrow().ok().is_some_and(|l| {
+                    l.as_ref().and_then(|l| l.close).is_some_and(|r| point_in_rect(x, y, r))
+                })
             });
             if hit {
                 dismiss(hwnd);

@@ -12,8 +12,10 @@
 use std::ffi::c_void;
 use std::path::Path;
 
-use windows::Win32::Foundation::{FILETIME, HWND, LPARAM};
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Foundation::{FILETIME, HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
@@ -22,8 +24,8 @@ use windows::Win32::System::Threading::{
     QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowLongPtrW, GetWindowTextW,
-    GetWindowThreadProcessId, IsWindowVisible, WS_EX_TOOLWINDOW,
+    EnumWindows, GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, Owned, PWSTR};
 
@@ -60,6 +62,9 @@ pub fn list_open_apps() -> Vec<OpenApp> {
 }
 
 /// `EnumWindows` callback: appends `hwnd` to the `Vec<OpenApp>` behind `lparam`.
+///
+/// # Safety
+/// Only called by `EnumWindows` with the `&mut Vec<OpenApp>` pointer passed by `list_open_apps`.
 unsafe extern "system" fn collect_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
     // SAFETY: `lparam` is the `&mut Vec<OpenApp>` that `list_open_apps` passed to
     // `EnumWindows`. It is valid and unaliased for the whole enumeration.
@@ -119,7 +124,8 @@ fn is_cloaked(hwnd: HWND) -> bool {
 /// Whether the window has the `WS_EX_TOOLWINDOW` style: a floating palette, not an app's
 /// main window. See [extended window styles](https://learn.microsoft.com/en-us/windows/win32/winmsg/extended-window-styles)
 /// and [`GetWindowLongPtrW`](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getwindowlongptrw).
-fn is_tool_window(hwnd: HWND) -> bool {
+#[must_use]
+pub fn is_tool_window(hwnd: HWND) -> bool {
     // SAFETY: GetWindowLongPtrW reads the extended style of `hwnd`. A bad handle gives 0.
     let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
     style & WS_EX_TOOLWINDOW.0 != 0
@@ -128,15 +134,43 @@ fn is_tool_window(hwnd: HWND) -> bool {
 /// Whether the window has an owner window. Owned windows are dialogs and secondary
 /// windows of an app whose main window is already listed. See
 /// [`GetWindow`](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getwindow).
-fn has_owner(hwnd: HWND) -> bool {
+#[must_use]
+pub fn has_owner(hwnd: HWND) -> bool {
     // SAFETY: GetWindow reads the owner of `hwnd`. A window with no owner gives an error or a null handle.
     unsafe { GetWindow(hwnd, GW_OWNER) }.is_ok_and(|owner| !owner.0.is_null())
+}
+
+/// The visible window bounds via
+/// [`DwmGetWindowAttribute`](https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/nf-dwmapi-dwmgetwindowattribute)
+/// (`DWMWA_EXTENDED_FRAME_BOUNDS`), falling back to
+/// [`GetWindowRect`](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getwindowrect)
+/// if DWM does not have bounds for `hwnd`.
+#[must_use]
+pub fn window_extended_bounds(hwnd: HWND) -> Option<RECT> {
+    let mut rect = RECT::default();
+    // SAFETY: `rect` is a `RECT` and we pass its exact byte size, as `DWMWA_EXTENDED_FRAME_BOUNDS`
+    // requires.
+    let dwm = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&raw mut rect).cast::<c_void>(),
+            size_of::<RECT>() as u32,
+        )
+    };
+    if dwm.is_ok() {
+        return Some(rect);
+    }
+    // SAFETY: `rect` is a valid out-parameter for `GetWindowRect`.
+    unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
+    Some(rect)
 }
 
 /// The trimmed title, or `None` when the window has none. Read with
 /// [`GetWindowTextW`](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getwindowtextw),
 /// the UTF-16 variant, so non-ASCII titles survive.
-fn window_title(hwnd: HWND) -> Option<String> {
+#[must_use]
+pub fn window_title(hwnd: HWND) -> Option<String> {
     let mut buffer = [0_u16; 512];
     // SAFETY: the buffer is writable and we pass its exact length. The return value is the copied length.
     let copied = unsafe { GetWindowTextW(hwnd, &mut buffer) };
@@ -159,7 +193,8 @@ pub fn exe_path(exe: &str) -> Option<String> {
 
 /// The full image path of process `pid`. It comes from [`QueryFullProcessImageNameW`](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-queryfullprocessimagenamew),
 /// which works with limited rights, unlike the older module-name APIs.
-fn exe_path_for_pid(pid: u32) -> Option<String> {
+#[must_use]
+pub fn exe_path_for_pid(pid: u32) -> Option<String> {
     let process = open_process_limited(pid)?;
     let mut buffer = [0_u16; 1024];
     let mut len = u32::try_from(buffer.len()).ok()?;

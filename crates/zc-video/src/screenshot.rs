@@ -16,6 +16,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use zc_core::ports::SourceError;
 use zc_win::error::WinResultExt;
 
@@ -52,36 +53,54 @@ pub fn staging_copy(
     }
 }
 
-/// Reads a part of `texture` (BGRA) into system memory, for OCR. `region` is `[x, y, width, height]`
-/// as fractions of `content`, the size of the picture inside the texture. Returns tightly packed
-/// BGRA bytes with the crop's width and height. Blocks until the GPU copy is done.
+/// A reusable CPU-readable staging texture for region crops, tagged with its size and format.
+#[derive(Debug)]
+pub struct ReusableCropStaging {
+    /// The staging texture.
+    pub texture: ID3D11Texture2D,
+    /// Dimensions in pixels.
+    pub size: (u32, u32),
+    /// Pixel format of the texture.
+    pub format: DXGI_FORMAT,
+}
+
+/// Copies a fractional `region` (`[x, y, w, h]`) of `texture` into a staging texture on the GPU
+/// without blocking on `Map` or allocating CPU memory. Reuses `reuse` when its dimensions and
+/// format match so steady-state OCR ticks avoid `CreateTexture2D`.
 ///
 /// # Errors
-/// The copy or the mapping failed, or the region is empty.
-pub fn crop_bgra(
+/// The region is empty or staging texture creation failed.
+pub fn crop_to_staging(
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
     texture: &ID3D11Texture2D,
     content: (u32, u32),
     region: [f32; 4],
-) -> Result<(Vec<u8>, u32, u32), SourceError> {
+    reuse: Option<ReusableCropStaging>,
+) -> Result<ReusableCropStaging, SourceError> {
     let (left, top, width, height) = crop_box(content, region)
         .ok_or_else(|| SourceError::Other("the OCR region is empty".into()))?;
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     // SAFETY: `desc` is a valid out-parameter.
     unsafe { texture.GetDesc(&mut desc) };
-    desc.Width = width;
-    desc.Height = height;
-    desc.Usage = D3D11_USAGE_STAGING;
-    desc.BindFlags = 0;
-    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-    desc.MiscFlags = 0;
-    let mut staging = None;
-    // SAFETY: a valid descriptor and out-parameter.
-    unsafe { device.CreateTexture2D(&desc, None, Some(&mut staging)) }
-        .context("CreateTexture2D (crop)")?;
-    let staging =
-        staging.ok_or_else(|| SourceError::Other("CreateTexture2D returned nothing".into()))?;
+    let staging = match reuse {
+        Some(cached) if cached.size == (width, height) && cached.format == desc.Format => {
+            cached.texture
+        }
+        _ => {
+            desc.Width = width;
+            desc.Height = height;
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.BindFlags = 0;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            desc.MiscFlags = 0;
+            let mut created = None;
+            // SAFETY: a valid descriptor and out-parameter.
+            unsafe { device.CreateTexture2D(&desc, None, Some(&mut created)) }
+                .context("CreateTexture2D (crop)")?;
+            created.ok_or_else(|| SourceError::Other("CreateTexture2D returned nothing".into()))?
+        }
+    };
     let source =
         D3D11_BOX { left, top, front: 0, right: left + width, bottom: top + height, back: 1 };
     // SAFETY: the box lies inside the texture (`crop_box` clamps it to `content`); a GPU copy
@@ -98,13 +117,27 @@ pub fn crop_bgra(
             Some(std::ptr::from_ref(&source)),
         );
     }
+    Ok(ReusableCropStaging { texture: staging, size: (width, height), format: desc.Format })
+}
+
+/// Maps a BGRA staging texture on the calling (off-encoder) thread and copies out tightly packed
+/// BGRA bytes.
+///
+/// # Errors
+/// Mapping failed or the mapped stride was smaller than a row.
+pub fn read_staging_bgra(
+    context: &ID3D11DeviceContext,
+    staging: &ID3D11Texture2D,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, SourceError> {
     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
     // SAFETY: `staging` is CPU-readable; Map waits for the GPU copy to finish.
-    unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }.context("Map")?;
+    unsafe { context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }.context("Map")?;
     let (pitch, row) = (mapped.RowPitch as usize, width as usize * 4);
     if mapped.pData.is_null() || pitch < row {
         // SAFETY: balances the successful Map above.
-        unsafe { context.Unmap(&staging, 0) };
+        unsafe { context.Unmap(staging, 0) };
         return Err(SourceError::Other("the crop mapped to nothing usable".into()));
     }
     // SAFETY: while mapped, `pData` points at `RowPitch` bytes for each of `height` rows.
@@ -115,7 +148,26 @@ pub fn crop_bgra(
         out.extend_from_slice(&line[..row]);
     }
     // SAFETY: balances the successful Map above; `bytes` isn't used after this.
-    unsafe { context.Unmap(&staging, 0) };
+    unsafe { context.Unmap(staging, 0) };
+    Ok(out)
+}
+
+/// Reads a part of `texture` (BGRA) into system memory, for OCR. `region` is `[x, y, width, height]`
+/// as fractions of `content`, the size of the picture inside the texture. Returns tightly packed
+/// BGRA bytes with the crop's width and height. Blocks until the GPU copy is done.
+///
+/// # Errors
+/// The copy or the mapping failed, or the region is empty.
+pub fn crop_bgra(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    texture: &ID3D11Texture2D,
+    content: (u32, u32),
+    region: [f32; 4],
+) -> Result<(Vec<u8>, u32, u32), SourceError> {
+    let staged = crop_to_staging(device, context, texture, content, region, None)?;
+    let (width, height) = staged.size;
+    let out = read_staging_bgra(context, &staged.texture, width, height)?;
     Ok((out, width, height))
 }
 
