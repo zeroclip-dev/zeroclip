@@ -11,7 +11,7 @@ members = [".", "crates/*", "spikes/*"]
 default-members = [".", "crates/*"]
 
 [workspace.package]
-version = "0.1.8"
+version = "0.1.7"
 edition = "2024"
 rust-version = "1.95"
 license = "PolyForm-Noncommercial-1.0.0"
