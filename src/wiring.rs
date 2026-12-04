@@ -21,6 +21,7 @@
 //! Tests don't come through here: they give the engine synthetic sources instead
 //! (`zc_engine::synthetic`).
 
+use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex};
 
 use zc_core::media::TrackId;
@@ -70,20 +71,26 @@ pub fn audio_ports(settings: &Settings) -> AudioPorts {
     let mix_for = |input: Option<usize>| {
         input.and_then(|input| bus.as_ref().map(|bus| MixInput::new(Arc::clone(bus), input)))
     };
+    // Shared so an app track on the game's own process stays out of the mix (see `AppAudioSource`).
+    let game_target = Arc::new(AtomicU32::new(0));
     let app_audio = apps
         .into_iter()
         .enumerate()
         .map(|(i, (track, app))| {
             let resolve = Box::new(|exe: &str| zc_win::process::root_pid_for_exe(exe));
             let source = zc_audio::AppAudioSource::new(track, app.exe.clone(), resolve)
-                .with_mix(mix_for(Some(app_base + i)));
+                .with_mix(mix_for(Some(app_base + i)))
+                .with_game_target(Arc::clone(&game_target));
             (app.label.clone(), Box::new(source) as Box<dyn AudioSource>)
         })
         .collect();
     AudioPorts {
         game_audio: audio.game_audio.then(|| {
-            Box::new(zc_audio::GameAudioSource::new().with_mix(mix_for(game_input)))
-                as Box<dyn AudioSource>
+            Box::new(
+                zc_audio::GameAudioSource::new()
+                    .with_target(Arc::clone(&game_target))
+                    .with_mix(mix_for(game_input)),
+            ) as Box<dyn AudioSource>
         }),
         mic: mic_on.then(|| {
             Box::new(

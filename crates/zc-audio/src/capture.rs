@@ -218,6 +218,8 @@ pub(crate) struct Encode {
     rate: u32,
     /// This source's input in the Master mix, `None` when it isn't in one.
     mix: Option<MixInput>,
+    /// `false` keeps this source's audio out of the mix while its track still records.
+    mix_enabled: bool,
 }
 
 impl Encode {
@@ -233,7 +235,13 @@ impl Encode {
             channels: usize::from(config.channels),
             rate: config.sample_rate,
             mix: None,
+            mix_enabled: true,
         })
+    }
+
+    /// Stops or resumes writing into the Master mix. The source's own track is unaffected.
+    pub(crate) fn set_mix_enabled(&mut self, enabled: bool) {
+        self.mix_enabled = enabled;
     }
 
     /// Also writes every captured block into `mix`, at the sample this track's PTS names.
@@ -276,7 +284,7 @@ impl Encode {
             Some(pcm) => {
                 let pcm = &pcm[p.skip as usize * self.channels..];
                 // Silence needs no write: a sample nothing wrote is silent in the mix.
-                if let Some(mix) = &self.mix {
+                if let Some(mix) = self.mix.as_ref().filter(|_| self.mix_enabled) {
                     mix.write(sample_index(start), pcm);
                 }
                 self.encoder.encode(pcm, start, sink)
