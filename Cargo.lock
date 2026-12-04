@@ -4351,7 +4351,7 @@ dependencies = [
 
 [[package]]
 name = "spike-phase0"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "anyhow",
  "windows 0.62.2",
@@ -4361,7 +4361,7 @@ dependencies = [
 
 [[package]]
 name = "spike-phase2"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "anyhow",
  "tracing",
@@ -5845,7 +5845,7 @@ dependencies = [
 
 [[package]]
 name = "zc-audio"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "tracing",
  "tracing-subscriber",
@@ -5857,7 +5857,7 @@ dependencies = [
 
 [[package]]
 name = "zc-core"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "ruzstd",
  "serde",
@@ -5867,7 +5867,7 @@ dependencies = [
 
 [[package]]
 name = "zc-destinations"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "thiserror 2.0.20",
  "zc-core",
@@ -5875,7 +5875,7 @@ dependencies = [
 
 [[package]]
 name = "zc-editor"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "thiserror 2.0.20",
  "zc-core",
@@ -5883,7 +5883,7 @@ dependencies = [
 
 [[package]]
 name = "zc-engine"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "serde_json",
  "thiserror 2.0.20",
@@ -5895,7 +5895,7 @@ dependencies = [
 
 [[package]]
 name = "zc-input"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "windows 0.62.2",
  "zc-core",
@@ -5904,7 +5904,7 @@ dependencies = [
 
 [[package]]
 name = "zc-mux"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "tracing",
  "zc-core",
@@ -5912,7 +5912,7 @@ dependencies = [
 
 [[package]]
 name = "zc-store"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "rusqlite",
  "thiserror 2.0.20",
@@ -5921,7 +5921,7 @@ dependencies = [
 
 [[package]]
 name = "zc-video"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "image",
  "tracing",
@@ -5934,7 +5934,7 @@ dependencies = [
 
 [[package]]
 name = "zc-win"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "windows 0.62.2",
  "zc-core",
@@ -5972,7 +5972,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclip"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "anyhow",
  "async-channel",
