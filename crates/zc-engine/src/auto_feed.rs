@@ -431,7 +431,11 @@ fn secs_ago(now: i64, timestamp: i64, offset: u32) -> i64 {
 /// path to a Siege exe.
 fn siege_replay_dir(exe_path: &str) -> Option<PathBuf> {
     AutoGame::from_exe(exe_path).filter(|g| *g == AutoGame::Siege)?;
-    let dir = Path::new(exe_path).parent().filter(|d| !d.as_os_str().is_empty())?;
+    let mut dir = Path::new(exe_path).parent().filter(|d| !d.as_os_str().is_empty())?;
+    // Steam's Siege runs from `<install>\multiexe\RainbowSix.exe`; `MatchReplay` is in `<install>`.
+    if dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("multiexe")) {
+        dir = dir.parent().filter(|d| !d.as_os_str().is_empty())?;
+    }
     Some(dir.join("MatchReplay"))
 }
 
@@ -904,6 +908,11 @@ mod tests {
         assert_eq!(
             siege_replay_dir(r"D:\Games\Siege\RainbowSix_Vulkan.exe"),
             Some(Path::new(r"D:\Games\Siege").join("MatchReplay"))
+        );
+        assert_eq!(
+            siege_replay_dir(r"E:\Steam\Siege\multiexe\RainbowSix.exe"),
+            Some(Path::new(r"E:\Steam\Siege").join("MatchReplay")),
+            "the multiexe folder is not the install root"
         );
         assert_eq!(siege_replay_dir("RainbowSix.exe"), None, "no folder known");
         assert_eq!(siege_replay_dir(r"D:\Games\cs2.exe"), None);
