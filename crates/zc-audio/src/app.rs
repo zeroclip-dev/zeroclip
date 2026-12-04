@@ -100,6 +100,9 @@ pub struct AppAudioSource {
     /// When the source stopped (clock ticks), while it is stopped. A pause is not part of the
     /// buffered timeline, so it must not age `last_audible`.
     stopped_at: Option<i64>,
+    /// The game track's target pid. An app track on that same process stays out of the Master
+    /// mix, or the game would be summed twice at slightly different offsets (comb filtering).
+    game_target: Arc<AtomicU32>,
 }
 
 /// A sample louder than this (about -50 dBFS) counts as sound; anything quieter is idle noise.
@@ -118,7 +121,16 @@ impl AppAudioSource {
             worker: None,
             last_audible: Arc::new(AtomicI64::new(i64::MIN)),
             stopped_at: None,
+            game_target: Arc::new(AtomicU32::new(0)),
         }
+    }
+
+    /// Keeps this track out of the Master mix while it captures the same process as the game
+    /// track (`game_target`, shared with [`GameAudioSource`](crate::GameAudioSource)).
+    #[must_use]
+    pub fn with_game_target(mut self, game_target: Arc<AtomicU32>) -> Self {
+        self.game_target = game_target;
+        self
     }
 
     /// Puts this source in the Master mix as `mix`. Set it before `start`. `None` keeps the
@@ -158,6 +170,7 @@ impl AudioSource for AppAudioSource {
         let (config, track, exe, resolve, mix) =
             (*config, self.track, self.exe.clone(), Arc::clone(&self.resolve), self.mix.clone());
         let heard = Arc::clone(&self.last_audible);
+        let game_target = Arc::clone(&self.game_target);
         self.worker = Some(Worker::spawn("zc-app-audio", move |stop, ready| {
             let (_apartment, _mf, mut encode) = match loopback::setup(track, &config, mix) {
                 Ok(parts) => {
@@ -204,6 +217,8 @@ impl AudioSource for AppAudioSource {
                         }
                     }
                 }
+                let doubles_game = current != 0 && current == game_target.load(Ordering::Relaxed);
+                encode.set_mix_enabled(!doubles_game);
                 // Silence up to 100 ms ago before any read, as in the game track.
                 if let Err(e) = encode.pad_silence(zc_win::clock::now(), &*sink) {
                     tracing::warn!(%e, "app audio silence failed");

@@ -52,6 +52,14 @@ impl GameAudioSource {
         self
     }
 
+    /// Shares `target` as this source's target pid, so app tracks can see which process the game
+    /// track already captures. Set it before `start`.
+    #[must_use]
+    pub fn with_target(mut self, target: Arc<AtomicU32>) -> Self {
+        self.target = target;
+        self
+    }
+
     /// The process tree being captured.
     #[must_use]
     pub fn target_pid(&self) -> Option<u32> {
