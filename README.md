@@ -80,7 +80,9 @@ There are also hotkeys for screenshots, bookmarks and push-to-talk. To change an
   shares (in Deadlock, the kill banner on screen) and never touches the game itself.
 - **Share links.** Right-click a clip and choose **Share link** to upload it to
   [Litterbox](https://litterbox.catbox.moe) and copy a link to it. The file is deleted after
-  3 days. **Shared links** in the Clips tab lists your links and when each one expires.
+  3 days. If Litterbox is down, clips up to 200 MB go to [Catbox](https://catbox.moe) instead,
+  and that link never expires. **Shared links** in the Clips tab lists your links and when each
+  one expires.
 - **Clip library.** Browse clips and screenshots, filter by game, and play them in the built-in
   player.
 - **Editor.** Trim, split, reorder, add black gaps, and set the volume of each track. Exports

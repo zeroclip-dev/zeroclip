@@ -1,13 +1,14 @@
-//! The links shared to Litterbox, kept in `share_links.json` so the Shared links screen can show
-//! which are still live. Litterbox deletes a file `LIFETIME_SECS` after upload, so the clock alone
-//! says when a link expires; the screen also asks the server (see `ui/links.rs`).
+//! The links shared to Litterbox (or Catbox, when Litterbox failed), kept in `share_links.json` so
+//! the Shared links screen can show which are still live. Litterbox deletes a file
+//! `LIFETIME_SECS` after upload, so the clock alone says when a link expires; a Catbox link never
+//! expires. The screen also asks the server (see `ui/links.rs`).
 
 use std::io;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use zc_destinations::litterbox::LIFETIME_SECS;
+use zc_destinations::litterbox::{LIFETIME_SECS, is_permanent};
 
 /// One shared clip.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,21 +18,34 @@ pub struct SharedLink {
     pub name: String,
     /// Unix seconds.
     pub shared_at: u64,
-    /// Unix seconds; the link is dead from this second on.
-    pub expires_at: u64,
+    /// Unix seconds; the link is dead from this second on. `None` for a permanent link.
+    #[serde(default)]
+    pub expires_at: Option<u64>,
 }
 
 /// What the clock says about a link.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinkState {
-    Live { remaining_secs: u64 },
+    Live {
+        remaining_secs: u64,
+    },
+    /// Never expires (Catbox).
+    Permanent,
     Expired,
+}
+
+impl LinkState {
+    /// Whether the link should still work: not expired by the clock.
+    pub fn is_live(self) -> bool {
+        !matches!(self, Self::Expired)
+    }
 }
 
 impl SharedLink {
     /// The state at `now` (unix seconds). The expiry second itself is already expired.
     pub fn state(&self, now: u64) -> LinkState {
-        match self.expires_at.checked_sub(now) {
+        let Some(expires_at) = self.expires_at else { return LinkState::Permanent };
+        match expires_at.checked_sub(now) {
             Some(remaining_secs) if remaining_secs > 0 => LinkState::Live { remaining_secs },
             _ => LinkState::Expired,
         }
@@ -89,11 +103,11 @@ impl ShareLinks {
 
     /// Records a link shared at `now`.
     pub fn add(&mut self, name: String, url: String, now: u64) {
-        let expires_at = now + LIFETIME_SECS;
+        let expires_at = (!is_permanent(&url)).then_some(now + LIFETIME_SECS);
         self.links.insert(0, SharedLink { url, name, shared_at: now, expires_at });
     }
 
-    /// Forgets `url`. The file stays on Litterbox until it expires.
+    /// Forgets `url`. The file stays on the host (until it expires, for Litterbox).
     pub fn remove(&mut self, url: &str) {
         self.links.retain(|l| l.url != url);
     }
@@ -101,7 +115,7 @@ impl ShareLinks {
     /// Drops every link the clock says is expired; returns how many.
     pub fn clear_expired(&mut self, now: u64) -> usize {
         let before = self.links.len();
-        self.links.retain(|l| matches!(l.state(now), LinkState::Live { .. }));
+        self.links.retain(|l| l.state(now).is_live());
         before - self.links.len()
     }
 
@@ -119,8 +133,24 @@ mod tests {
             url: url.into(),
             name: "clip.mp4".into(),
             shared_at,
-            expires_at: shared_at + LIFETIME_SECS,
+            expires_at: Some(shared_at + LIFETIME_SECS),
         }
+    }
+
+    #[test]
+    fn catbox_links_never_expire() {
+        let mut s = ShareLinks::default();
+        s.add("a.mp4".into(), "https://files.catbox.moe/a.mp4".into(), 10);
+        assert_eq!(s.links[0].expires_at, None);
+        assert_eq!(s.links[0].state(u64::MAX), LinkState::Permanent);
+        assert_eq!(s.clear_expired(u64::MAX), 0);
+    }
+
+    #[test]
+    fn old_file_without_permanent_links_still_loads() {
+        let json = r#"{"links":[{"url":"https://litter.catbox.moe/a.mp4","name":"a","shared_at":5,"expires_at":99}]}"#;
+        let s: ShareLinks = serde_json::from_str(json).unwrap();
+        assert_eq!(s.links[0].expires_at, Some(99));
     }
 
     #[test]
@@ -153,7 +183,7 @@ mod tests {
         s.add("b.mp4".into(), "https://x/b".into(), 20);
         assert_eq!(s.len(), 2);
         assert_eq!(s.links[0].url, "https://x/b");
-        assert_eq!(s.links[0].expires_at, 20 + LIFETIME_SECS);
+        assert_eq!(s.links[0].expires_at, Some(20 + LIFETIME_SECS));
     }
 
     #[test]
