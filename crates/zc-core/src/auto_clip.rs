@@ -69,8 +69,11 @@ impl AutoGame {
     /// The game running `exe` (a file name or a path), if auto clips support it.
     #[must_use]
     pub fn from_exe(exe: &str) -> Option<Self> {
+        // The registry first; the built-in list stays as a fallback in case the data can't be read.
         let name = exe_name(exe);
-        [Self::Cs2, Self::WarThunder].into_iter().find(|g| g.exe().eq_ignore_ascii_case(name))
+        crate::game_registry::auto_game(exe).or_else(|| {
+            [Self::Cs2, Self::WarThunder].into_iter().find(|g| g.exe().eq_ignore_ascii_case(name))
+        })
     }
 
     /// The executable the game's profile is keyed by.

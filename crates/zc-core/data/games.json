@@ -1,0 +1,10 @@
+[
+  { "exe": "cs2.exe", "name": "Counter-Strike 2", "steam_app_id": 730, "feed": "cs2" },
+  { "exe": "aces.exe", "name": "War Thunder", "feed": "war_thunder" },
+  { "exe": "dota2.exe", "name": "Dota 2", "steam_app_id": 570 },
+  { "exe": "RainbowSix.exe", "name": "Tom Clancy's Rainbow Six Siege", "steam_app_id": 359550 },
+  { "exe": "r5apex.exe", "name": "Apex Legends", "steam_app_id": 1172470 },
+  { "exe": "RocketLeague.exe", "name": "Rocket League", "steam_app_id": 252950 },
+  { "exe": "valorant.exe", "name": "VALORANT" },
+  { "exe": "League of Legends.exe", "name": "League of Legends" }
+]
