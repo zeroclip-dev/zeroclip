@@ -3,6 +3,10 @@
 //! No account is needed. Files up to 1 GB are accepted and the link expires after 72 hours.
 //! The upload API is documented at <https://litterbox.catbox.moe/tools.php>.
 //!
+//! When Litterbox fails (it has outages) and the file is at most 200 MB, [`upload`] retries on
+//! Catbox (<https://catbox.moe>), its permanent sibling. Those links never expire; see
+//! [`is_permanent`].
+//!
 //! We shell out to the `curl.exe` that Windows 10 (1803+) and 11 ship, so the app needs no
 //! HTTP or TLS crate for this.
 
@@ -24,8 +28,26 @@ const MAX_ERR_CHARS: usize = 512;
 /// Platform null sink for discarding curl response bodies.
 const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 
-const API_URL: &str = "https://litterbox.catbox.moe/resources/internals/api.php";
-const ALLOWED_LINK_PREFIX: &str = "https://litter.catbox.moe/";
+/// Catbox's size cap, the permanent fallback host.
+const CATBOX_MAX_BYTES: u64 = 200_000_000;
+
+/// One upload target: where to POST, the extra form fields, and the host its links live on.
+struct Host {
+    api_url: &'static str,
+    /// `name=value` form fields sent besides the file.
+    fields: &'static [&'static str],
+}
+
+const LITTERBOX: Host = Host {
+    api_url: "https://litterbox.catbox.moe/resources/internals/api.php",
+    // `time=72h` is LIFETIME_SECS.
+    fields: &["reqtype=fileupload", "time=72h"],
+};
+const CATBOX: Host =
+    Host { api_url: "https://catbox.moe/user/api.php", fields: &["reqtype=fileupload"] };
+
+const LITTERBOX_LINK_PREFIX: &str = "https://litter.catbox.moe/";
+const CATBOX_LINK_PREFIX: &str = "https://files.catbox.moe/";
 
 /// Common curl hardening flags. `-q` MUST remain the very first argument to disable `.curlrc`.
 const CURL_BASE_ARGS: &[&str] = &[
@@ -44,7 +66,8 @@ const CURL_BASE_ARGS: &[&str] = &[
     "30",
 ];
 
-/// Uploads `path` and returns the 72-hour link. Blocking: call it off the UI thread.
+/// Uploads `path` and returns its link: a 72-hour Litterbox link, or, if Litterbox failed and the
+/// file fits, a permanent Catbox link (see [`is_permanent`]). Blocking: call it off the UI thread.
 pub fn upload(path: &Path) -> Result<String, UploadError> {
     let meta = std::fs::metadata(path).map_err(|e| UploadError::Network(e.to_string()))?;
     if !meta.is_file() {
@@ -58,8 +81,29 @@ pub fn upload(path: &Path) -> Result<String, UploadError> {
         return Err(UploadError::TooLarge { size, limit: MAX_BYTES });
     }
 
+    let first = match upload_to(&LITTERBOX, path, size) {
+        Ok(url) => return Ok(url),
+        Err(e) => e,
+    };
+    // The Litterbox error is the one worth showing; Catbox is only a second chance.
+    if size <= CATBOX_MAX_BYTES
+        && let Ok(url) = upload_to(&CATBOX, path, size)
+    {
+        return Ok(url);
+    }
+    Err(first)
+}
+
+/// Whether `url` is a Catbox link, which never expires.
+#[must_use]
+pub fn is_permanent(url: &str) -> bool {
+    url.starts_with(CATBOX_LINK_PREFIX)
+}
+
+/// One upload attempt to `host`.
+fn upload_to(host: &Host, path: &Path, size: u64) -> Result<String, UploadError> {
     let form_field = build_form_file_arg(path)?;
-    let args = upload_args(&form_field);
+    let args = upload_args(host, &form_field);
     let out = curl().args(&args).stdin(Stdio::null()).output().map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
             UploadError::Network(
@@ -102,30 +146,19 @@ fn build_form_file_arg(path: &Path) -> Result<String, UploadError> {
     Ok(format!(r#"fileToUpload=@"{escaped}";filename="{name}""#))
 }
 
-/// Builds the full argument list for a Litterbox upload.
-fn upload_args(form_file_arg: &str) -> Vec<String> {
+/// Builds the full argument list for an upload to `host`.
+fn upload_args(host: &Host, form_file_arg: &str) -> Vec<String> {
     let mut args: Vec<String> = CURL_BASE_ARGS.iter().map(|s| (*s).to_owned()).collect();
     args.extend(
-        [
-            "--silent",
-            "--show-error",
-            "--max-time",
-            "1800",
-            "-w",
-            "\n%{http_code}",
-            "-F",
-            "reqtype=fileupload",
-            // `time=72h` is LIFETIME_SECS.
-            "-F",
-            "time=72h",
-            "-F",
-            form_file_arg,
-            "--",
-            API_URL,
-        ]
-        .into_iter()
-        .map(str::to_owned),
+        ["--silent", "--show-error", "--max-time", "1800", "-w", "\n%{http_code}"]
+            .into_iter()
+            .map(str::to_owned),
     );
+    for field in host.fields {
+        args.push("-F".to_owned());
+        args.push((*field).to_owned());
+    }
+    args.extend(["-F", form_file_arg, "--", host.api_url].into_iter().map(str::to_owned));
     args
 }
 
@@ -189,11 +222,14 @@ fn truncate_err(text: &str) -> String {
     format!("{truncated}...")
 }
 
-/// Returns true only for a bare HTTPS link hosted on `litter.catbox.moe` with a clean file path
-/// (no `@` userinfo, no port, no query/fragment, no whitespace/control chars, no `..`).
+/// Returns true only for a bare HTTPS link hosted on `litter.catbox.moe` or `files.catbox.moe`
+/// with a clean file path (no `@` userinfo, no port, no query/fragment, no whitespace/control
+/// chars, no `..`).
 #[must_use]
 pub fn is_allowed_link(url: &str) -> bool {
-    let Some(path) = url.strip_prefix(ALLOWED_LINK_PREFIX) else {
+    let Some(path) =
+        url.strip_prefix(LITTERBOX_LINK_PREFIX).or_else(|| url.strip_prefix(CATBOX_LINK_PREFIX))
+    else {
         return false;
     };
     !path.is_empty()
@@ -311,6 +347,16 @@ mod tests {
     }
 
     #[test]
+    fn catbox_links_are_accepted_and_permanent() {
+        let url = "https://files.catbox.moe/6sqy6h.mp4";
+        assert_eq!(parse_response(&format!("{url}\n")), Ok(url.to_string()));
+        assert!(is_permanent(url));
+        assert!(!is_permanent("https://litter.catbox.moe/abc.mp4"));
+        assert!(!is_allowed_link("https://files.catbox.moe.evil.example/a.mp4"));
+        assert!(!is_allowed_link("https://catbox.moe/a.mp4"));
+    }
+
+    #[test]
     fn error_text_and_untrusted_hosts_are_rejected() {
         assert!(matches!(parse_response("<html>oops</html>"), Err(UploadError::Rejected(_))));
         assert!(matches!(parse_response("https://x.moe/a b"), Err(UploadError::Rejected(_))));
@@ -373,7 +419,7 @@ mod tests {
 
     #[test]
     fn curl_args_start_with_q_and_harden_transport() {
-        let up = upload_args(r#"fileToUpload=@"C:\\clips\\a.mp4";filename="a.mp4""#);
+        let up = upload_args(&LITTERBOX, r#"fileToUpload=@"C:\\clips\\a.mp4";filename="a.mp4""#);
         assert_eq!(up.first().map(String::as_str), Some("-q"));
         assert!(up.contains(&"--globoff".to_owned()));
         assert!(up.windows(2).any(|w| w == ["--proto", "=https"]));
@@ -382,7 +428,14 @@ mod tests {
         assert!(up.windows(2).any(|w| w == ["--connect-timeout", "15"]));
         assert!(up.windows(2).any(|w| w == ["--speed-limit", "1024"]));
         assert!(up.windows(2).any(|w| w == ["--speed-time", "30"]));
-        assert_eq!(&up[up.len() - 2..], ["--", API_URL]);
+        assert_eq!(&up[up.len() - 2..], ["--", LITTERBOX.api_url]);
+        assert!(up.windows(2).any(|w| w == ["-F", "time=72h"]));
+
+        // Catbox keeps files forever, so it must not be sent a lifetime.
+        let cat = upload_args(&CATBOX, r#"fileToUpload=@"a.mp4";filename="a.mp4""#);
+        assert_eq!(&cat[cat.len() - 2..], ["--", CATBOX.api_url]);
+        assert!(!cat.iter().any(|a| a.starts_with("time=")));
+        assert!(cat.windows(2).any(|w| w == ["-F", "reqtype=fileupload"]));
 
         let chk = check_args("https://litter.catbox.moe/abc.mp4");
         assert_eq!(chk.first().map(String::as_str), Some("-q"));
