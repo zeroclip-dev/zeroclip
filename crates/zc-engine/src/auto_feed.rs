@@ -41,17 +41,43 @@ struct Cs2Snap {
     round_kills: i64,
     round_hs: i64,
     bomb: String,
+    phase: String,
 }
 
-/// Turns CS2's stream of payloads into events by comparing each with the one before.
+/// One clip a payload asks for. `lead` is how long before now the clip's footage starts, beyond
+/// the usual pre-roll: a round's clip starts at its first kill, and an instant event has none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Cs2Fire {
+    pub(crate) id: &'static str,
+    pub(crate) lead: Duration,
+}
+
+impl Cs2Fire {
+    fn now(id: &'static str) -> Self {
+        Self { id, lead: Duration::ZERO }
+    }
+}
+
+/// The round being played, as far as this player's kills go.
+#[derive(Clone, Copy, Debug)]
+struct Round {
+    kills: i64,
+    headshots: i64,
+    first_kill: Instant,
+}
+
+/// Turns CS2's stream of payloads into events by comparing each with the one before. Kills are
+/// not clipped one by one: a round's kills are counted, and the round is clipped once it ends.
 #[derive(Default)]
 pub(crate) struct Cs2Tracker {
     prev: Option<Cs2Snap>,
+    round: Option<Round>,
 }
 
 impl Cs2Tracker {
-    /// The events one payload caused. `token` is the secret in our config file.
-    pub(crate) fn on_payload(&mut self, body: &str, token: &str) -> Vec<&'static str> {
+    /// The clips one payload caused. `token` is the secret in our config file; `now` is when the
+    /// payload arrived.
+    pub(crate) fn on_payload(&mut self, body: &str, token: &str, now: Instant) -> Vec<Cs2Fire> {
         let Ok(v) = serde_json::from_str::<Value>(body) else { return Vec::new() };
         if v["auth"]["token"].as_str().is_some_and(|t| t != token) {
             return Vec::new();
@@ -64,6 +90,7 @@ impl Cs2Tracker {
         if me != who {
             // Watching someone else: their counters are not ours, and ours restart on return.
             self.prev = None;
+            self.round = None;
             return Vec::new();
         }
         let (state, stats) = (&v["player"]["state"], &v["player"]["match_stats"]);
@@ -79,6 +106,7 @@ impl Cs2Tracker {
             round_kills: n(&state["round_kills"]),
             round_hs: n(&state["round_killhs"]),
             bomb: v["round"]["bomb"].as_str().unwrap_or_default().to_ascii_lowercase(),
+            phase: v["round"]["phase"].as_str().unwrap_or_default().to_ascii_lowercase(),
         };
         let Some(prev) = self.prev.replace(snap.clone()) else { return Vec::new() };
         // A new map or match starts the counters over: that is a new baseline, not events.
@@ -87,36 +115,56 @@ impl Cs2Tracker {
             || snap.deaths < prev.deaths
             || snap.mvps < prev.mvps
         {
+            self.round = None;
             return Vec::new();
         }
         let mut out = Vec::new();
-        if snap.kills > prev.kills {
-            out.push("kill");
+        // The round counter going down means a new round began and we missed the old one's end.
+        let new_round = snap.round_kills < prev.round_kills;
+        if new_round {
+            out.extend(self.end_round(now));
         }
-        if snap.round_hs > prev.round_hs {
-            out.push("headshot");
+        let (base_kills, base_hs) =
+            if new_round { (0, 0) } else { (prev.round_kills, prev.round_hs) };
+        let new_kills = snap.round_kills - base_kills;
+        let new_hs = (snap.round_hs - base_hs).max(0);
+        if new_kills > 0 {
+            let round = self.round.get_or_insert(Round { kills: 0, headshots: 0, first_kill: now });
+            round.kills += new_kills;
+            round.headshots += new_hs;
+        } else if let Some(round) = self.round.as_mut() {
+            round.headshots += new_hs;
         }
-        if snap.round_kills > prev.round_kills {
-            match snap.round_kills {
-                2..=4 => out.push("multi_kill"),
-                5.. => out.push("ace"),
-                _ => {}
-            }
+        if snap.phase == "over" && prev.phase != "over" {
+            out.extend(self.end_round(now));
         }
         if snap.mvps > prev.mvps {
-            out.push("mvp");
+            out.push(Cs2Fire::now("mvp"));
         }
         if snap.bomb != prev.bomb {
             match snap.bomb.as_str() {
-                "planted" => out.push("bomb_planted"),
-                "defused" => out.push("bomb_defused"),
+                "planted" => out.push(Cs2Fire::now("bomb_planted")),
+                "defused" => out.push(Cs2Fire::now("bomb_defused")),
                 _ => {}
             }
         }
         if snap.deaths > prev.deaths {
-            out.push("death");
+            out.push(Cs2Fire::now("death"));
         }
         out
+    }
+
+    /// The clip for the round just finished, if it had kills: one ace for five, a multi-kill for
+    /// two to four, and a kill or headshot for one. It starts at the round's first kill.
+    fn end_round(&mut self, now: Instant) -> Option<Cs2Fire> {
+        let round = self.round.take()?;
+        let id = match round.kills {
+            5.. => "ace",
+            2..=4 => "multi_kill",
+            _ if round.headshots > 0 => "headshot",
+            _ => "kill",
+        };
+        Some(Cs2Fire { id, lead: now.saturating_duration_since(round.first_kill) })
     }
 }
 
@@ -358,12 +406,14 @@ impl Key {
     }
 
     /// Sends `id` to the engine if this feed's profile wants it.
-    fn fire(&self, sink: &Sink, id: &'static str) {
+    /// `lead` moves the clip's start earlier, for a round that began before the event.
+    fn fire(&self, sink: &Sink, id: &'static str, lead: Duration) {
         if self.events.iter().any(|e| e == id) {
+            let lead = i64::try_from(lead.as_secs()).unwrap_or(i64::MAX);
             sink(Command::AutoClip {
                 label: id.to_owned(),
                 at: None,
-                before: Hns::from_secs(i64::from(self.before)),
+                before: Hns::from_secs(i64::from(self.before).saturating_add(lead)),
                 after: Hns::from_secs(i64::from(self.after)),
             });
         }
@@ -387,8 +437,8 @@ impl Feed {
                 AutoGame::Cs2 => {
                     let mut tracker = Cs2Tracker::default();
                     serve_cs2(&flag, |body| {
-                        for id in tracker.on_payload(body, &key.token) {
-                            key.fire(&sink, id);
+                        for fire in tracker.on_payload(body, &key.token, Instant::now()) {
+                            key.fire(&sink, fire.id, fire.lead);
                         }
                     });
                 }
@@ -421,7 +471,7 @@ fn wt_poll(stop: &AtomicBool, key: &Key, sink: &Sink) {
         match wt_get(&format!("/hudmsg?lastEvt=0&lastDmg={last_dmg}")) {
             Ok(body) => {
                 for id in tracker.on_poll(&body, &key.nickname, Instant::now(), window) {
-                    key.fire(sink, id);
+                    key.fire(sink, id, Duration::ZERO);
                 }
                 last_dmg = tracker.last_id.unwrap_or(0);
             }
@@ -470,46 +520,87 @@ mod tests {
     use super::*;
 
     fn cs2(me: &str, who: &str, map: &str, kills: i64, rk: i64, hs: i64, bomb: &str) -> String {
+        cs2_phase(me, who, map, kills, rk, hs, bomb, "live")
+    }
+
+    fn cs2_phase(
+        me: &str,
+        who: &str,
+        map: &str,
+        kills: i64,
+        rk: i64,
+        hs: i64,
+        bomb: &str,
+        phase: &str,
+    ) -> String {
         format!(
             r#"{{"provider":{{"steamid":"{me}"}},"map":{{"name":"{map}"}},
-            "round":{{"phase":"live","bomb":"{bomb}"}},
+            "round":{{"phase":"{phase}","bomb":"{bomb}"}},
             "player":{{"steamid":"{who}","state":{{"round_kills":{rk},"round_killhs":{hs}}},
             "match_stats":{{"kills":{kills},"deaths":1,"mvps":0}}}}}}"#
         )
     }
 
+    fn ids(fires: &[Cs2Fire]) -> Vec<&'static str> {
+        fires.iter().map(|f| f.id).collect()
+    }
+
     #[test]
-    fn cs2_kills_build_up_to_multi_kills_and_an_ace() {
+    fn cs2_five_kills_in_a_round_are_one_ace_from_its_first_kill() {
         let mut t = Cs2Tracker::default();
-        assert!(t.on_payload(&cs2("1", "1", "de_dust2", 0, 0, 0, ""), "").is_empty(), "baseline");
-        assert_eq!(t.on_payload(&cs2("1", "1", "de_dust2", 1, 1, 0, ""), ""), ["kill"]);
-        assert_eq!(
-            t.on_payload(&cs2("1", "1", "de_dust2", 2, 2, 1, ""), ""),
-            ["kill", "headshot", "multi_kill"]
-        );
-        assert_eq!(t.on_payload(&cs2("1", "1", "de_dust2", 2, 2, 1, ""), ""), Vec::<&str>::new());
-        assert_eq!(t.on_payload(&cs2("1", "1", "de_dust2", 5, 5, 1, ""), ""), ["kill", "ace"]);
+        let base = Instant::now();
+        let at = |s: u64| base + Duration::from_secs(s);
+        assert!(t.on_payload(&cs2("1", "1", "m", 0, 0, 0, ""), "", at(0)).is_empty(), "baseline");
+        assert!(t.on_payload(&cs2("1", "1", "m", 1, 1, 0, ""), "", at(10)).is_empty());
+        assert!(t.on_payload(&cs2("1", "1", "m", 2, 2, 1, ""), "", at(12)).is_empty());
+        let five = cs2("1", "1", "m", 5, 5, 1, "");
+        assert!(t.on_payload(&five, "", at(20)).is_empty(), "round still on");
+        let over = cs2_phase("1", "1", "m", 5, 5, 1, "", "over");
+        let ace = Cs2Fire { id: "ace", lead: Duration::from_secs(20) };
+        assert_eq!(t.on_payload(&over, "", at(30)), [ace]);
+        assert!(t.on_payload(&over, "", at(31)).is_empty(), "the round ends once");
+    }
+
+    #[test]
+    fn cs2_a_round_ends_when_the_counter_resets_and_a_kill_is_one_clip_per_round() {
+        let mut t = Cs2Tracker::default();
+        let base = Instant::now();
+        let at = |s: u64| base + Duration::from_secs(s);
+        t.on_payload(&cs2("1", "1", "m", 0, 0, 0, ""), "", at(0));
+        t.on_payload(&cs2("1", "1", "m", 2, 2, 0, ""), "", at(10));
+        // The next round starts without its over phase being seen: the old one is clipped.
+        let next = t.on_payload(&cs2("1", "1", "m", 2, 0, 0, ""), "", at(60));
+        assert_eq!(ids(&next), ["multi_kill"]);
+        assert!(t.on_payload(&cs2("1", "1", "m", 3, 1, 1, ""), "", at(65)).is_empty());
+        let over = cs2_phase("1", "1", "m", 3, 1, 1, "", "over");
+        assert_eq!(ids(&t.on_payload(&over, "", at(70))), ["headshot"]);
     }
 
     #[test]
     fn cs2_bomb_changes_fire_once_and_ignore_case() {
         let mut t = Cs2Tracker::default();
-        t.on_payload(&cs2("1", "1", "m", 0, 0, 0, ""), "");
-        assert_eq!(t.on_payload(&cs2("1", "1", "m", 0, 0, 0, "Planted"), ""), ["bomb_planted"]);
-        assert!(t.on_payload(&cs2("1", "1", "m", 0, 0, 0, "planted"), "").is_empty());
-        assert_eq!(t.on_payload(&cs2("1", "1", "m", 0, 0, 0, "defused"), ""), ["bomb_defused"]);
-        assert!(t.on_payload(&cs2("1", "1", "m", 0, 0, 0, "exploded"), "").is_empty());
+        let now = Instant::now();
+        t.on_payload(&cs2("1", "1", "m", 0, 0, 0, ""), "", now);
+        let planted = cs2("1", "1", "m", 0, 0, 0, "Planted");
+        assert_eq!(ids(&t.on_payload(&planted, "", now)), ["bomb_planted"]);
+        assert!(t.on_payload(&cs2("1", "1", "m", 0, 0, 0, "planted"), "", now).is_empty());
+        let defused = cs2("1", "1", "m", 0, 0, 0, "defused");
+        assert_eq!(ids(&t.on_payload(&defused, "", now)), ["bomb_defused"]);
+        assert!(t.on_payload(&cs2("1", "1", "m", 0, 0, 0, "exploded"), "", now).is_empty());
     }
 
     #[test]
     fn cs2_ignores_spectating_and_resets_on_a_new_map_or_lower_counters() {
         let mut t = Cs2Tracker::default();
-        t.on_payload(&cs2("1", "1", "a", 3, 0, 0, ""), "");
-        assert!(t.on_payload(&cs2("1", "2", "a", 9, 4, 0, ""), "").is_empty(), "someone else");
-        assert!(t.on_payload(&cs2("1", "1", "a", 9, 0, 0, ""), "").is_empty(), "new baseline");
-        assert!(t.on_payload(&cs2("1", "1", "b", 12, 3, 0, ""), "").is_empty(), "new map");
-        assert!(t.on_payload(&cs2("1", "1", "b", 0, 0, 0, ""), "").is_empty(), "counters down");
-        assert_eq!(t.on_payload(&cs2("1", "1", "b", 1, 1, 0, ""), ""), ["kill"]);
+        let now = Instant::now();
+        t.on_payload(&cs2("1", "1", "a", 3, 0, 0, ""), "", now);
+        assert!(t.on_payload(&cs2("1", "2", "a", 9, 4, 0, ""), "", now).is_empty(), "someone else");
+        assert!(t.on_payload(&cs2("1", "1", "a", 9, 0, 0, ""), "", now).is_empty(), "new baseline");
+        assert!(t.on_payload(&cs2("1", "1", "b", 12, 3, 0, ""), "", now).is_empty(), "new map");
+        assert!(t.on_payload(&cs2("1", "1", "b", 0, 0, 0, ""), "", now).is_empty(), "counters down");
+        assert!(t.on_payload(&cs2("1", "1", "b", 1, 1, 0, ""), "", now).is_empty(), "round not over");
+        let over = cs2_phase("1", "1", "b", 1, 1, 0, "", "over");
+        assert_eq!(ids(&t.on_payload(&over, "", now)), ["kill"]);
     }
 
     #[test]
@@ -519,11 +610,12 @@ mod tests {
                 .replace(r#"{"provider""#, &format!(r#"{{"auth":{{"token":"{tok}"}},"provider""#))
         };
         let mut t = Cs2Tracker::default();
-        assert!(t.on_payload(&with("nope"), "secret").is_empty());
+        let now = Instant::now();
+        assert!(t.on_payload(&with("nope"), "secret", now).is_empty());
         assert!(t.prev.is_none(), "a wrong token changes nothing");
-        t.on_payload(&with("secret"), "secret");
+        t.on_payload(&with("secret"), "secret", now);
         assert!(t.prev.is_some());
-        t.on_payload("not json", "secret");
+        t.on_payload("not json", "secret", now);
         assert!(t.prev.is_some());
     }
 
