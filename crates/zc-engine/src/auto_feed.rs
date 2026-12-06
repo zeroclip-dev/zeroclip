@@ -500,8 +500,20 @@ fn siege_round(path: &Path, key: &Key, sink: &Sink, stop: &AtomicBool) {
             .ok()
             .and_then(|d| i64::try_from(d.as_secs()).ok())
             .unwrap_or(0);
-        key.fire_ago(sink, id, secs_ago(now, round.timestamp, at));
+        key.fire_ago(sink, id, secs_ago(now, replay_unix(round.timestamp), at));
     }
+}
+
+/// The replay header's `datetime` is the PC's *local* wall clock, not UTC (checked against real
+/// replays: header 02:06:10, file finished 02:09:32 local). `r6_replay` reads the digits as if
+/// UTC, so shift by the local offset. Without it the timestamp lands hours in the future and
+/// every event reads as "just now" (the clip is cut when the round ends, not at the kill).
+fn replay_unix(naive: i64) -> i64 {
+    let offset = time::OffsetDateTime::from_unix_timestamp(naive)
+        .ok()
+        .and_then(|t| time::UtcOffset::local_offset_at(t).ok())
+        .map_or(0, |o| i64::from(o.whole_seconds()));
+    naive - offset
 }
 
 /// Watches Siege's replay folder until `stop`. Files already there when it starts are old rounds.

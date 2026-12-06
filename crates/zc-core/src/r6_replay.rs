@@ -68,7 +68,8 @@ pub struct Round {
     pub recording_profile_id: String,
     /// Header player id of the recording player.
     pub recording_player_id: u64,
-    /// When the round's prep phase started, UTC unix seconds (header `datetime`).
+    /// When the round's prep phase started: the header `datetime` digits read as if UTC, but the
+    /// game writes the PC's local time, so callers must subtract the local UTC offset.
     pub timestamp: i64,
     /// Round number within the match.
     pub round_number: u32,
