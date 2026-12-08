@@ -35,11 +35,11 @@ use zc_core::ports::SourceError;
 use zc_win::error::WinResultExt;
 
 /// NV12 output textures in flight between the converter and the encoder.
-const RING: usize = 8;
+const RING: usize = 12;
 
-/// Maximum cached video-processor input views (WGC uses a 2-buffer pool plus an optional
+/// Maximum cached video-processor input views (WGC uses a 3-buffer pool plus an optional
 /// tone-map target).
-const INPUT_VIEW_CACHE_CAP: usize = 4;
+const INPUT_VIEW_CACHE_CAP: usize = 6;
 
 /// Lock-free free-slot bitmask shared between [`NvConverter`] and [`crate::encoder::HwEncoder`].
 ///
@@ -389,7 +389,10 @@ impl NvConverter {
             // SAFETY: a GPU copy between two NV12 textures of the same size, on a
             // multithread-protected device. Reading `last` concurrently with the encoder is safe,
             // and `slot` was just acquired as free.
-            unsafe { self.context.CopyResource(&self.textures[slot], &self.textures[last]) };
+            unsafe {
+                self.context.CopyResource(&self.textures[slot], &self.textures[last]);
+                self.context.Flush();
+            };
         }
         self.last = Some(slot);
         self.next = (slot + 1) % self.textures.len();

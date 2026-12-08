@@ -41,6 +41,18 @@ pub enum Command {
         /// Footage to keep after it.
         after: Hns,
     },
+    /// One or more related game events that belong in a single clip (e.g., a multi-kill
+    /// streak or a Siege round cluster). Every `(event_id, ago)` pair is bookmarked at its
+    /// offset (`ago == Hns::ZERO` means just now), the clip covers
+    /// `[earliest - before .. latest + after]`, and its title summarizes all events.
+    AutoClipBatch {
+        /// `(event_id, ago)` pairs.
+        events: Vec<(String, Hns)>,
+        /// Footage to keep before the earliest event.
+        before: Hns,
+        /// Footage to keep after the latest event.
+        after: Hns,
+    },
     /// Start or stop a manual recording.
     ToggleRecording,
     /// Mark this moment of the running recording.

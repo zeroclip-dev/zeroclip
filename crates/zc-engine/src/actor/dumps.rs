@@ -38,10 +38,37 @@ pub(super) struct WaitingRescue {
 /// What a clip IO thread writes, which decides what its end reports.
 #[derive(Debug)]
 pub(super) enum Dump {
-    /// A clip: the user's save, or the watchdog's flush (`Actor::flushing` tells them apart).
-    Clip { game: Option<String>, auto: Option<String>, end: Hns, merge: Option<Merge> },
+    /// A clip: the user's save, an auto clip, or the watchdog's flush (`Actor::flushing` tells them apart).
+    Clip {
+        game: Option<String>,
+        auto: Option<String>,
+        end: Hns,
+        merge: Option<Merge>,
+        auto_merge: Option<AutoMerge>,
+    },
     /// The tracked game died: its window, rescued to a `recovery-*.tmp` file.
     Rescue { game: String, exit_code: u32 },
+}
+
+/// An auto clip that extended the previous auto clip on disk.
+#[derive(Debug)]
+pub(super) struct AutoMerge {
+    pub(super) prev: Option<PathBuf>,
+    pub(super) start: Hns,
+    pub(super) last_event: Hns,
+    pub(super) events: Vec<String>,
+}
+
+/// The last auto clip written to disk, kept so a follow-up event within `join_secs` can merge
+/// into one extended clip.
+#[derive(Clone, Debug)]
+pub(super) struct LastAutoSave {
+    pub(super) start: Hns,
+    pub(super) end: Hns,
+    pub(super) last_event: Hns,
+    pub(super) path: PathBuf,
+    pub(super) events: Vec<String>,
+    pub(super) game: Option<String>,
 }
 
 /// A user save: the save moments the clip holds, and the file it replaces when it merged.
@@ -53,15 +80,20 @@ pub(super) struct Merge {
     pub(super) saves: Vec<Hns>,
 }
 
+/// Maximum number of queued non-joining auto clips waiting behind `auto_pending`.
+const MAX_AUTO_QUEUE: usize = 16;
+
 /// An auto clip waiting for the footage after its event, all in the DVR's own time. Events that
 /// come close together join it instead of starting another.
 pub(super) struct AutoPending {
-    /// The most notable event so far, which names the clip.
-    pub(super) event: String,
+    /// All event ids included in this clip.
+    pub(super) events: Vec<String>,
     /// Where the clip starts: `before` the first event.
     pub(super) start: Hns,
     /// Where the clip ends: `after` the last event.
     pub(super) end: Hns,
+    /// When the earliest event happened.
+    pub(super) first: Hns,
     /// When the latest event happened.
     pub(super) last: Hns,
     /// When the footage up to `end` exists, on the wall clock.
@@ -69,27 +101,61 @@ pub(super) struct AutoPending {
 }
 
 impl AutoPending {
-    /// Joins an event that happened at `at` if it is within `window` of the last one: the clip
-    /// grows to cover it, and is named for the more notable of the two. Returns whether it joined.
-    pub(super) fn join(
+    /// Summarized display title for all events in this clip.
+    pub(super) fn title(&self) -> String {
+        auto_clip::summarize_events(&self.events)
+    }
+
+    /// Joins a batch of events `[batch_first..=batch_last]` if within `window` of `[first..=last]`
+    /// and the resulting clip stays within `max_span`. Returns whether it joined.
+    #[expect(clippy::too_many_arguments, reason = "pure join check over DVR timestamps")]
+    pub(super) fn join_batch(
         &mut self,
-        event: String,
-        at: Hns,
+        events: &[String],
+        batch_first: Hns,
+        batch_last: Hns,
         before: Hns,
         after: Hns,
         window: Hns,
+        max_span: Hns,
     ) -> bool {
-        let gap = if at > self.last { at - self.last } else { self.last - at };
+        let gap = if batch_first > self.last {
+            batch_first - self.last
+        } else if self.first > batch_last {
+            self.first - batch_last
+        } else {
+            Hns::ZERO
+        };
         if gap > window {
             return false;
         }
-        self.last = self.last.max(at);
-        self.start = self.start.min(at.saturating_sub(before));
-        self.end = self.end.max(at + after);
-        if auto_clip::more_notable(&self.event, &event) != self.event {
-            self.event = event;
+        let new_start = self.start.min(batch_first.saturating_sub(before));
+        let new_end = self.end.max(batch_last + after);
+        if max_span > Hns::ZERO && (new_end - new_start) > max_span {
+            return false;
         }
+        self.first = self.first.min(batch_first);
+        self.last = self.last.max(batch_last);
+        self.start = new_start;
+        self.end = new_end;
+        self.events.extend(events.iter().cloned());
         true
+    }
+}
+
+/// Removes a superseded clip and its `.bookmarks`, `.game`, and `.zc-plain.mp4` sidecars,
+/// retrying briefly if background remuxing or indexing holds the file open on Windows.
+fn remove_superseded_clip(prev: &PathBuf) {
+    let _ = std::fs::remove_file(zc_core::bookmarks::sidecar(prev));
+    zc_core::game_tag::remove(prev);
+    let _ = std::fs::remove_file(prev.with_extension("zc-plain.mp4"));
+    for attempt in 0..6 {
+        match std::fs::remove_file(prev) {
+            Ok(()) => return,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+            Err(_) if attempt < 5 => thread::sleep(Duration::from_millis(50)),
+            Err(_) => return,
+        }
     }
 }
 
@@ -385,9 +451,16 @@ impl Actor {
         }
     }
 
-    /// Keeps a marker at `dvr_at` for the clips cut from the buffer.
+    /// Keeps a marker at `dvr_at` for the clips cut from the buffer, deduping identical
+    /// `(kind, dvr_at)` within 100 ms.
     pub(super) fn remember_marker(&mut self, kind: Option<String>, dvr_at: Hns) {
         const KEEP: usize = 256;
+        let dup = self.markers.iter().rev().take(8).any(|m| {
+            m.kind == kind && (m.at - dvr_at).ticks().abs() <= Hns::from_millis(100).ticks()
+        });
+        if dup {
+            return;
+        }
         if self.markers.len() >= KEEP {
             self.markers.remove(0);
         }
@@ -567,42 +640,89 @@ impl Actor {
             }
             _ => (self.status.buffer_window, Merge { prev: None, saves: vec![end] }),
         };
-        self.spawn_clip("clip".into(), window, video, Some(end), None, Some(merge))
+        self.spawn_clip("clip".into(), window, video, Some(end), None, Some(merge), None)
     }
 
-    /// Starts the auto clip an event asks for, or joins the event to the one already waiting. The
-    /// event happened at `at` in the DVR's time, or just now. The clip is cut once the footage
-    /// `after` it exists, which is at once for an event that is long past.
-    pub(super) fn on_auto_clip(&mut self, event: String, at: Option<Hns>, before: Hns, after: Hns) {
+    /// Subtracts time spent with capture paused (e.g., alt-tabbed during scoreboard) from a
+    /// wall-clock `ago` so late `AutoClipAgo` events still land at the right DVR timestamp.
+    pub(super) fn adjust_ago_for_pause(&self, ago: Hns) -> Hns {
+        let Some(paused_at) = self.capture_paused_since else {
+            return ago;
+        };
+        let paused_hns = Hns::from(Instant::now().saturating_duration_since(paused_at));
+        ago.saturating_sub(paused_hns)
+    }
+
+    /// Buffers or joins one or more auto-clip events `[ (event_id, dvr_at) ]`.
+    pub(super) fn on_auto_batch(&mut self, events: Vec<(String, Hns)>, before: Hns, after: Hns) {
         let a = &self.settings.auto_clips;
-        if !a.enabled || !self.settings.dvr.enabled || self.video_track.is_none() {
+        if !a.enabled
+            || !self.settings.dvr.enabled
+            || self.video_track.is_none()
+            || events.is_empty()
+        {
             return;
         }
         let join = Hns::from_secs(i64::from(a.join_secs));
         let buffered_to = self.recorder.video_end();
-        let at = at.unwrap_or(buffered_to);
-        match &mut self.auto_pending {
-            // A later event that doesn't join is dropped: one auto clip at a time.
-            Some(pending) => {
-                if join > Hns::ZERO && pending.join(event, at, before, after, join) {
-                    pending.due = Instant::now() + wait_for(pending.end, buffered_to);
-                }
+        let max_span = self.status.buffer_window.max(before + after);
+
+        let mut ids = Vec::with_capacity(events.len());
+        let mut batch_first = events[0].1;
+        let mut batch_last = events[0].1;
+        for (id, at) in events {
+            self.note_marker(Some(id.clone()), at);
+            batch_first = batch_first.min(at);
+            batch_last = batch_last.max(at);
+            ids.push(id);
+        }
+
+        if let Some(pending) = &mut self.auto_pending {
+            if join > Hns::ZERO
+                && pending.join_batch(&ids, batch_first, batch_last, before, after, join, max_span)
+            {
+                pending.due = Instant::now() + wait_for(pending.end, buffered_to);
+                return;
             }
-            None => {
-                let end = at + after;
-                self.auto_pending = Some(AutoPending {
-                    event,
-                    start: at.saturating_sub(before),
+            if let Some(last_q) = self.auto_queue.back_mut()
+                && join > Hns::ZERO
+                && last_q.join_batch(&ids, batch_first, batch_last, before, after, join, max_span)
+            {
+                last_q.due = Instant::now() + wait_for(last_q.end, buffered_to);
+                return;
+            }
+            if self.auto_queue.len() < MAX_AUTO_QUEUE {
+                let end = batch_last + after;
+                self.auto_queue.push_back(AutoPending {
+                    events: ids,
+                    start: batch_first.saturating_sub(before),
                     end,
-                    last: at,
+                    first: batch_first,
+                    last: batch_last,
                     due: Instant::now() + wait_for(end, buffered_to),
                 });
             }
+        } else {
+            let end = batch_last + after;
+            self.auto_pending = Some(AutoPending {
+                events: ids,
+                start: batch_first.saturating_sub(before),
+                end,
+                first: batch_first,
+                last: batch_last,
+                due: Instant::now() + wait_for(end, buffered_to),
+            });
         }
     }
 
-    /// Cuts the waiting auto clip, from where it starts to where its last event's footage ends.
+    /// Cuts the waiting auto clip, from where it starts to where its last event's footage ends,
+    /// merging into the previous auto clip on disk when within `join_secs`.
     pub(super) fn finish_auto_clip(&mut self, now: Instant) {
+        if !self.settings.dvr.enabled || !self.settings.auto_clips.enabled {
+            self.auto_pending = None;
+            self.auto_queue.clear();
+            return;
+        }
         // One dump at a time: a save already being written finishes first.
         if self.saving.is_some() {
             if let Some(pending) = &mut self.auto_pending {
@@ -611,21 +731,76 @@ impl Actor {
             return;
         }
         let Some(pending) = self.auto_pending.take() else { return };
+        self.auto_pending = self.auto_queue.pop_front();
         let Some(video) = self.video_track.clone() else { return };
-        if !self.settings.dvr.enabled {
+
+        let video_end = self.recorder.video_end();
+        let buffer_oldest = video_end.saturating_sub(self.recorder.buffered());
+        let join = Hns::from_secs(i64::from(self.settings.auto_clips.join_secs));
+        let active_game = self.active_game_name();
+        let max_span = self.status.buffer_window.max(pending.end.saturating_sub(pending.start));
+
+        let can_merge = self.last_auto.as_ref().filter(|last| {
+            if join <= Hns::ZERO || last.game != active_game || !last.path.exists() {
+                return false;
+            }
+            if last.start < buffer_oldest {
+                return false;
+            }
+            let gap = if pending.first > last.last_event {
+                pending.first - last.last_event
+            } else if last.last_event > pending.last {
+                // Past-anchored events arriving out of order must not merge across huge gaps.
+                last.last_event - pending.last
+            } else {
+                Hns::ZERO
+            };
+            let overlaps = pending.start <= last.end && pending.end >= last.start;
+            if gap > join && !overlaps {
+                return false;
+            }
+            let merged_start = last.start.min(pending.start);
+            let merged_end = last.end.max(pending.end).min(video_end);
+            merged_end > merged_start && (merged_end - merged_start) <= max_span
+        });
+
+        let (start, end, events, prev) = match can_merge {
+            Some(last) => {
+                let mut combined = last.events.clone();
+                combined.extend(pending.events.iter().cloned());
+                (
+                    last.start.min(pending.start),
+                    last.end.max(pending.end).min(video_end),
+                    combined,
+                    Some(last.path.clone()),
+                )
+            }
+            None => (pending.start, pending.end.min(video_end), pending.events.clone(), None),
+        };
+
+        if end <= start {
             return;
         }
-        let end = pending.end.min(self.recorder.video_end());
-        if end <= pending.start {
-            return;
-        }
-        let label = auto_clip::file_label(&pending.event);
-        self.spawn_clip(label, end - pending.start, video, Some(end), Some(pending.event), None);
+        let title = auto_clip::summarize_events(&events);
+        let label = auto_clip::file_label(&title);
+        let auto_merge = AutoMerge {
+            prev,
+            start,
+            last_event: pending.last.max(
+                self.last_auto
+                    .as_ref()
+                    .filter(|_| can_merge.is_some())
+                    .map_or(pending.last, |l| l.last_event),
+            ),
+            events,
+        };
+        self.spawn_clip(label, end - start, video, Some(end), Some(title), None, Some(auto_merge));
     }
 
     /// Starts the clip IO thread, which snapshots the last `window` of the DVR and writes it to a
     /// new `label` file, then reports `Msg::ClipWritten`. Returns whether the thread started; if
     /// not, the error has been reported.
+    #[expect(clippy::too_many_arguments, reason = "internal clip IO spawner")]
     fn spawn_clip(
         &mut self,
         label: String,
@@ -634,6 +809,7 @@ impl Actor {
         end: Option<Hns>,
         auto: Option<String>,
         merge: Option<Merge>,
+        auto_merge: Option<AutoMerge>,
     ) -> bool {
         let game = self.active_game_name();
         let (tracks, cfg) = self.dump_output(video, Some(window), game.as_deref());
@@ -646,10 +822,13 @@ impl Actor {
             Duration::ZERO
         };
         let recorder = Arc::clone(&self.recorder);
-        let prev = merge.as_ref().and_then(|m| m.prev.clone());
+        let prev = merge
+            .as_ref()
+            .and_then(|m| m.prev.clone())
+            .or_else(|| auto_merge.as_ref().and_then(|m| m.prev.clone()));
         let merge_saves = merge.as_ref().filter(|m| m.prev.is_some()).map(|m| m.saves.clone());
         let markers = self.markers.clone();
-        self.spawn_dump(Dump::Clip { game, auto, end, merge }, move || {
+        self.spawn_dump(Dump::Clip { game, auto, end, merge, auto_merge }, move || {
             if !catch_up.is_zero() {
                 thread::sleep(catch_up);
             }
@@ -678,8 +857,7 @@ impl Actor {
             if let Some(prev) = prev
                 && std::fs::metadata(path).is_ok_and(|m| m.len() > 0)
             {
-                let _ = std::fs::remove_file(&prev);
-                let _ = std::fs::remove_file(zc_core::bookmarks::sidecar(&prev));
+                remove_superseded_clip(&prev);
             }
             Ok(written)
         })
@@ -763,8 +941,15 @@ impl Actor {
             Some(video) if self.settings.dvr.enabled => {
                 // The whole buffer, not the profile's window: the ring may hold more, and all of
                 // it is about to be cleared.
-                self.flushing =
-                    self.spawn_clip("recovered".into(), Hns(i64::MAX), video, None, None, None);
+                self.flushing = self.spawn_clip(
+                    "recovered".into(),
+                    Hns(i64::MAX),
+                    video,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
                 (!self.flushing).then_some(HealthEvent::Flushed)
             }
             _ => Some(HealthEvent::Flushed),
@@ -788,8 +973,8 @@ impl Actor {
             std::mem::take(&mut self.flushing) || std::mem::take(&mut self.flush_deferred);
         match dump {
             Dump::Rescue { game, exit_code } => self.on_rescue_written(game, exit_code, result),
-            Dump::Clip { game, auto, end, merge } => {
-                self.on_dump_written(flushed, game, auto, end, merge, result);
+            Dump::Clip { game, auto, end, merge, auto_merge } => {
+                self.on_dump_written(flushed, game, auto, end, merge, auto_merge, result);
                 // The save the user chose for a closed game is written (or failed): start fresh.
                 if self.exit_saving {
                     self.finish_exit();
@@ -843,6 +1028,7 @@ impl Actor {
     }
 
     /// Reports a written clip or flush.
+    #[expect(clippy::too_many_arguments, reason = "internal completion handler")]
     fn on_dump_written(
         &mut self,
         flushed: bool,
@@ -850,6 +1036,7 @@ impl Actor {
         auto: Option<String>,
         end: Hns,
         merge: Option<Merge>,
+        auto_merge: Option<AutoMerge>,
         result: Result<(PathBuf, Hns), ClipError>,
     ) {
         match result {
@@ -861,6 +1048,18 @@ impl Actor {
                 if let Some(Merge { prev, saves }) = merge {
                     merged = prev.is_some();
                     self.last_save = Some(LastSave { start, at: end, path: path.clone(), saves });
+                }
+                if let Some(AutoMerge { prev, start: auto_start, last_event, events }) = auto_merge
+                {
+                    merged = merged || prev.is_some();
+                    self.last_auto = Some(LastAutoSave {
+                        start: auto_start.max(start),
+                        end,
+                        last_event,
+                        path: path.clone(),
+                        events,
+                        game: game.clone(),
+                    });
                 }
                 if flushed {
                     self.emit(EngineEvent::Warning(format!(

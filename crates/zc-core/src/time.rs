@@ -154,13 +154,21 @@ const EARLY_SLACK_DIVISOR: i64 = 4;
 pub struct FramePacer {
     interval: Hns,
     next_due: Option<Hns>,
+    /// True once `repeat_due` has started filling a genuinely static screen; reset when a real
+    /// frame is accepted. Prevents normal WGC delivery jitter from triggering a fake repeat that
+    /// steals the next real frame's slot.
+    static_repeating: bool,
 }
 
 impl FramePacer {
     /// A pacer for `fps` frames per second (at least 1).
     #[must_use]
     pub fn new(fps: u32) -> Self {
-        Self { interval: Hns(Hns::PER_SECOND / i64::from(fps.max(1))), next_due: None }
+        Self {
+            interval: Hns(Hns::PER_SECOND / i64::from(fps.max(1))),
+            next_due: None,
+            static_repeating: false,
+        }
     }
 
     /// The time between frames.
@@ -171,6 +179,15 @@ impl FramePacer {
 
     /// Whether to encode a frame captured at `t`. Frames arrive in time order.
     pub fn accept(&mut self, t: Hns) -> bool {
+        if self.advance_grid(t) {
+            self.static_repeating = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn advance_grid(&mut self, t: Hns) -> bool {
         let slack = Hns(self.interval.ticks() / EARLY_SLACK_DIVISOR);
         if let Some(due) = self.next_due
             && t + slack < due
@@ -188,17 +205,21 @@ impl FramePacer {
     /// Called on a timer: if the current slot went unfilled by `now`, returns the
     /// timestamp at which to re-submit the previous frame, and books that slot.
     ///
-    /// The repeat lands on the frame grid when the timer is on time, or at `now`
-    /// after a longer stall, so a stall never produces a burst of repeats.
+    /// While real frames are arriving, waits 2 full frame intervals past `due` before
+    /// concluding the screen went static so normal WGC latency never causes a duplicate frame
+    /// to steal a real frame's slot. Once repeating on a static screen, fills every grid slot
+    /// smoothly at `due + slack`.
     pub fn repeat_due(&mut self, now: Hns) -> Option<Hns> {
         let due = self.next_due?;
         let slack = Hns(self.interval.ticks() / EARLY_SLACK_DIVISOR);
-        // Give a real frame until a little after its slot before repeating.
-        if now < due + slack {
+        let threshold =
+            if self.static_repeating { due + slack } else { due + Hns(self.interval.ticks() * 2) };
+        if now < threshold {
             return None;
         }
+        self.static_repeating = true;
         let t = if now - due >= self.interval { now } else { due };
-        self.accept(t);
+        self.advance_grid(t);
         Some(t)
     }
 }
@@ -463,11 +484,26 @@ mod tests {
         let i = pacer.interval();
         assert!(pacer.accept(Hns::ZERO));
         assert_eq!(pacer.repeat_due(i), None, "the slot isn't late yet");
-        // A timer ticking mid-slot fills every slot, stamped on the grid.
-        for k in 1..=59 {
-            let now = Hns(k * i.ticks() + i.ticks() / 2);
-            assert_eq!(pacer.repeat_due(now), Some(Hns(k * i.ticks())));
+        // First static repeat waits 2 intervals past `due`, then enters static mode.
+        assert_eq!(pacer.repeat_due(Hns(i.ticks() * 3)), Some(Hns(i.ticks() * 3)));
+        // Once static, a timer ticking mid-slot fills every grid slot.
+        let base = Hns(i.ticks() * 4);
+        for k in 0..55 {
+            let slot = base + Hns(k * i.ticks());
+            let now = slot + Hns(i.ticks() / 2);
+            assert_eq!(pacer.repeat_due(now), Some(slot));
         }
+    }
+
+    #[test]
+    fn frame_pacer_does_not_steal_real_frames_on_slight_delay() {
+        let mut pacer = FramePacer::new(30);
+        let i = pacer.interval();
+        assert!(pacer.accept(Hns::ZERO));
+        // A real frame delayed by 8 ms past `due` must not trigger a repeat.
+        let slightly_late = i + Hns::from_millis(8);
+        assert_eq!(pacer.repeat_due(slightly_late), None);
+        assert!(pacer.accept(slightly_late), "delayed real frame must still be accepted");
     }
 
     #[test]

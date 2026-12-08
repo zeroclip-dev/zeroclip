@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::E_NOTIMPL;
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Media::MediaFoundation::{
-    CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
+    CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate,
+    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQualityVsSpeed,
     CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
     CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncMPVSceneDetection, CODECAPI_AVEncVideoForceKeyFrame,
     CODECAPI_AVLowLatencyMode, ICodecAPI, IMF2DBuffer, IMFActivate, IMFAsyncCallback,
@@ -322,13 +323,16 @@ impl HwEncoder {
                 .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)
                 .context("MFT_MESSAGE_SET_D3D_MANAGER")?;
 
-            // Rate control and GOP before the media types, as FFmpeg's mfenc does.
+            // Rate control and GOP before the media types, as FFmpeg's mfenc does. Some MFTs
+            // (e.g. NVIDIA HEVC) only accept certain CodecAPI properties after `SetInputType`, so
+            // any property rejected here is retried once after types are negotiated.
             let codec_api: ICodecAPI = transform.cast().context("ICodecAPI")?;
             let gop = gop_frames(config.fps, config.keyframe_interval);
             codec_api
                 .SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(gop))
                 .context("CODECAPI_AVEncMPVGOPSize")?; // A fixed GOP is required.
-            let optional: [(&GUID, VARIANT, &str); 6] = [
+            let vbv_bytes = (config.max_bitrate_bps / 8).max(64 * 1024);
+            let optional: [(&GUID, VARIANT, &str); 8] = [
                 (
                     &CODECAPI_AVEncCommonRateControlMode,
                     VARIANT::from(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32),
@@ -344,6 +348,8 @@ impl HwEncoder {
                     VARIANT::from(config.max_bitrate_bps),
                     "max bitrate",
                 ),
+                (&CODECAPI_AVEncCommonBufferSize, VARIANT::from(vbv_bytes), "VBV buffer size"),
+                (&CODECAPI_AVEncCommonQualityVsSpeed, VARIANT::from(33u32), "quality vs speed"),
                 (&CODECAPI_AVEncMPVDefaultBPictureCount, VARIANT::from(0u32), "no B-frames"),
                 (&CODECAPI_AVLowLatencyMode, VARIANT::from(true), "low latency"),
                 (
@@ -352,9 +358,10 @@ impl HwEncoder {
                     "no scene detection",
                 ),
             ];
+            let mut deferred = Vec::new();
             for (api, value, what) in &optional {
                 if let Err(e) = codec_api.SetValue(*api, value) {
-                    tracing::warn!(%e, setting = what, "encoder ignored a setting");
+                    deferred.push((*api, value, *what, e));
                 }
             }
 
@@ -392,6 +399,11 @@ impl HwEncoder {
             transform.SetOutputType(0, &output, 0).context("SetOutputType")?;
             let input = video_type(&MFVideoFormat_NV12).context("encoder input type")?;
             transform.SetInputType(0, &input, 0).context("SetInputType")?;
+            for (api, value, what, _) in deferred {
+                if let Err(e) = codec_api.SetValue(api, value) {
+                    tracing::debug!(%e, setting = what, "encoder ignored a setting");
+                }
+            }
 
             let info = transform.GetOutputStreamInfo(0).context("GetOutputStreamInfo")?;
             if info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 == 0 {

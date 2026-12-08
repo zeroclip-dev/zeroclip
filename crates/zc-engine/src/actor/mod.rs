@@ -4,7 +4,7 @@ mod settings;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
@@ -35,7 +35,9 @@ use crate::auto_feed::{Feeds, Sink};
 use crate::disk_dvr::Persister;
 use crate::recorder::{Recorder, RecorderStats};
 
-use self::dumps::{ActiveRecording, AutoPending, ClipError, Dump, WaitingRescue, past_anchor};
+use self::dumps::{
+    ActiveRecording, AutoPending, ClipError, Dump, LastAutoSave, WaitingRescue, past_anchor,
+};
 #[cfg(test)]
 use self::dumps::{RING_RETRIES, file_stamp, save_clip_file, wait_for, write_streamed};
 use self::focus::{Candidate, Focus, GameCapture, PauseGrace, PendingFocus, PendingKind, Tracked};
@@ -207,6 +209,9 @@ impl Engine {
             exit_saving: false,
             feeds: Feeds::default(),
             auto_pending: None,
+            auto_queue: VecDeque::new(),
+            last_auto: None,
+            capture_paused_since: None,
             markers: Vec::new(),
             last_save: None,
         };
@@ -396,6 +401,12 @@ struct Actor {
     feeds: Feeds,
     /// The auto clip waiting for its footage after the event, if any.
     auto_pending: Option<AutoPending>,
+    /// Queued non-joining auto clips waiting behind `auto_pending`.
+    auto_queue: VecDeque<AutoPending>,
+    /// The last auto clip written, so a close follow-up event can merge into one extended clip.
+    last_auto: Option<LastAutoSave>,
+    /// When capture paused while keeping the DVR buffer (used to adjust late `AutoClipAgo`).
+    capture_paused_since: Option<Instant>,
     /// Recent bookmarks and auto clip events in the DVR's time, for the clips cut from the buffer.
     /// ponytail: a capture restart that clears the DVR leaves stale entries; the window filter
     /// drops most, a per-restart clear is the upgrade.
@@ -462,19 +473,32 @@ impl Actor {
             if let (false, Some(prompt)) = (self.exit_saving, self.exit_prompt.as_ref()) {
                 wake = wake.min(prompt.due());
             }
-            let msg = match rx.recv_timeout(wake.saturating_duration_since(now)) {
+            let mut msg = match rx.recv_timeout(wake.saturating_duration_since(now)) {
                 Ok(msg) => msg,
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => break,
             };
-            tracing::trace!(?msg, "engine message");
-            match msg {
-                Msg::Command(Command::Shutdown) => break,
-                Msg::Command(command) => self.on_command(command),
-                Msg::Os(event) => self.on_os_event(event),
-                Msg::Health(event) => self.on_health(event),
-                Msg::RecordingEnded(result) => self.on_recording_ended(result),
-                Msg::ClipWritten(dump, result) => self.on_clip_written(dump, result),
+            loop {
+                tracing::trace!(?msg, "engine message");
+                match msg {
+                    Msg::Command(Command::Shutdown) => {
+                        self.stop_sources();
+                        self.finish_recording();
+                        self.finish_dumps();
+                        drop(self.persister.take());
+                        tracing::info!("engine stopped");
+                        return;
+                    }
+                    Msg::Command(command) => self.on_command(command),
+                    Msg::Os(event) => self.on_os_event(event),
+                    Msg::Health(event) => self.on_health(event),
+                    Msg::RecordingEnded(result) => self.on_recording_ended(result),
+                    Msg::ClipWritten(dump, result) => self.on_clip_written(dump, result),
+                }
+                match rx.try_recv() {
+                    Ok(next) => msg = next,
+                    Err(_) => break,
+                }
             }
         }
         self.stop_sources();
@@ -495,6 +519,11 @@ impl Actor {
     fn clear_dvr(&mut self) {
         self.recorder.clear();
         self.auto_pending = None;
+        self.auto_queue.clear();
+        self.last_auto = None;
+        self.last_save = None;
+        self.capture_paused_since = None;
+        self.markers.clear();
     }
 
     fn publish_status(&self) {
@@ -516,17 +545,28 @@ impl Actor {
             }
             Command::AutoClip { label, at, before, after } => {
                 let at = at.unwrap_or_else(|| self.recorder.video_end());
-                self.note_marker(Some(label.clone()), at);
-                self.on_auto_clip(label, Some(at), before, after)
+                self.on_auto_batch(vec![(label, at)], before, after);
             }
             Command::AutoClipAgo { label, ago, before, after } => {
-                // A buffer that doesn't reach back that far no longer holds the event.
-                match past_anchor(self.recorder.video_end(), ago) {
-                    Some(at) => {
-                        self.note_marker(Some(label.clone()), at);
-                        self.on_auto_clip(label, Some(at), before, after);
-                    }
+                let adj = self.adjust_ago_for_pause(ago);
+                match past_anchor(self.recorder.video_end(), adj) {
+                    Some(at) => self.on_auto_batch(vec![(label, at)], before, after),
                     None => tracing::info!(%label, "auto clip event is older than the buffer"),
+                }
+            }
+            Command::AutoClipBatch { events, before, after } => {
+                let video_end = self.recorder.video_end();
+                let mut anchored = Vec::with_capacity(events.len());
+                for (label, ago) in events {
+                    let adj = self.adjust_ago_for_pause(ago);
+                    if let Some(at) = past_anchor(video_end, adj) {
+                        anchored.push((label, at));
+                    } else {
+                        tracing::info!(%label, "auto clip event is older than the buffer");
+                    }
+                }
+                if !anchored.is_empty() {
+                    self.on_auto_batch(anchored, before, after);
                 }
             }
             Command::FocusChoice(choice) => self.on_focus_choice(choice),
@@ -557,6 +597,11 @@ impl Actor {
                 let audio_restart = audio_restart_needed(&self.settings.audio, &settings.audio);
                 let dvr_toggled = self.settings.dvr.enabled != settings.dvr.enabled;
                 self.settings = *settings;
+                if !self.settings.auto_clips.enabled {
+                    self.auto_pending = None;
+                    self.auto_queue.clear();
+                    self.last_auto = None;
+                }
                 self.sync_auto_feeds();
                 if dvr_toggled {
                     self.toggle_dvr();

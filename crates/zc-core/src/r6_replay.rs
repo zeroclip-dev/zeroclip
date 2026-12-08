@@ -59,6 +59,9 @@ pub struct Kill {
     pub clock_secs: u32,
     /// True when the bomb had already been planted, so `clock_secs` is the defuse countdown.
     pub post_plant: bool,
+    /// Seconds after [`Round::timestamp`] when this kill happened, computed using the round's
+    /// detected prep/action/post-plant phase timings.
+    pub offset_secs: u32,
 }
 
 /// One parsed round.
@@ -106,25 +109,33 @@ const KILL: &[u8] = &[0x22, 0xD9, 0x13, 0x3C, 0xBA];
 
 /// Parse one `.rec` file.
 pub fn parse_round(data: &[u8]) -> Result<Round, ReplayError> {
-    let (header, body) = if data.starts_with(&ZSTD_MAGIC) {
+    if data.starts_with(&ZSTD_MAGIC) {
         // Before Y8S4 the whole file is zstd and the header is inside it.
         let all = decompress(data)?;
         let mut cur = Cursor::new(&all);
         let header = read_header(&mut cur)?;
-        let rest = all[cur.pos..].to_vec();
-        (header, rest)
+        if header.code < Y9S1_UPDATE3 {
+            return Err(ReplayError::TooOld(header.code));
+        }
+        let mut scanner = BodyScanner::new(header);
+        scanner.scan_slice(&all[cur.pos..], true);
+        Ok(scanner.finish())
     } else if data.starts_with(b"diss") {
-        // Y8S4+: plain header, then zstd frames back to back.
+        // Y8S4+: plain header, then zstd frames back to back. Stream frame-by-frame so a 70+ MiB
+        // replay never hits a low whole-buffer cap or allocates the entire decompressed body.
         let mut cur = Cursor::new(data);
         let header = read_header(&mut cur)?;
-        (header, decompress(&data[cur.pos..])?)
+        if header.code < Y9S1_UPDATE3 {
+            return Err(ReplayError::TooOld(header.code));
+        }
+        let mut scanner = BodyScanner::new(header);
+        stream_scan(&data[cur.pos..], MAX_DECOMPRESSED, |chunk, is_last| {
+            scanner.feed(chunk, is_last);
+        })?;
+        Ok(scanner.finish())
     } else {
-        return Err(ReplayError::NotReplay);
-    };
-    if header.code < Y9S1_UPDATE3 {
-        return Err(ReplayError::TooOld(header.code));
+        Err(ReplayError::NotReplay)
     }
-    Ok(scan_body(header, &body))
 }
 
 /// Username of the player who recorded the replay: matched by player id first, then by
@@ -164,25 +175,18 @@ pub fn event_offset_secs(clock_secs: u32, plant_clock: Option<u32>) -> u32 {
 /// The local player's kills as `(offset secs after the timestamp, headshot)`.
 pub fn local_kills(round: &Round) -> Vec<(u32, bool)> {
     let Some(me) = local_username(round) else { return Vec::new() };
-    round
-        .kills
-        .iter()
-        .filter(|k| k.killer == me)
-        .map(|k| {
-            (
-                event_offset_secs(k.clock_secs, k.post_plant.then_some(round.plant).flatten()),
-                k.headshot,
-            )
-        })
-        .collect()
+    round.kills.iter().filter(|k| k.killer == me).map(|k| (k.offset_secs, k.headshot)).collect()
 }
 
 // ---------------------------------------------------------------------------------------
 // Decompression
 // ---------------------------------------------------------------------------------------
 
-/// Maximum decompressed bytes read from a single replay file (64 MiB), guarding against bombs.
-const MAX_DECOMPRESSED: usize = 64 << 20;
+/// Maximum decompressed bytes read from a single replay file (256 MiB), guarding against bombs
+/// while comfortably covering full-length ranked/overtime rounds (commonly 60–90+ MiB).
+const MAX_DECOMPRESSED: usize = 256 << 20;
+/// Maximum consecutive false `ZSTD_MAGIC` hits before giving up.
+const MAX_BAD_MAGICS: usize = 32;
 
 /// Decode zstd frames laid end to end, ignoring bytes between frames (r6-dissect scans for
 /// the magic the same way). Decoding stops at the first bad frame once some data is out: a
@@ -193,29 +197,71 @@ fn decompress(data: &[u8]) -> Result<Vec<u8>, ReplayError> {
 
 fn decompress_limited(data: &[u8], limit: usize) -> Result<Vec<u8>, ReplayError> {
     let mut out = Vec::new();
-    let mut pos = 0;
+    stream_scan(data, limit, |chunk, _| out.extend_from_slice(chunk))?;
+    Ok(out)
+}
+
+fn stream_scan(
+    data: &[u8],
+    limit: usize,
+    mut on_chunk: impl FnMut(&[u8], bool),
+) -> Result<usize, ReplayError> {
+    let mut total = 0usize;
+    let mut pos = 0usize;
+    let mut bad_magics = 0usize;
+    let mut last_err: Option<ReplayError> = None;
+    let mut frame_buf = Vec::new();
+
     while let Some(i) = find(&data[pos..], &ZSTD_MAGIC) {
-        let remaining = limit.saturating_sub(out.len());
+        let remaining = limit.saturating_sub(total);
         if remaining == 0 {
             break;
         }
         let mut src: &[u8] = &data[pos + i..];
         let before = src.len();
+        frame_buf.clear();
         let res = StreamingDecoder::new(&mut src)
             .map_err(|e| ReplayError::Zstd(format!("{e:?}")))
             .and_then(|dec| {
                 dec.take(remaining as u64)
-                    .read_to_end(&mut out)
+                    .read_to_end(&mut frame_buf)
                     .map(|_| ())
                     .map_err(|e| ReplayError::Zstd(e.to_string()))
             });
         match res {
-            Ok(()) => pos += i + (before - src.len()).max(ZSTD_MAGIC.len()),
-            Err(_) if !out.is_empty() => break,
-            Err(e) => return Err(e),
+            Ok(()) => {
+                bad_magics = 0;
+                if !frame_buf.is_empty() {
+                    total += frame_buf.len();
+                    on_chunk(&frame_buf, false);
+                }
+                pos += i + (before - src.len()).max(ZSTD_MAGIC.len());
+            }
+            Err(e) => {
+                last_err = Some(e);
+                bad_magics += 1;
+                if total > 0 && bad_magics >= MAX_BAD_MAGICS {
+                    break;
+                }
+                if total > 0 && pos + i + ZSTD_MAGIC.len() >= data.len() {
+                    break;
+                }
+                // False magic inside padding/data, or cut trailing frame: keep scanning until cap.
+                if total > 0 && bad_magics > 1 {
+                    pos += i + ZSTD_MAGIC.len();
+                } else if total == 0 && bad_magics >= MAX_BAD_MAGICS {
+                    return Err(last_err.unwrap_or(ReplayError::NotReplay));
+                } else {
+                    pos += i + ZSTD_MAGIC.len();
+                }
+            }
         }
     }
-    if out.is_empty() { Err(ReplayError::NotReplay) } else { Ok(out) }
+    if total == 0 {
+        return Err(last_err.unwrap_or(ReplayError::NotReplay));
+    }
+    on_chunk(&[], true);
+    Ok(total)
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -393,63 +439,196 @@ fn parse_datetime(s: &str) -> Option<i64> {
 }
 
 // ---------------------------------------------------------------------------------------
-// Body: one pass over the decompressed stream, handlers run in file order
+// Body: streaming pass over the decompressed stream, handlers run in file order
 // ---------------------------------------------------------------------------------------
 
-fn scan_body(header: Header, body: &[u8]) -> Round {
-    let mut players = header.players;
-    let mut kills: Vec<Kill> = Vec::new();
-    let mut plant = None;
-    let mut clock: Option<u32> = None;
-    let has_profile = !header.recording_profile_id.is_empty();
+/// Overlap kept between streaming zstd chunks so packets spanning a frame boundary still parse.
+const STREAM_OVERLAP: usize = 1024;
 
-    for i in 0..body.len() {
-        let rest = &body[i..];
-        let at = |p: &[u8]| rest.starts_with(p).then(|| Cursor::at(body, i + p.len()));
-        if let Some(mut c) = at(PLAYER) {
-            if let Some(p) = read_player(&mut c, header.code, has_profile) {
-                merge_player(&mut players, p);
-            }
-        } else if let Some(mut c) = at(TIME) {
-            // `readTime`: the clock is a whole number of seconds left.
-            if header.code >= Y8S1 {
-                clock = c.u32().or(clock);
-            }
-        } else if let Some(mut c) = at(FEEDBACK) {
-            if let (Some(clock_secs), Some((killer, target, headshot))) = (clock, read_kill(&mut c))
-            {
-                // r6-dissect ignores repeats of the same killer/target pair.
-                if !kills.iter().any(|k| k.killer == killer && k.target == target) {
-                    kills.push(Kill {
-                        killer,
-                        target,
-                        headshot,
-                        clock_secs,
-                        post_plant: plant.is_some(),
-                    });
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Prep,
+    Action,
+    PostPlant,
+}
+
+struct BodyScanner {
+    header: Header,
+    players: Vec<Player>,
+    kills: Vec<Kill>,
+    plant: Option<u32>,
+    plant_offset: u32,
+    clock: Option<u32>,
+    prev_nonzero_clock: Option<u32>,
+    phase: Phase,
+    prep_secs: u32,
+    prep_inferred: bool,
+    action_secs: u32,
+    action_inferred: bool,
+    saw_defuser: bool,
+    has_profile: bool,
+    tail: Vec<u8>,
+}
+
+impl BodyScanner {
+    fn new(header: Header) -> Self {
+        let has_profile = !header.recording_profile_id.is_empty();
+        let players = header.players.clone();
+        Self {
+            header,
+            players,
+            kills: Vec::new(),
+            plant: None,
+            plant_offset: 0,
+            clock: None,
+            prev_nonzero_clock: None,
+            phase: Phase::Prep,
+            prep_secs: PREP_SECS,
+            prep_inferred: false,
+            action_secs: ACTION_SECS,
+            action_inferred: false,
+            saw_defuser: false,
+            has_profile,
+            tail: Vec::new(),
+        }
+    }
+
+    fn feed(&mut self, chunk: &[u8], flush: bool) {
+        if !chunk.is_empty() {
+            self.tail.extend_from_slice(chunk);
+        }
+        let scan_end =
+            if flush { self.tail.len() } else { self.tail.len().saturating_sub(STREAM_OVERLAP) };
+        if scan_end > 0 {
+            let buf = std::mem::take(&mut self.tail);
+            self.scan_range(&buf, scan_end);
+            self.tail = buf[scan_end..].to_vec();
+        }
+    }
+
+    fn scan_slice(&mut self, body: &[u8], flush: bool) {
+        if flush && self.tail.is_empty() {
+            self.scan_range(body, body.len());
+        } else {
+            self.feed(body, flush);
+        }
+    }
+
+    fn on_clock(&mut self, new_clock: u32) {
+        if new_clock > 0 {
+            match self.phase {
+                Phase::Prep => {
+                    if self.prev_nonzero_clock.is_some_and(|p| new_clock > p + 30) || new_clock > 60
+                    {
+                        self.phase = Phase::Action;
+                        self.action_secs = (new_clock + 1).clamp(60, 360);
+                        self.action_inferred = true;
+                    } else if !self.prep_inferred && (14..=59).contains(&new_clock) {
+                        self.prep_secs = (new_clock + 1).clamp(15, 60);
+                        self.prep_inferred = true;
+                    }
                 }
+                Phase::Action => {
+                    if !self.action_inferred && new_clock > 60 {
+                        self.action_secs = (new_clock + 1).clamp(60, 360);
+                        self.action_inferred = true;
+                    }
+                    // Fallback post-plant detection if `"0.00"` defuser timer formatting changes.
+                    if self.saw_defuser
+                        && self.plant.is_none()
+                        && let Some(prev) = self.prev_nonzero_clock
+                        && prev > 46
+                        && (44..=45).contains(&new_clock)
+                    {
+                        self.plant = Some(prev);
+                        self.plant_offset = self.prep_secs + self.action_secs.saturating_sub(prev);
+                        self.phase = Phase::PostPlant;
+                    }
+                }
+                Phase::PostPlant => {}
             }
-        } else if let Some(mut c) = at(DEFUSER) {
-            // `readDefuserTimer`: the first "0.00" timer is the plant completing. Later ones
-            // are the defuse, which r6-dissect also cannot tell apart from a plant start, so
-            // only the first counts here.
-            if let (Some(timer), Some(())) = (c.string(), c.skip(34 + 4))
-                && plant.is_none()
-                && timer.starts_with("0.00")
-            {
-                plant = clock;
+            self.prev_nonzero_clock = Some(new_clock);
+        }
+        self.clock = Some(new_clock);
+    }
+
+    fn offset_for(&self, clock_secs: u32) -> u32 {
+        match self.phase {
+            Phase::Prep => self.prep_secs.saturating_sub(clock_secs),
+            Phase::Action => self.prep_secs + self.action_secs.saturating_sub(clock_secs),
+            Phase::PostPlant => self.plant_offset + DEFUSE_START.saturating_sub(clock_secs),
+        }
+    }
+
+    fn scan_range(&mut self, body: &[u8], limit: usize) {
+        for i in 0..limit {
+            let rest = &body[i..];
+            let at = |p: &[u8]| rest.starts_with(p).then(|| Cursor::at(body, i + p.len()));
+            if let Some(mut c) = at(PLAYER) {
+                if let Some(p) = read_player(&mut c, self.header.code, self.has_profile) {
+                    merge_player(&mut self.players, p);
+                }
+            } else if let Some(mut c) = at(TIME) {
+                // `readTime`: the clock is a whole number of seconds left.
+                if self.header.code >= Y8S1
+                    && let Some(new_clock) = c.u32()
+                {
+                    self.on_clock(new_clock);
+                }
+            } else if let Some(mut c) = at(FEEDBACK) {
+                if let (Some(clock_secs), Some((killer, target, headshot))) =
+                    (self.clock, read_kill(&mut c))
+                {
+                    let post_plant = self.phase == Phase::PostPlant;
+                    // Dedupe duplicate packets for the same kill within 2 s, without dropping
+                    // repeat kills on the same player in respawn modes (TDM/Arcade).
+                    if !self.kills.iter().any(|k| {
+                        k.killer == killer
+                            && k.target == target
+                            && k.post_plant == post_plant
+                            && k.clock_secs.abs_diff(clock_secs) <= 2
+                    }) {
+                        let offset_secs = self.offset_for(clock_secs);
+                        self.kills.push(Kill {
+                            killer,
+                            target,
+                            headshot,
+                            clock_secs,
+                            post_plant,
+                            offset_secs,
+                        });
+                    }
+                }
+            } else if let Some(mut c) = at(DEFUSER) {
+                self.saw_defuser = true;
+                // `readDefuserTimer`: the first "0.00" timer is the plant completing. Later ones
+                // are the defuse, which r6-dissect also cannot tell apart from a plant start, so
+                // only the first counts here.
+                if let (Some(timer), Some(())) = (c.string(), c.skip(34 + 4))
+                    && self.plant.is_none()
+                    && timer.starts_with("0.00")
+                {
+                    let plant_clock = self.clock;
+                    self.plant = plant_clock;
+                    if let Some(pclk) = plant_clock {
+                        self.plant_offset = self.prep_secs + self.action_secs.saturating_sub(pclk);
+                    }
+                    self.phase = Phase::PostPlant;
+                }
             }
         }
     }
 
-    Round {
-        recording_profile_id: header.recording_profile_id,
-        recording_player_id: header.recording_player_id,
-        timestamp: header.timestamp,
-        round_number: header.round_number,
-        players,
-        kills,
-        plant,
+    fn finish(self) -> Round {
+        Round {
+            recording_profile_id: self.header.recording_profile_id,
+            recording_player_id: self.header.recording_player_id,
+            timestamp: self.header.timestamp,
+            round_number: self.header.round_number,
+            players: self.players,
+            kills: self.kills,
+            plant: self.plant,
+        }
     }
 }
 
@@ -669,6 +848,51 @@ mod tests {
         f.extend(compress_to_vec(&second[..], CompressionLevel::Uncompressed));
         let round = parse_round(&f).unwrap();
         assert_eq!(local_kills(&round), [(75, false)]);
+    }
+
+    #[test]
+    fn packet_spanning_zstd_frames_still_parses() {
+        let mut body = time_packet(150);
+        body.extend(kill_packet("Me", "Other", true));
+        // Split right in the middle of the kill packet across two zstd frames.
+        let split = time_packet(150).len() + 20;
+        let mut f = header("9211553", "2026-11-30-20-15-30");
+        f.extend(compress_to_vec(&body[..split], CompressionLevel::Uncompressed));
+        f.extend(compress_to_vec(&body[split..], CompressionLevel::Uncompressed));
+        let round = parse_round(&f).unwrap();
+        assert_eq!(local_kills(&round), [(75, true)]);
+    }
+
+    #[test]
+    fn quick_match_timings_and_prep_kills_and_respawn_kills_are_handled() {
+        // Quick Match: 30 s prep (starts at 29), 165 s action (starts at 164).
+        let mut body = time_packet(29);
+        body.extend(time_packet(10));
+        body.extend(kill_packet("Me", "SpawnPeeker", false)); // prep kill: 30 - 10 = 20 s
+        body.extend(time_packet(164));
+        body.extend(time_packet(120));
+        body.extend(kill_packet("Me", "Other", true)); // action kill: 30 + (165 - 120) = 75 s
+        body.extend(time_packet(90));
+        body.extend(kill_packet("Me", "Other", false)); // respawn kill >2s later: 30 + (165 - 90) = 105 s
+        let round = parse_round(&file("9211553", &body)).unwrap();
+        assert_eq!(local_kills(&round), [(20, false), (75, true), (105, false)]);
+    }
+
+    #[test]
+    fn post_plant_fallback_detects_defuse_clock_jump_without_zero_timer() {
+        let mut body = time_packet(100);
+        let mut defuser = DEFUSER.to_vec();
+        defuser.push(5);
+        defuser.extend(b"1.234");
+        defuser.extend([0u8; 38]);
+        body.extend(defuser);
+        body.extend(time_packet(44)); // defuse countdown started
+        body.extend(time_packet(30));
+        body.extend(kill_packet("Me", "Other", false));
+        let round = parse_round(&file("9211553", &body)).unwrap();
+        assert_eq!(round.plant, Some(100));
+        // 45 + (180 - 100) + (44 - 30) = 139
+        assert_eq!(local_kills(&round), [(139, false)]);
     }
 
     #[test]

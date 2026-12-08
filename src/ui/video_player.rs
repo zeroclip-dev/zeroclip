@@ -42,7 +42,7 @@ use super::icons::icon;
 use super::{can_stop, shortcut_hint, tabular_features, theme};
 use crate::app::ZeroClipApp;
 
-const TICK: Duration = Duration::from_millis(16);
+const TICK: Duration = Duration::from_millis(8);
 /// Holding the picture this long speeds playback up.
 const HOLD: Duration = Duration::from_millis(350);
 /// What an arrow key skips.
@@ -624,14 +624,26 @@ impl VideoPlayerView {
                             this.boosted = true;
                             this.restart(cx);
                         }
+                        let prev_shown = this.player.shown.as_ref().map(std::sync::Arc::as_ptr);
+                        let prev_playhead = this.player.playhead;
+                        let prev_boosted = this.boosted;
                         let mut busy = this.player.tick();
                         if !busy && let Some(t) = this.scrub_pending.take() {
                             this.show_still(t);
                             busy = this.player.busy();
                         }
-                        cx.notify();
                         if !busy {
                             this.ticking = false;
+                        }
+                        let new_shown = this.player.shown.as_ref().map(std::sync::Arc::as_ptr);
+                        let playhead_moved = (this.player.playhead - prev_playhead).ticks().abs()
+                            >= Hns::from_millis(50).ticks();
+                        if new_shown != prev_shown
+                            || playhead_moved
+                            || this.boosted != prev_boosted
+                            || !busy
+                        {
+                            cx.notify();
                         }
                         busy
                     })
