@@ -270,7 +270,7 @@ impl Actor {
             self.recorder.detach_ring();
             self.auto_pending = None;
             self.auto_queue.clear();
-            self.last_auto = None;
+            self.recent_autos.clear();
             let off = DvrConfig { video_bytes: 0, audio_bytes: 0 };
             self.recorder.resize(off);
             self.dvr_applied = off;
