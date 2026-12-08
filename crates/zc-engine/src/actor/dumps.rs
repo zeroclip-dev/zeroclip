@@ -701,9 +701,11 @@ impl Actor {
         let mut ids = Vec::with_capacity(events.len());
         let mut batch_first = events[0].1;
         let mut batch_last = events[0].1;
-        // For `full_round` updates, match incoming events 1-to-1 against existing markers so
-        // previously recorded round kills aren't duplicated while 0 ms collateral kills are kept.
+        // For `full_round` updates, match incoming events 1-to-1 against markers that existed
+        // before this batch so previously recorded round kills aren't duplicated while new rapid
+        // kills in the same batch are still recorded.
         let mut matched_markers: Vec<usize> = Vec::new();
+        let mut to_note: Vec<(String, Hns)> = Vec::new();
         for (id, at) in events {
             let already_recorded = if full_round {
                 let tol = Hns::from_secs(1).ticks();
@@ -721,11 +723,14 @@ impl Actor {
                 false
             };
             if !already_recorded {
-                self.note_marker(Some(id.clone()), at);
+                to_note.push((id.clone(), at));
             }
             batch_first = batch_first.min(at);
             batch_last = batch_last.max(at);
             ids.push(id);
+        }
+        for (id, at) in to_note {
+            self.note_marker(Some(id), at);
         }
 
         if let Some(pending) = &mut self.auto_pending {
