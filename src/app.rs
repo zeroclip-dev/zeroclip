@@ -548,7 +548,7 @@ impl ZeroClipApp {
         }
     }
 
-    /// Remembers a link just shared (it lives 72 h) and saves the list.
+    /// Remembers a link just shared (72 h for Litterbox, forever for Catbox) and saves the list.
     pub fn record_share(&mut self, name: String, url: String, cx: &mut Context<Self>) {
         self.share_links.add(name, url, share_links::now_secs());
         self.save_share_links();
@@ -847,7 +847,7 @@ impl ZeroClipApp {
             self.show_toast(ui::overlay::ToastKind::ClipSaved { length, event: None }, cx);
             return;
         };
-        let event = zc_core::auto_clip::event_name(id).map(str::to_owned);
+        let event = Some(zc_core::auto_clip::display_event_label(id));
         if self.settings.auto_clips.toast && self.settings.overlay_toasts {
             ui::overlay::show(cx, ui::overlay::ToastKind::ClipSaved { length, event });
         }

@@ -13,22 +13,29 @@ use crate::output::{self, OutputConfig};
 #[test]
 fn close_auto_clip_events_join_and_the_most_notable_names_the_clip() {
     let s = Hns::from_secs;
-    let (before, after, window) = (s(15), s(5), s(10));
+    let (before, after, window, max_span) = (s(15), s(5), s(10), s(300));
     let mut p = super::AutoPending {
-        event: "kill".into(),
+        events: vec!["kill".into()],
         start: s(85),
         end: s(105),
+        first: s(100),
         last: s(100),
         due: std::time::Instant::now(),
     };
-    assert!(p.join("ace".into(), s(108), before, after, window), "8 s after the last");
-    assert_eq!((p.event.as_str(), p.start, p.end, p.last), ("ace", s(85), s(113), s(108)));
-    assert!(p.join("kill".into(), s(115), before, after, window));
-    assert_eq!((p.event.as_str(), p.end), ("ace", s(120)), "ace stays the name");
-    assert!(!p.join("kill".into(), s(140), before, after, window), "too late");
+    assert!(
+        p.join_batch(&["ace".into()], s(108), s(108), before, after, window, max_span),
+        "8 s after the last"
+    );
+    assert_eq!((p.title().as_str(), p.start, p.end, p.last), ("Ace", s(85), s(113), s(108)));
+    assert!(p.join_batch(&["kill".into()], s(115), s(115), before, after, window, max_span));
+    assert_eq!((p.title().as_str(), p.end), ("Ace", s(120)), "ace stays the name");
+    assert!(
+        !p.join_batch(&["kill".into()], s(140), s(140), before, after, window, max_span),
+        "too late"
+    );
     // An event reported late, from before the clip's first one, grows it backwards.
-    assert!(p.join("kill".into(), s(110), before, after, window));
-    assert!(p.join("death".into(), s(108), s(30), after, window));
+    assert!(p.join_batch(&["kill".into()], s(110), s(110), before, after, window, max_span));
+    assert!(p.join_batch(&["death".into()], s(108), s(108), s(30), after, window, max_span));
     assert_eq!((p.start, p.last), (s(78), s(115)));
     assert_eq!(super::wait_for(s(120), s(100)), std::time::Duration::from_secs(20));
     assert_eq!(super::wait_for(s(100), s(120)), std::time::Duration::ZERO, "already past");
@@ -44,15 +51,16 @@ fn a_late_reported_event_lands_in_the_past_and_its_clip_is_ready_at_once() {
     // 15 s before and 5 s after, with footage up to 300 s already buffered.
     assert_eq!(super::wait_for(at + s(5), s(300)), std::time::Duration::ZERO);
     let mut p = super::AutoPending {
-        event: "kill".into(),
+        events: vec!["kill".into()],
         start: at.saturating_sub(s(15)),
         end: at + s(5),
+        first: at,
         last: at,
         due: std::time::Instant::now(),
     };
     // A second kill 6 s later, reported at the same time, joins and extends the clip.
-    assert!(p.join("multi_kill".into(), s(266), s(15), s(5), s(10)));
-    assert_eq!((p.event.as_str(), p.start, p.end), ("multi_kill", s(245), s(271)));
+    assert!(p.join_batch(&["multi_kill".into()], s(266), s(266), s(15), s(5), s(10), s(300)));
+    assert_eq!((p.title().as_str(), p.start, p.end), ("Multi-kill", s(245), s(271)));
 }
 
 #[test]
@@ -2574,4 +2582,112 @@ fn disk_ring_sizing_scales_with_configured_audio_tracks() {
     let full = dvr_for(&settings, Hns::from_secs(60)).ring_file_bytes_for(default_tracks);
     let none = dvr_for(&settings, Hns::from_secs(60)).ring_file_bytes_for(0);
     assert!(none < full, "fewer configured audio tracks use a smaller ring file");
+}
+
+#[test]
+fn auto_clips_merge_post_write_into_combined_title_and_delete_superseded_file() {
+    let dir = std::env::temp_dir().join(format!("zeroclip-auto-merge-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut settings = screen_settings();
+    settings.recording.output_dir = Some(dir.clone());
+    settings.auto_clips.join_secs = 30;
+    let ports = Ports {
+        video: Some(Box::new(SyntheticVideoSource::new().realtime(true))),
+        ..Ports::default()
+    };
+    let (engine, _) = spawn_in(settings, ports);
+    wait_for(&engine, |e| matches!(e, EngineEvent::Status(s) if s.buffered >= Hns::from_secs(2)));
+
+    // First kill saves immediately (after = 0).
+    engine
+        .send(Command::AutoClip {
+            label: "kill".into(),
+            at: None,
+            before: Hns::from_secs(1),
+            after: Hns::ZERO,
+        })
+        .unwrap();
+    let first = match wait_for(&engine, |e| matches!(e, EngineEvent::ClipSaved { .. })) {
+        EngineEvent::ClipSaved { path, auto, merged, .. } => {
+            assert_eq!(auto.as_deref(), Some("Kill"));
+            assert!(!merged);
+            path
+        }
+        other => unreachable!("{other:?}"),
+    };
+    assert!(first.exists());
+
+    // Second event (kill + bomb_defused) arrives within join_secs: merges post-write into one
+    // combined clip and removes the superseded first file.
+    std::thread::sleep(Duration::from_millis(600));
+    engine
+        .send(Command::AutoClipBatch {
+            events: vec![("kill".into(), Hns::ZERO), ("bomb_defused".into(), Hns::ZERO)],
+            before: Hns::from_secs(1),
+            after: Hns::ZERO,
+        })
+        .unwrap();
+    let second = match wait_for(&engine, |e| matches!(e, EngineEvent::ClipSaved { .. })) {
+        EngineEvent::ClipSaved { path, auto, merged, .. } => {
+            assert_eq!(auto.as_deref(), Some("2 Kills + Bomb defused"));
+            assert!(merged, "second clip must report merged=true");
+            path
+        }
+        other => unreachable!("{other:?}"),
+    };
+    assert!(second.exists());
+    assert!(!first.exists(), "superseded first auto clip must be removed");
+    assert!(!zc_core::bookmarks::sidecar(&first).exists());
+
+    let markers = zc_core::bookmarks::load_markers(&second);
+    assert!(markers.len() >= 2, "merged clip keeps markers from both events: {markers:?}");
+
+    engine.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn non_joining_auto_clip_batches_queue_without_double_clipping() {
+    let dir = std::env::temp_dir().join(format!("zeroclip-auto-queue-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut settings = screen_settings();
+    settings.recording.output_dir = Some(dir.clone());
+    settings.auto_clips.join_secs = 0; // Off: keep separate clips, do not drop the second.
+    let ports = Ports {
+        video: Some(Box::new(SyntheticVideoSource::new().realtime(true))),
+        ..Ports::default()
+    };
+    let (engine, _) = spawn_in(settings, ports);
+    wait_for(&engine, |e| matches!(e, EngineEvent::Status(s) if s.buffered >= Hns::from_secs(2)));
+
+    engine
+        .send(Command::AutoClipBatch {
+            events: vec![
+                ("kill".into(), Hns::from_millis(800)),
+                ("headshot".into(), Hns::from_millis(800)),
+            ],
+            before: Hns::from_millis(500),
+            after: Hns::ZERO,
+        })
+        .unwrap();
+    engine
+        .send(Command::AutoClipBatch {
+            events: vec![("kill".into(), Hns::ZERO), ("multi_kill".into(), Hns::ZERO)],
+            before: Hns::from_millis(500),
+            after: Hns::ZERO,
+        })
+        .unwrap();
+
+    let mut titles = Vec::new();
+    for _ in 0..2 {
+        if let EngineEvent::ClipSaved { auto: Some(t), .. } =
+            wait_for(&engine, |e| matches!(e, EngineEvent::ClipSaved { .. }))
+        {
+            titles.push(t);
+        }
+    }
+    assert_eq!(titles, vec!["Headshot".to_owned(), "Multi-kill".to_owned()]);
+
+    engine.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
 }

@@ -184,7 +184,7 @@ pub fn layer(
                 .unwrap_or_else(|| "clip".to_string());
             cx.spawn(async move |this, cx| {
                 let _ = this.update(cx, |app, cx| {
-                    app.notify(NoticeLevel::Info, format!("Uploading {name} to Litterbox…"));
+                    app.notify(NoticeLevel::Info, format!("Uploading {name}…"));
                     app.show_toast(ToastKind::Sharing { name: name.clone() }, cx);
                     cx.notify();
                 });
@@ -197,10 +197,12 @@ pub fn layer(
                         Ok(url) => {
                             tracing::info!(%url, "share link created");
                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.clone()));
-                            app.notify(
-                                NoticeLevel::Info,
-                                format!("Link copied: {url}. It works for 3 days."),
-                            );
+                            let lasts = if zc_destinations::litterbox::is_permanent(&url) {
+                                "It doesn't expire."
+                            } else {
+                                "It works for 3 days."
+                            };
+                            app.notify(NoticeLevel::Info, format!("Link copied: {url}. {lasts}"));
                             app.record_share(name.clone(), url.clone(), cx);
                             app.show_toast(ToastKind::ShareCopied { url }, cx);
                         }

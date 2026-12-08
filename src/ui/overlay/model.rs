@@ -97,10 +97,9 @@ pub fn toast_text(kind: &ToastKind) -> ToastText {
             title: format!("Clipping {}", clean_game_name(game)),
             detail: Some(format!("Last {} buffered", human_duration(*window))),
         },
-        ToastKind::Sharing { name } => ToastText {
-            title: "Uploading clip".into(),
-            detail: Some(format!("{name} · link lasts 3 days")),
-        },
+        ToastKind::Sharing { name } => {
+            ToastText { title: "Uploading clip".into(), detail: Some(name.clone()) }
+        }
         ToastKind::ShareCopied { url } => {
             ToastText { title: "Link copied".into(), detail: Some(url.clone()) }
         }
@@ -178,7 +177,7 @@ mod tests {
     fn share_toasts_say_what_happened() {
         let up = toast_text(&ToastKind::Sharing { name: "a.mp4".into() });
         assert_eq!(up.title, "Uploading clip");
-        assert_eq!(up.detail.as_deref(), Some("a.mp4 · link lasts 3 days"));
+        assert_eq!(up.detail.as_deref(), Some("a.mp4"));
         let done = ToastKind::ShareCopied { url: "https://x/y".into() };
         assert_eq!(toast_text(&done).detail.as_deref(), Some("https://x/y"));
         assert!(done.is_share() && done.hold() == SHARE_HOLD);

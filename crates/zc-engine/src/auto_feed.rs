@@ -7,8 +7,8 @@
 //! replays are files the game saves itself. Deadlock has no such interface, so its kill banner is
 //! read off the captured frames with OCR (see [`RegionReader`]).
 
-use std::collections::HashMap;
-use std::io::{self, Read, Write};
+use std::collections::{HashMap, HashSet};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -33,7 +33,9 @@ const WT_POLL: Duration = Duration::from_millis(500);
 const DL_POLL: Duration = Duration::from_secs(1);
 /// Fewest time between two Deadlock kills: a banner stays up for a few seconds, and OCR may drop
 /// out and back in while it does.
-const DL_COOLDOWN: Duration = Duration::from_secs(5);
+const DL_COOLDOWN: Duration = Duration::from_secs(2);
+/// Maximum time a stuck banner stays latched before re-arming.
+const DL_STUCK_RESET: Duration = Duration::from_secs(12);
 // UNVERIFIED, TUNE ME: nobody has checked these against real Deadlock frames. If no clips
 // appear, or the wrong things make them, change the two constants below and nothing else.
 /// Where the kill banner is: `[x, y, width, height]` as fractions of the frame. A guess: the
@@ -41,14 +43,13 @@ const DL_COOLDOWN: Duration = Duration::from_secs(5);
 const DL_REGION: [f32; 4] = [0.65, 0.05, 0.34, 0.25];
 /// Lower-case words that show the player just got a kill. Matched with letters and digits only,
 /// so spacing and punctuation OCR gets wrong do not matter. Guesses at the banner wording.
-const DL_KEYWORDS: [&str; 3] = ["you killed", "enemy slain", "kill streak"];
+const DL_KEYWORDS: [&str; 2] = ["you killed", "enemy slain"];
 /// How often Siege's replay folder is scanned.
-const SIEGE_POLL: Duration = Duration::from_secs(3);
-/// Scans a replay file must stay the same size for before the round counts as over (so ~6 s).
+const SIEGE_POLL: Duration = Duration::from_secs(1);
+/// Scans a replay file must stay the same size for before the round counts as over (so ~2–3 s).
 const SIEGE_STABLE_POLLS: u8 = 2;
-/// The pause between two clips of one round, so the engine has cut the first before the next
-/// arrives (it holds one auto clip at a time).
-const SIEGE_GAP: Duration = Duration::from_secs(3);
+/// Maximum failed read/parse retries for a Siege `.rec` before giving up.
+const SIEGE_MAX_RETRIES: u8 = 5;
 /// The longest request body read from CS2.
 const MAX_BODY: usize = 1 << 20;
 
@@ -62,89 +63,173 @@ pub(crate) type Sink = Arc<dyn Fn(Command) + Send + Sync>;
 /// What one CS2 payload says about the local player.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Cs2Snap {
-    map: String,
     kills: i64,
     deaths: i64,
     mvps: i64,
     round_kills: i64,
     round_hs: i64,
-    bomb: String,
 }
 
 /// Turns CS2's stream of payloads into events by comparing each with the one before.
 #[derive(Default)]
 pub(crate) struct Cs2Tracker {
+    map: String,
+    bomb: String,
+    round_phase: String,
     prev: Option<Cs2Snap>,
+    round_kill_times: Vec<Instant>,
+    round_clipped: bool,
 }
 
 impl Cs2Tracker {
-    /// The events one payload caused. `token` is the secret in our config file.
-    pub(crate) fn on_payload(&mut self, body: &str, token: &str) -> Vec<&'static str> {
+    /// The events one payload caused (as `(event_id, ago)` pairs). `token` is the secret in our
+    /// config file.
+    pub(crate) fn on_payload_at(
+        &mut self,
+        body: &str,
+        token: &str,
+        now: Instant,
+        wanted: &[String],
+        join_secs: u32,
+    ) -> Vec<(&'static str, Duration)> {
         let Ok(v) = serde_json::from_str::<Value>(body) else { return Vec::new() };
         if !token.is_empty() && v["auth"]["token"].as_str() != Some(token) {
             return Vec::new();
         }
+        let map_phase = v["map"]["phase"].as_str().unwrap_or_default();
+        let round_phase = v["round"]["phase"].as_str().unwrap_or_default();
+        if map_phase.eq_ignore_ascii_case("warmup") || round_phase.eq_ignore_ascii_case("warmup") {
+            return Vec::new();
+        }
+
+        let map_name = v["map"]["name"].as_str().unwrap_or_default();
+        if !map_name.is_empty() && !self.map.is_empty() && self.map != map_name {
+            self.map = map_name.to_owned();
+            self.prev = None;
+            self.bomb.clear();
+            self.round_phase.clear();
+            self.round_kill_times.clear();
+            self.round_clipped = false;
+        } else if !map_name.is_empty() && self.map.is_empty() {
+            self.map = map_name.to_owned();
+        }
+
+        let mut out: Vec<(&'static str, Duration)> = Vec::new();
+
+        // Track round phase & bomb state even while dead/spectating.
+        if !round_phase.is_empty() && self.round_phase != round_phase {
+            if round_phase.eq_ignore_ascii_case("freezetime") {
+                if let Some(p) = &mut self.prev {
+                    p.round_kills = 0;
+                    p.round_hs = 0;
+                }
+                self.round_kill_times.clear();
+                self.round_clipped = false;
+            }
+            self.round_phase = round_phase.to_owned();
+        }
+
+        let bomb = v["round"]["bomb"].as_str().unwrap_or_default().to_ascii_lowercase();
+        if !bomb.is_empty() && bomb != self.bomb {
+            if !self.bomb.is_empty() || self.prev.is_some() {
+                match bomb.as_str() {
+                    "planted" if wanted.iter().any(|e| e == "bomb_planted") => {
+                        out.push(("bomb_planted", Duration::ZERO));
+                    }
+                    "defused" if wanted.iter().any(|e| e == "bomb_defused") => {
+                        out.push(("bomb_defused", Duration::ZERO));
+                    }
+                    _ => {}
+                }
+            }
+            self.bomb = bomb;
+        } else if bomb.is_empty() && !self.bomb.is_empty() {
+            self.bomb.clear();
+        }
+
         let (Some(me), Some(who)) =
             (v["provider"]["steamid"].as_str(), v["player"]["steamid"].as_str())
         else {
-            return Vec::new();
+            return out;
         };
         if me != who {
-            // Watching someone else: their counters are not ours, and ours restart on return.
+            // Watching someone else: keep map/bomb/phase, reset personal counters.
             self.prev = None;
-            return Vec::new();
+            return out;
         }
         let (state, stats) = (&v["player"]["state"], &v["player"]["match_stats"]);
         if !state.is_object() || !stats.is_object() {
-            return Vec::new();
+            return out;
         }
         let n = |x: &Value| x.as_i64().unwrap_or(0);
         let snap = Cs2Snap {
-            map: v["map"]["name"].as_str().unwrap_or_default().to_owned(),
             kills: n(&stats["kills"]),
             deaths: n(&stats["deaths"]),
             mvps: n(&stats["mvps"]),
             round_kills: n(&state["round_kills"]),
             round_hs: n(&state["round_killhs"]),
-            bomb: v["round"]["bomb"].as_str().unwrap_or_default().to_ascii_lowercase(),
         };
-        let Some(prev) = self.prev.replace(snap.clone()) else { return Vec::new() };
-        // A new map or match starts the counters over: that is a new baseline, not events.
-        if prev.map != snap.map
-            || snap.kills < prev.kills
-            || snap.deaths < prev.deaths
-            || snap.mvps < prev.mvps
-        {
-            return Vec::new();
+        let Some(prev) = self.prev.replace(snap.clone()) else { return out };
+        // A new match starts the counters over: that is a new baseline, not events.
+        if snap.kills < prev.kills || snap.deaths < prev.deaths || snap.mvps < prev.mvps {
+            self.round_kill_times.clear();
+            self.round_clipped = false;
+            return out;
         }
-        let mut out = Vec::new();
-        if snap.kills > prev.kills {
-            out.push("kill");
+
+        let want = |id: &str| wanted.iter().any(|e| e == id);
+        let got_kill = snap.kills > prev.kills;
+        let got_hs = snap.round_hs > prev.round_hs;
+        if got_kill {
+            self.round_kill_times.push(now);
         }
-        if snap.round_hs > prev.round_hs {
-            out.push("headshot");
-        }
-        if snap.round_kills > prev.round_kills {
-            match snap.round_kills {
-                2..=4 => out.push("multi_kill"),
-                5.. => out.push("ace"),
-                _ => {}
+        let is_multi = snap.round_kills > prev.round_kills && (2..=4).contains(&snap.round_kills);
+        let is_ace = snap.round_kills > prev.round_kills && snap.round_kills >= 5;
+
+        let kill_triggered = (got_kill && want("kill"))
+            || (got_hs && want("headshot"))
+            || (is_multi && want("multi_kill"))
+            || (is_ace && want("ace"));
+        if kill_triggered {
+            // If `kill` was off and this is the 2nd kill of the round, pull Kill #1 into the batch
+            // so both kills appear in one combined clip.
+            if !self.round_clipped && self.round_kill_times.len() >= 2 {
+                let first_at = self.round_kill_times[0];
+                let ago = now.saturating_duration_since(first_at);
+                if ago <= Duration::from_secs(u64::from(join_secs.max(60))) {
+                    out.push(("kill", ago));
+                }
             }
-        }
-        if snap.mvps > prev.mvps {
-            out.push("mvp");
-        }
-        if snap.bomb != prev.bomb {
-            match snap.bomb.as_str() {
-                "planted" => out.push("bomb_planted"),
-                "defused" => out.push("bomb_defused"),
-                _ => {}
+            if got_kill {
+                out.push(("kill", Duration::ZERO));
             }
+            if got_hs {
+                out.push(("headshot", Duration::ZERO));
+            }
+            if is_ace {
+                out.push(("ace", Duration::ZERO));
+            } else if is_multi {
+                out.push(("multi_kill", Duration::ZERO));
+            }
+            self.round_clipped = true;
         }
-        if snap.deaths > prev.deaths {
-            out.push("death");
+        if snap.mvps > prev.mvps && want("mvp") {
+            out.push(("mvp", Duration::ZERO));
+        }
+        if snap.deaths > prev.deaths && want("death") {
+            out.push(("death", Duration::ZERO));
         }
         out
+    }
+
+    #[cfg(test)]
+    pub(crate) fn on_payload(&mut self, body: &str, token: &str) -> Vec<&'static str> {
+        let all: Vec<String> =
+            zc_core::auto_clip::AutoGame::Cs2.events().iter().map(|e| e.id.to_owned()).collect();
+        self.on_payload_at(body, token, Instant::now(), &all, 30)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
     }
 }
 
@@ -187,12 +272,17 @@ fn read_body(r: &mut impl Read) -> io::Result<String> {
 }
 
 /// Answers CS2's posts on [`CS2_PORT`] until `stop`, giving each body to `on_body`.
+/// Retries binding if the port is momentarily busy.
 fn serve_cs2(stop: &AtomicBool, mut on_body: impl FnMut(&str)) {
-    let listener = match TcpListener::bind((Ipv4Addr::LOCALHOST, CS2_PORT)) {
-        Ok(l) => l,
-        Err(error) => {
-            tracing::warn!(%error, port = CS2_PORT, "CS2 auto clips can't listen");
-            return;
+    let listener = loop {
+        match TcpListener::bind((Ipv4Addr::LOCALHOST, CS2_PORT)) {
+            Ok(l) => break l,
+            Err(error) => {
+                tracing::warn!(%error, port = CS2_PORT, "CS2 auto clips can't listen; retrying");
+                if sleep_stop(stop, Duration::from_secs(2)) {
+                    return;
+                }
+            }
         }
     };
     // Non-blocking, so `stop` is seen within a poll even when CS2 is closed.
@@ -229,11 +319,13 @@ fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-/// Where `nick` stands in `msg` as a whole name, not as part of another one.
+/// Where `nick` stands in `msg` as a whole name (case-insensitive), not part of another one.
 fn find_name(msg: &str, nick: &str) -> Option<usize> {
-    msg.match_indices(nick).map(|(at, _)| at).find(|&at| {
-        !msg[..at].chars().next_back().is_some_and(is_word)
-            && !msg[at + nick.len()..].chars().next().is_some_and(is_word)
+    let low_msg = msg.to_ascii_lowercase();
+    let low_nick = nick.to_ascii_lowercase();
+    low_msg.match_indices(&low_nick).map(|(at, _)| at).find(|&at| {
+        !low_msg[..at].chars().next_back().is_some_and(is_word)
+            && !low_msg[at + low_nick.len()..].chars().next().is_some_and(is_word)
     })
 }
 
@@ -264,6 +356,9 @@ pub(crate) fn wt_event(msg: &str, nick: &str) -> Option<&'static str> {
         return Some("death");
     }
     let first = is_first(&msg[..at]);
+    if first && (low.contains("was destroyed by") || low.contains("was shot down by")) {
+        return Some("death");
+    }
     let killed = low.contains("destroyed") || low.contains("shot down");
     match (first, killed) {
         (true, true) => Some("kill"),
@@ -273,13 +368,15 @@ pub(crate) fn wt_event(msg: &str, nick: &str) -> Option<&'static str> {
     }
 }
 
-/// Turns War Thunder's kill feed into events. Message ids keep counting across matches.
+/// Turns War Thunder's kill feed into events. Message ids keep counting across matches, but reset
+/// when the game restarts.
 #[derive(Default)]
 pub(crate) struct WtTracker {
     /// The newest message seen. `None` until the first poll, which only sets it, so old
     /// messages never fire.
     last_id: Option<u64>,
     last_kill: Option<Instant>,
+    unclipped_kill: Option<Instant>,
 }
 
 impl WtTracker {
@@ -287,16 +384,18 @@ impl WtTracker {
     pub(crate) fn reset(&mut self) {
         self.last_id = None;
         self.last_kill = None;
+        self.unclipped_kill = None;
     }
 
-    /// The events in one `hudmsg` answer. Two kills within `window` also make a multi-kill.
-    pub(crate) fn on_poll(
+    /// The events in one `hudmsg` answer as `(event_id, ago)` pairs.
+    pub(crate) fn on_poll_at(
         &mut self,
         body: &str,
         nick: &str,
         now: Instant,
         window: Duration,
-    ) -> Vec<&'static str> {
+        wanted: &[String],
+    ) -> Vec<(&'static str, Duration)> {
         let json =
             body.find('{').zip(body.rfind('}')).filter(|(a, b)| a < b).map(|(a, b)| &body[a..=b]);
         let Some(v) = json.and_then(|j| serde_json::from_str::<Value>(j).ok()) else {
@@ -309,27 +408,67 @@ impl WtTracker {
             })
             .unwrap_or_default();
         let newest = msgs.iter().map(|m| m.0).max();
-        let Some(last) = self.last_id else {
+        let Some(mut last) = self.last_id else {
             self.last_id = Some(newest.unwrap_or(0));
             return Vec::new();
         };
+        // If message IDs reset (new match/game restart), re-sync from 0 instead of dropping all.
+        if let Some(n) = newest
+            && n < last
+        {
+            last = 0;
+            self.last_kill = None;
+            self.unclipped_kill = None;
+        }
         self.last_id = Some(newest.map_or(last, |n| n.max(last)));
+        let want = |id: &str| wanted.iter().any(|e| e == id);
         let mut out = Vec::new();
         for (_, msg) in msgs.into_iter().filter(|m| m.0 > last) {
             let Some(event) = wt_event(msg, nick) else { continue };
-            out.push(event);
             if event == "kill" {
-                if self.last_kill.is_some_and(|t| now.duration_since(t) <= window) {
-                    out.push("multi_kill");
-                }
+                let is_multi = self.last_kill.is_some_and(|t| now.duration_since(t) <= window);
                 self.last_kill = Some(now);
+                if want("kill") {
+                    out.push(("kill", Duration::ZERO));
+                    if is_multi && want("multi_kill") {
+                        out.push(("multi_kill", Duration::ZERO));
+                    }
+                    self.unclipped_kill = None;
+                } else if is_multi && want("multi_kill") {
+                    if let Some(prev_at) = self.unclipped_kill.take() {
+                        out.push(("kill", now.saturating_duration_since(prev_at)));
+                    }
+                    out.push(("kill", Duration::ZERO));
+                    out.push(("multi_kill", Duration::ZERO));
+                } else {
+                    self.unclipped_kill = Some(now);
+                }
+            } else if want(event) {
+                out.push((event, Duration::ZERO));
             }
         }
         out
     }
+
+    #[cfg(test)]
+    pub(crate) fn on_poll(
+        &mut self,
+        body: &str,
+        nick: &str,
+        now: Instant,
+        window: Duration,
+    ) -> Vec<&'static str> {
+        let all: Vec<String> = zc_core::auto_clip::AutoGame::WarThunder
+            .events()
+            .iter()
+            .map(|e| e.id.to_owned())
+            .collect();
+        self.on_poll_at(body, nick, now, window, &all).into_iter().map(|(id, _)| id).collect()
+    }
 }
 
-/// One `GET` on War Thunder's local API; the whole answer.
+/// One `GET` on War Thunder's local API; reads headers + `Content-Length` body so keep-alive
+/// sockets don't block until read timeout.
 fn wt_get(path: &str) -> io::Result<String> {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, WT_PORT));
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(200))?;
@@ -339,9 +478,33 @@ fn wt_get(path: &str) -> io::Result<String> {
         stream,
         "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{WT_PORT}\r\nConnection: close\r\n\r\n"
     )?;
-    let mut out = Vec::new();
-    stream.take(MAX_BODY as u64).read_to_end(&mut out)?;
-    Ok(String::from_utf8_lossy(&out).into_owned())
+    let mut reader = BufReader::new(stream);
+    let mut content_len: Option<usize> = None;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            content_len = v.trim().parse::<usize>().ok();
+        }
+    }
+    let mut body = Vec::new();
+    match content_len {
+        Some(len) => {
+            let cap = len.min(MAX_BODY);
+            body.resize(cap, 0);
+            reader.read_exact(&mut body)?;
+        }
+        None => {
+            let _ = reader.take(MAX_BODY as u64).read_to_end(&mut body);
+        }
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
 // ---------------------------------------------------------------------------
@@ -359,64 +522,152 @@ pub(crate) fn dl_banner(text: &str) -> bool {
     DL_KEYWORDS.iter().any(|k| text.contains(&squash(k)))
 }
 
-/// Turns the OCR text of Deadlock's kill banner into events. A banner stays up for seconds and is
-/// read several times a second, so only its appearing counts, and kills come at most
-/// [`DL_COOLDOWN`] apart.
-// ponytail: a second kill while the first banner is still up looks the same, so it is missed.
+/// Turns the OCR text of Deadlock's kill banner into events.
 #[derive(Default)]
 pub(crate) struct DlTracker {
     shown: bool,
+    shown_since: Option<Instant>,
+    last_text: String,
     last_fire: Option<Instant>,
     last_kill: Option<Instant>,
+    unclipped_kill: Option<Instant>,
 }
 
 impl DlTracker {
-    /// The events one reading caused. Two kills within `window` also make a multi-kill.
+    /// The events one reading caused as `(event_id, ago)` pairs.
+    pub(crate) fn on_text_at(
+        &mut self,
+        text: &str,
+        now: Instant,
+        window: Duration,
+        wanted: &[String],
+    ) -> Vec<(&'static str, Duration)> {
+        if !dl_banner(text) {
+            self.shown = false;
+            self.shown_since = None;
+            self.last_text.clear();
+            return Vec::new();
+        }
+        let squashed = squash(text);
+        // Reset stuck latch if a banner stays matched unusually long.
+        if self.shown && self.shown_since.is_some_and(|s| now.duration_since(s) >= DL_STUCK_RESET) {
+            self.shown = false;
+        }
+        let changed = self.shown && !self.last_text.is_empty() && squashed != self.last_text;
+        let appeared = !self.shown || changed;
+        self.shown = true;
+        self.shown_since.get_or_insert(now);
+        self.last_text = squashed;
+        if !appeared || self.last_fire.is_some_and(|t| now.duration_since(t) <= DL_COOLDOWN) {
+            return Vec::new();
+        }
+        self.last_fire = Some(now);
+        let is_multi = self.last_kill.is_some_and(|t| now.duration_since(t) <= window);
+        self.last_kill = Some(now);
+
+        let want = |id: &str| wanted.iter().any(|e| e == id);
+        let mut out = Vec::new();
+        if want("kill") {
+            out.push(("kill", Duration::ZERO));
+            if is_multi && want("multi_kill") {
+                out.push(("multi_kill", Duration::ZERO));
+            }
+            self.unclipped_kill = None;
+        } else if is_multi && want("multi_kill") {
+            if let Some(prev_at) = self.unclipped_kill.take() {
+                out.push(("kill", now.saturating_duration_since(prev_at)));
+            }
+            out.push(("kill", Duration::ZERO));
+            out.push(("multi_kill", Duration::ZERO));
+        } else {
+            self.unclipped_kill = Some(now);
+        }
+        out
+    }
+
+    #[cfg(test)]
     pub(crate) fn on_text(
         &mut self,
         text: &str,
         now: Instant,
         window: Duration,
     ) -> Vec<&'static str> {
-        let shown = dl_banner(text);
-        let appeared = shown && !self.shown;
-        self.shown = shown;
-        if !appeared || self.last_fire.is_some_and(|t| now.duration_since(t) < DL_COOLDOWN) {
-            return Vec::new();
-        }
-        self.last_fire = Some(now);
-        let mut out = vec!["kill"];
-        if self.last_kill.is_some_and(|t| now.duration_since(t) <= window) {
-            out.push("multi_kill");
-        }
-        self.last_kill = Some(now);
-        out
+        let all: Vec<String> = zc_core::auto_clip::AutoGame::Deadlock
+            .events()
+            .iter()
+            .map(|e| e.id.to_owned())
+            .collect();
+        self.on_text_at(text, now, window, &all).into_iter().map(|(id, _)| id).collect()
     }
 }
 
 // Rainbow Six Siege
 // ---------------------------------------------------------------------------
 
-/// The events of one round's kills, `(offset secs after the round's timestamp, event id)` in
-/// time order. `kills` are `(offset, headshot)`. Kills within `window` seconds of the one before
-/// make a multi-kill; the round's fifth kill is an ace.
-fn siege_events(kills: &[(u32, bool)], window: u32) -> Vec<(u32, &'static str)> {
+/// Groups one round's kills into clip clusters and decides what events each cluster emits.
+/// `kills` are `(offset secs, headshot)`. Multi-kill means 2+ kills in the same round; the
+/// round's 5th+ kill triggers an ace on the final cluster.
+fn siege_clusters(
+    kills: &[(u32, bool)],
+    wanted: &[String],
+    join_secs: u32,
+) -> Vec<Vec<(u32, &'static str)>> {
+    if kills.is_empty() {
+        return Vec::new();
+    }
     let mut kills = kills.to_vec();
     kills.sort_unstable();
+
+    let mut clusters: Vec<Vec<(u32, bool)>> = Vec::new();
+    for (at, hs) in kills {
+        let join = join_secs > 0
+            && clusters
+                .last()
+                .and_then(|c| c.last())
+                .is_some_and(|&(prev, _)| at.saturating_sub(prev) <= join_secs);
+        if join {
+            if let Some(last) = clusters.last_mut() {
+                last.push((at, hs));
+            }
+        } else {
+            clusters.push(vec![(at, hs)]);
+        }
+    }
+
+    let total_kills: usize = clusters.iter().map(Vec::len).sum();
+    let round_is_multi = total_kills >= 2;
+    let round_is_ace = total_kills >= 5;
+    let want = |id: &str| wanted.iter().any(|e| e == id);
+    let num_clusters = clusters.len();
+
     let mut out = Vec::new();
-    let (mut streak, mut prev) = (0_u32, None::<u32>);
-    for (i, &(at, headshot)) in kills.iter().enumerate() {
-        streak = if prev.is_some_and(|p| at - p <= window) { streak + 1 } else { 1 };
-        prev = Some(at);
-        out.push((at, "kill"));
-        if headshot {
-            out.push((at, "headshot"));
+    for (idx, cluster) in clusters.into_iter().enumerate() {
+        let has_hs = cluster.iter().any(|&(_, hs)| hs);
+        let is_last_cluster = idx + 1 == num_clusters;
+        let triggers = want("kill")
+            || (want("headshot") && has_hs)
+            || (want("multi_kill") && round_is_multi)
+            || (want("ace") && round_is_ace && is_last_cluster);
+        if !triggers {
+            continue;
         }
-        if i == 4 {
-            out.push((at, "ace"));
-        } else if streak >= 2 {
-            out.push((at, "multi_kill"));
+        let mut batch = Vec::new();
+        for &(at, hs) in &cluster {
+            batch.push((at, "kill"));
+            if hs {
+                batch.push((at, "headshot"));
+            }
         }
+        if let Some(&(last_at, _)) = cluster.last() {
+            if round_is_ace && is_last_cluster {
+                batch.push((last_at, "ace"));
+            } else if cluster.len() >= 2
+                || (round_is_multi && !want("kill") && !(want("headshot") && has_hs))
+            {
+                batch.push((last_at, "multi_kill"));
+            }
+        }
+        out.push(batch);
     }
     out
 }
@@ -475,58 +726,97 @@ fn sleep_stop(stop: &AtomicBool, duration: Duration) -> bool {
     stop.load(Ordering::Relaxed)
 }
 
-/// Reads one finished round and hands its kills to the engine.
-fn siege_round(path: &Path, key: &Key, sink: &Sink, stop: &AtomicBool) {
+/// Reads one finished round and hands its kill clusters to the engine. Returns `true` if the
+/// replay parsed cleanly, `false` if reading or parsing failed (so the caller can retry).
+fn siege_round(path: &Path, key: &Key, sink: &Sink) -> bool {
     let parsed = std::fs::read(path)
         .map_err(|e| e.to_string())
         .and_then(|data| r6_replay::parse_round(&data).map_err(|e| e.to_string()));
     let round = match parsed {
         Ok(round) => round,
         Err(error) => {
-            tracing::warn!(%error, "Siege replay unreadable");
-            return;
+            tracing::warn!(%error, path = %path.display(), "Siege replay unreadable");
+            return false;
         }
     };
-    // Two kills this close make a multi-kill, even when joining clips is off.
-    let events = siege_events(&r6_replay::local_kills(&round), key.join.max(10));
-    let mut prev = None::<u32>;
-    for (at, id) in events {
-        if prev.is_some_and(|p| at - p > key.join) && sleep_stop(stop, SIEGE_GAP) {
-            return;
-        }
-        prev = Some(at);
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .and_then(|d| i64::try_from(d.as_secs()).ok())
-            .unwrap_or(0);
-        key.fire_ago(sink, id, secs_ago(now, round.timestamp, at));
+    let clusters = siege_clusters(&r6_replay::local_kills(&round), &key.events, key.join);
+    if clusters.is_empty() {
+        return true;
     }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .unwrap_or(0);
+    let ts = replay_unix(round.timestamp);
+    for cluster in clusters {
+        let events =
+            cluster.into_iter().map(|(at, id)| (id, secs_ago(now, ts, at))).collect::<Vec<_>>();
+        key.fire_batch_ago(sink, &events);
+    }
+    true
+}
+
+/// The replay header's `datetime` is the PC's *local* wall clock, not UTC (checked against real
+/// replays: header 02:06:10, file finished 02:09:32 local). `r6_replay` reads the digits as if
+/// UTC, so shift by the local offset. Without it the timestamp lands hours in the future and
+/// every event reads as "just now" (the clip is cut when the round ends, not at the kill).
+fn replay_unix(naive: i64) -> i64 {
+    let offset = time::OffsetDateTime::from_unix_timestamp(naive)
+        .ok()
+        .and_then(|t| time::UtcOffset::local_offset_at(t).ok())
+        .map_or(0, |o| i64::from(o.whole_seconds()));
+    naive - offset
+}
+
+struct SeenRec {
+    len: u64,
+    stable: u8,
+    retries: u8,
+    done: bool,
 }
 
 /// Watches Siege's replay folder until `stop`. Files already there when it starts are old rounds.
 fn siege_poll(stop: &AtomicBool, key: &Key, sink: &Sink) {
     let Some(root) = key.replay_dir.as_deref() else { return };
-    // Per file: its size and how many scans it has held it, or `None` once the round was handled.
-    let mut seen: HashMap<PathBuf, Option<(u64, u8)>> = HashMap::new();
+    let mut seen: HashMap<PathBuf, SeenRec> = HashMap::new();
     let mut first = true;
     while !stop.load(Ordering::Relaxed) {
-        for (path, len) in rec_files(root) {
-            let state = match seen.get(&path) {
-                None if first => None,
-                None => Some((len, 0)),
-                Some(None) => None,
-                Some(&Some((prev, n))) if prev == len && len > 0 => {
-                    if n + 1 >= SIEGE_STABLE_POLLS {
-                        siege_round(&path, key, sink, stop);
-                        None
+        let mut files = rec_files(root);
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        let current: HashSet<PathBuf> = files.iter().map(|(p, _)| p.clone()).collect();
+        seen.retain(|p, _| current.contains(p));
+
+        for (path, len) in files {
+            if first {
+                seen.insert(path, SeenRec { len, stable: 0, retries: 0, done: true });
+                continue;
+            }
+            let entry = seen.entry(path.clone()).or_insert(SeenRec {
+                len,
+                stable: 0,
+                retries: 0,
+                done: false,
+            });
+            if entry.done {
+                continue;
+            }
+            if len > 0 && entry.len == len {
+                entry.stable = entry.stable.saturating_add(1);
+                if entry.stable >= SIEGE_STABLE_POLLS {
+                    if siege_round(&path, key, sink) {
+                        entry.done = true;
                     } else {
-                        Some((len, n + 1))
+                        entry.retries = entry.retries.saturating_add(1);
+                        if entry.retries >= SIEGE_MAX_RETRIES {
+                            entry.done = true;
+                        }
                     }
                 }
-                Some(_) => Some((len, 0)),
-            };
-            seen.insert(path, state);
+            } else {
+                entry.len = len;
+                entry.stable = 0;
+            }
         }
         first = false;
         // Short sleeps, so a stop is noticed quickly.
@@ -561,7 +851,15 @@ impl Key {
     /// the tracked game isn't it (`game_path` is the tracked game's exe path, if it has one).
     fn for_game(s: &Settings, game: AutoGame, game_path: Option<&str>) -> Option<Self> {
         let a = &s.auto_clips;
-        let profile = game.exes().iter().find_map(|exe| s.profiles.find(exe))?;
+        if game == AutoGame::Deadlock
+            && game_path.and_then(AutoGame::from_exe) != Some(AutoGame::Deadlock)
+        {
+            return None;
+        }
+        let profile = game_path
+            .filter(|p| AutoGame::from_exe(p) == Some(game))
+            .and_then(|p| s.profiles.find(p))
+            .or_else(|| game.exes().iter().find_map(|exe| s.profiles.find(exe)))?;
         let events = profile.auto_clips.active_events(game);
         if !a.enabled || !profile.auto_clips.enabled || !s.dvr.enabled || events.is_empty() {
             return None;
@@ -585,28 +883,31 @@ impl Key {
         })
     }
 
-    /// Sends `id`, which happened `ago_secs` ago, if this feed's profile wants it.
-    fn fire_ago(&self, sink: &Sink, id: &'static str, ago_secs: i64) {
-        if self.events.iter().any(|e| e == id) {
-            sink(Command::AutoClipAgo {
-                label: id.to_owned(),
-                ago: Hns::from_secs(ago_secs),
-                before: Hns::from_secs(i64::from(self.before)),
-                after: Hns::from_secs(i64::from(self.after)),
-            });
+    /// Sends a batch of `(event_id, ago_secs)` pairs to the engine as one clip.
+    fn fire_batch_ago(&self, sink: &Sink, events: &[(&'static str, i64)]) {
+        if events.is_empty() {
+            return;
         }
+        sink(Command::AutoClipBatch {
+            events: events
+                .iter()
+                .map(|&(id, ago)| (id.to_owned(), Hns::from_secs(ago.max(0))))
+                .collect(),
+            before: Hns::from_secs(i64::from(self.before)),
+            after: Hns::from_secs(i64::from(self.after)),
+        });
     }
 
-    /// Sends `id` to the engine if this feed's profile wants it.
-    fn fire(&self, sink: &Sink, id: &'static str) {
-        if self.events.iter().any(|e| e == id) {
-            sink(Command::AutoClip {
-                label: id.to_owned(),
-                at: None,
-                before: Hns::from_secs(i64::from(self.before)),
-                after: Hns::from_secs(i64::from(self.after)),
-            });
+    /// Sends a batch of `(event_id, ago)` pairs to the engine as one clip.
+    fn fire_batch(&self, sink: &Sink, events: &[(&'static str, Duration)]) {
+        if events.is_empty() {
+            return;
         }
+        sink(Command::AutoClipBatch {
+            events: events.iter().map(|&(id, ago)| (id.to_owned(), Hns::from(ago))).collect(),
+            before: Hns::from_secs(i64::from(self.before)),
+            after: Hns::from_secs(i64::from(self.after)),
+        });
     }
 }
 
@@ -627,9 +928,14 @@ impl Feed {
                 AutoGame::Cs2 => {
                     let mut tracker = Cs2Tracker::default();
                     serve_cs2(&flag, |body| {
-                        for id in tracker.on_payload(body, &key.token) {
-                            key.fire(&sink, id);
-                        }
+                        let events = tracker.on_payload_at(
+                            body,
+                            &key.token,
+                            Instant::now(),
+                            &key.events,
+                            key.join,
+                        );
+                        key.fire_batch(&sink, &events);
                     });
                 }
                 AutoGame::WarThunder => wt_poll(&flag, &key, &sink),
@@ -659,17 +965,24 @@ fn wt_poll(stop: &AtomicBool, key: &Key, sink: &Sink) {
     let window = Duration::from_secs(u64::from(key.join.max(10)));
     let mut tracker = WtTracker::default();
     let mut last_dmg = 0_u64;
+    let mut errors = 0_u32;
     while !stop.load(Ordering::Relaxed) {
         match wt_get(&format!("/hudmsg?lastEvt=0&lastDmg={last_dmg}")) {
             Ok(body) => {
-                for id in tracker.on_poll(&body, &key.nickname, Instant::now(), window) {
-                    key.fire(sink, id);
-                }
+                errors = 0;
+                let events =
+                    tracker.on_poll_at(&body, &key.nickname, Instant::now(), window, &key.events);
+                key.fire_batch(sink, &events);
                 last_dmg = tracker.last_id.unwrap_or(0);
             }
             Err(_) => {
-                tracker.reset();
-                last_dmg = 0;
+                errors = errors.saturating_add(1);
+                // Only reset after 5 consecutive failures (~2.5 s) so brief HTTP hiccups never drop
+                // kills.
+                if errors >= 5 {
+                    tracker.reset();
+                    last_dmg = 0;
+                }
             }
         }
         // Short sleeps, so a stop is noticed quickly.
@@ -686,9 +999,9 @@ fn dl_poll(stop: &AtomicBool, key: &Key, sink: &Sink, reader: Option<&RegionRead
     let mut tracker = DlTracker::default();
     while !stop.load(Ordering::Relaxed) {
         let started = Instant::now();
-        let text = reader(DL_REGION).unwrap_or_default();
-        for id in tracker.on_text(&text, Instant::now(), window) {
-            key.fire(sink, id);
+        if let Some(text) = reader(DL_REGION) {
+            let events = tracker.on_text_at(&text, Instant::now(), window, &key.events);
+            key.fire_batch(sink, &events);
         }
         // Short sleeps, so a stop is noticed quickly.
         while started.elapsed() < DL_POLL {
@@ -825,6 +1138,8 @@ mod tests {
         assert_eq!(wt_event("Ace (Spitfire) has crashed", n), Some("death"));
         assert_eq!(wt_event("Ace (Spitfire) set afire foe (Bf 109)", n), Some("set_afire"));
         assert_eq!(wt_event("foe (Bf 109) set afire Ace (Spitfire)", n), None);
+        assert_eq!(wt_event("Ace (Spitfire) was destroyed by foe (Bf 109)", n), Some("death"));
+        assert_eq!(wt_event("ace (Spitfire) shot down foe (Bf 109)", n), Some("kill"));
         assert_eq!(wt_event("Acey (Spitfire) destroyed foe (Bf 109)", n), None, "other name");
         assert_eq!(wt_event("foe destroyed bar", n), None);
         assert_eq!(wt_event(hit, ""), None);
@@ -856,7 +1171,7 @@ mod tests {
     fn dl_banner_matches_keywords_through_ocr_noise() {
         assert!(dl_banner("YOU  KILLED  Haze"));
         assert!(dl_banner("xx you-killed\nsomeone"));
-        assert!(dl_banner("Kill Streak!"));
+        assert!(!dl_banner("Kill Streak!"));
         assert!(!dl_banner("Haze killed Seven"));
         assert!(!dl_banner(""));
     }
@@ -869,10 +1184,10 @@ mod tests {
         assert_eq!(t.on_text("you killed A", secs(1), win), ["kill"]);
         assert!(t.on_text("you killed A", secs(2), win).is_empty(), "same banner, still up");
         assert!(t.on_text("", secs(3), win).is_empty());
-        assert!(t.on_text("you killed B", secs(4), win).is_empty(), "inside the cooldown");
-        assert!(t.on_text("", secs(5), win).is_empty());
-        assert_eq!(t.on_text("you killed C", secs(8), win), ["kill", "multi_kill"]);
-        assert!(t.on_text("", secs(9), win).is_empty());
+        assert!(t.on_text("you killed B", secs(3), win).is_empty(), "inside the 2s cooldown");
+        assert!(t.on_text("", secs(4), win).is_empty());
+        assert_eq!(t.on_text("you killed C", secs(6), win), ["kill", "multi_kill"]);
+        assert!(t.on_text("", secs(7), win).is_empty());
         assert_eq!(t.on_text("you killed D", secs(30), win), ["kill"], "too long ago");
     }
 
@@ -880,21 +1195,22 @@ mod tests {
     fn siege_kills_make_multi_kills_and_an_ace() {
         // Kills at 100 s (headshot), 105 s, then 200 s, 203 s, 206 s: five in the round.
         let kills = [(203, false), (100, true), (206, false), (105, false), (200, false)];
+        let all: Vec<String> = AutoGame::Siege.events().iter().map(|e| e.id.to_owned()).collect();
+        let clusters = siege_clusters(&kills, &all, 10);
         assert_eq!(
-            siege_events(&kills, 10),
-            [
-                (100, "kill"),
-                (100, "headshot"),
-                (105, "kill"),
-                (105, "multi_kill"),
-                (200, "kill"),
-                (203, "kill"),
-                (203, "multi_kill"),
-                (206, "kill"),
-                (206, "ace"),
+            clusters,
+            vec![
+                vec![(100, "kill"), (100, "headshot"), (105, "kill"), (105, "multi_kill")],
+                vec![(200, "kill"), (203, "kill"), (206, "kill"), (206, "ace"),],
             ]
         );
-        assert!(siege_events(&[], 10).is_empty());
+        // With only multi_kill + ace enabled, 2 kills 40 s apart in the same round still trigger.
+        let multi_only = vec!["multi_kill".to_owned(), "ace".to_owned()];
+        let wide = siege_clusters(&[(50, false), (90, false)], &multi_only, 30);
+        assert_eq!(wide.len(), 2);
+        assert_eq!(wide[0], vec![(50, "kill"), (50, "multi_kill")]);
+        assert_eq!(wide[1], vec![(90, "kill"), (90, "multi_kill")]);
+        assert!(siege_clusters(&[], &all, 10).is_empty());
     }
 
     #[test]

@@ -1,7 +1,7 @@
-//! The Shared links screen: every clip shared to Litterbox, whether its link still works, and
-//! Copy / Open / Remove for each. The clock says when a link expires; while the screen is open
-//! each live-looking link is also asked of the server (a HEAD request) once a minute, because
-//! Litterbox can drop a file early. Results are kept in memory only.
+//! The Shared links screen: every clip shared to Litterbox (or Catbox), whether its link still
+//! works, and Copy / Open / Remove for each. The clock says when a link expires; while the screen
+//! is open each live-looking link is also asked of the server (a HEAD request) once a minute,
+//! because Litterbox can drop a file early. Results are kept in memory only.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -85,7 +85,7 @@ impl LinksView {
             .share_links
             .links
             .iter()
-            .filter(|l| matches!(l.state(now), LinkState::Live { .. }))
+            .filter(|l| l.state(now).is_live())
             .filter(|l| !self.in_flight.contains(&l.url))
             .filter(|l| self.checks.get(&l.url).is_none_or(|(_, at)| at.elapsed() >= RECHECK_AFTER))
             .map(|l| l.url.clone())
@@ -234,7 +234,7 @@ impl Render for LinksView {
                                     .text_size(px(theme::TEXT_CAPTION))
                                     .line_height(px(16.))
                                     .text_color(rgb(theme::MUTED_FG))
-                                    .child("Litterbox deletes each file 3 days after sharing"),
+                                    .child("Links last 3 days; backup links (Catbox) never expire"),
                             ),
                     ),
             )
@@ -290,7 +290,7 @@ impl Render for LinksView {
                 .enumerate()
                 .map(|(idx, link)| {
                     let state = self.state(link, now);
-                    let live = matches!(state, LinkState::Live { .. });
+                    let live = state.is_live();
                     let copied = self.copied.as_ref().is_some_and(|(url, at)| {
                         *url == link.url && at.elapsed() < COPIED_DURATION
                     });
@@ -300,6 +300,9 @@ impl Render for LinksView {
                             theme::BRAND,
                             format!("Live \u{b7} {}", remaining_label(remaining_secs)),
                         ),
+                        LinkState::Permanent => {
+                            (theme::BRAND, theme::BRAND, "Live \u{b7} never expires".to_owned())
+                        }
                         LinkState::Expired => {
                             (theme::TEXT_DIM, theme::MUTED_FG, "Expired".to_owned())
                         }

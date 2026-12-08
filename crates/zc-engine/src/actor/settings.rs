@@ -269,6 +269,8 @@ impl Actor {
             drop(self.persister.take());
             self.recorder.detach_ring();
             self.auto_pending = None;
+            self.auto_queue.clear();
+            self.last_auto = None;
             let off = DvrConfig { video_bytes: 0, audio_bytes: 0 };
             self.recorder.resize(off);
             self.dvr_applied = off;
@@ -557,6 +559,7 @@ impl Actor {
         match self.ports.video.as_mut().map(|video| video.start(&config, sink, health)) {
             Some(Ok(codec)) => {
                 tracing::info!(codec = codec.name(), ?target, "capture started");
+                self.capture_paused_since = None;
                 // A fresh start is a healthy pipeline, so any recovery in progress is over.
                 self.watchdog = Some(Watchdog::new(WatchdogConfig::default(), codec));
                 self.video_config = Some(config);
@@ -687,6 +690,7 @@ impl Actor {
         }
         // The next start carries on from the end of the buffered footage, not from the wall clock.
         self.recorder.pause();
+        self.capture_paused_since.get_or_insert_with(Instant::now);
         // A recovery cut short here must not restart the encoder later (a pending flush's
         // `Flushed` then finds no watchdog and is dropped).
         self.watchdog = None;
