@@ -20,22 +20,23 @@ fn close_auto_clip_events_join_and_the_most_notable_names_the_clip() {
         end: s(105),
         first: s(100),
         last: s(100),
+        full_round: false,
         due: std::time::Instant::now(),
     };
     assert!(
-        p.join_batch(&["ace".into()], s(108), s(108), before, after, window, max_span),
+        p.join_batch(&["ace".into()], s(108), s(108), before, after, window, max_span, false),
         "8 s after the last"
     );
     assert_eq!((p.title().as_str(), p.start, p.end, p.last), ("Ace", s(85), s(113), s(108)));
-    assert!(p.join_batch(&["kill".into()], s(115), s(115), before, after, window, max_span));
+    assert!(p.join_batch(&["kill".into()], s(115), s(115), before, after, window, max_span, false));
     assert_eq!((p.title().as_str(), p.end), ("Ace", s(120)), "ace stays the name");
     assert!(
-        !p.join_batch(&["kill".into()], s(140), s(140), before, after, window, max_span),
+        !p.join_batch(&["kill".into()], s(140), s(140), before, after, window, max_span, false),
         "too late"
     );
     // An event reported late, from before the clip's first one, grows it backwards.
-    assert!(p.join_batch(&["kill".into()], s(110), s(110), before, after, window, max_span));
-    assert!(p.join_batch(&["death".into()], s(108), s(108), s(30), after, window, max_span));
+    assert!(p.join_batch(&["kill".into()], s(110), s(110), before, after, window, max_span, false));
+    assert!(p.join_batch(&["death".into()], s(108), s(108), s(30), after, window, max_span, false));
     assert_eq!((p.start, p.last), (s(78), s(115)));
     assert_eq!(super::wait_for(s(120), s(100)), std::time::Duration::from_secs(20));
     assert_eq!(super::wait_for(s(100), s(120)), std::time::Duration::ZERO, "already past");
@@ -56,10 +57,20 @@ fn a_late_reported_event_lands_in_the_past_and_its_clip_is_ready_at_once() {
         end: at + s(5),
         first: at,
         last: at,
+        full_round: false,
         due: std::time::Instant::now(),
     };
     // A second kill 6 s later, reported at the same time, joins and extends the clip.
-    assert!(p.join_batch(&["multi_kill".into()], s(266), s(266), s(15), s(5), s(10), s(300)));
+    assert!(p.join_batch(
+        &["multi_kill".into()],
+        s(266),
+        s(266),
+        s(15),
+        s(5),
+        s(10),
+        s(300),
+        false
+    ));
     assert_eq!((p.title().as_str(), p.start, p.end), ("Multi-kill", s(245), s(271)));
 }
 
@@ -2625,6 +2636,7 @@ fn auto_clips_merge_post_write_into_combined_title_and_delete_superseded_file() 
             events: vec![("kill".into(), Hns::ZERO), ("bomb_defused".into(), Hns::ZERO)],
             before: Hns::from_secs(1),
             after: Hns::ZERO,
+            full_round: false,
         })
         .unwrap();
     let second = match wait_for(&engine, |e| matches!(e, EngineEvent::ClipSaved { .. })) {
@@ -2668,6 +2680,7 @@ fn non_joining_auto_clip_batches_queue_without_double_clipping() {
             ],
             before: Hns::from_millis(500),
             after: Hns::ZERO,
+            full_round: false,
         })
         .unwrap();
     engine
@@ -2675,6 +2688,7 @@ fn non_joining_auto_clip_batches_queue_without_double_clipping() {
             events: vec![("kill".into(), Hns::ZERO), ("multi_kill".into(), Hns::ZERO)],
             before: Hns::from_millis(500),
             after: Hns::ZERO,
+            full_round: false,
         })
         .unwrap();
 
@@ -2687,6 +2701,126 @@ fn non_joining_auto_clip_batches_queue_without_double_clipping() {
         }
     }
     assert_eq!(titles, vec!["Headshot".to_owned(), "Multi-kill".to_owned()]);
+
+    engine.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn full_round_multikill_and_ace_supersede_same_round_clips_across_gaps_without_touching_prior_round()
+ {
+    let dir = std::env::temp_dir().join(format!("zeroclip-full-round-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut settings = screen_settings();
+    settings.recording.output_dir = Some(dir.clone());
+    // Disable join_secs so only `full_round` superseding can merge clips from the same round.
+    settings.auto_clips.join_secs = 0;
+    let ports = Ports {
+        video: Some(Box::new(SyntheticVideoSource::new().realtime(true))),
+        ..Ports::default()
+    };
+    let (engine, _) = spawn_in(settings, ports);
+    wait_for(&engine, |e| matches!(e, EngineEvent::Status(s) if s.buffered >= Hns::from_secs(2)));
+
+    // Round 1 clip: must remain untouched when Round 2 supersedes its own partial clips.
+    engine
+        .send(Command::AutoClip {
+            label: "kill".into(),
+            at: None,
+            before: Hns::from_millis(400),
+            after: Hns::ZERO,
+        })
+        .unwrap();
+    let r1_path = match wait_for(&engine, |e| matches!(e, EngineEvent::ClipSaved { .. })) {
+        EngineEvent::ClipSaved { path, .. } => path,
+        other => unreachable!("{other:?}"),
+    };
+    assert!(r1_path.exists());
+
+    // Advance into Round 2 (~2 s later so Round 2's Kill 1 is clearly after Round 1).
+    std::thread::sleep(Duration::from_secs(2));
+    let r2_start = std::time::Instant::now();
+
+    // Round 2 Kill 1 + Kill 2 -> `2 Kills` clip.
+    engine
+        .send(Command::AutoClipBatch {
+            events: vec![
+                ("kill".into(), Hns::from_millis(400)),
+                ("kill".into(), Hns::ZERO),
+                ("multi_kill".into(), Hns::ZERO),
+            ],
+            before: Hns::from_millis(400),
+            after: Hns::ZERO,
+            full_round: true,
+        })
+        .unwrap();
+    let r2_2k = match wait_for(&engine, |e| matches!(e, EngineEvent::ClipSaved { .. })) {
+        EngineEvent::ClipSaved { path, auto, .. } => {
+            assert_eq!(auto.as_deref(), Some("2 Kills"));
+            path
+        }
+        other => unreachable!("{other:?}"),
+    };
+    assert!(r2_2k.exists());
+
+    // Round 2 Bomb planted in between.
+    std::thread::sleep(Duration::from_millis(300));
+    engine
+        .send(Command::AutoClip {
+            label: "bomb_planted".into(),
+            at: None,
+            before: Hns::from_millis(300),
+            after: Hns::ZERO,
+        })
+        .unwrap();
+    let r2_plant = match wait_for(&engine, |e| matches!(e, EngineEvent::ClipSaved { .. })) {
+        EngineEvent::ClipSaved { path, auto, .. } => {
+            assert_eq!(auto.as_deref(), Some("Bomb planted"));
+            path
+        }
+        other => unreachable!("{other:?}"),
+    };
+    assert!(r2_plant.exists());
+
+    // Round 2 Kill 5 (Ace) arrives later, spanning back to Round 2 Kill 1.
+    std::thread::sleep(Duration::from_millis(600));
+    let k1_ago = Hns::from(r2_start.elapsed()) + Hns::from_millis(400);
+    let k2_ago = Hns::from(r2_start.elapsed());
+    engine
+        .send(Command::AutoClipBatch {
+            events: vec![
+                ("kill".into(), k1_ago),
+                ("kill".into(), k2_ago),
+                ("kill".into(), Hns::from_millis(300)),
+                ("kill".into(), Hns::from_millis(150)),
+                ("kill".into(), Hns::ZERO),
+                ("ace".into(), Hns::ZERO),
+            ],
+            before: Hns::from_millis(400),
+            after: Hns::ZERO,
+            full_round: true,
+        })
+        .unwrap();
+    let r2_ace = match wait_for(&engine, |e| matches!(e, EngineEvent::ClipSaved { .. })) {
+        EngineEvent::ClipSaved { path, auto, merged, .. } => {
+            assert_eq!(auto.as_deref(), Some("Ace + Bomb planted"));
+            assert!(merged, "full_round Ace must supersede Round 2 partial clips");
+            path
+        }
+        other => unreachable!("{other:?}"),
+    };
+
+    assert!(r2_ace.exists());
+    assert!(r1_path.exists(), "Round 1 clip must not be deleted by Round 2 Ace");
+    assert!(!r2_2k.exists(), "superseded Round 2 2K clip must be deleted");
+    assert!(!r2_plant.exists(), "superseded Round 2 Bomb planted clip must be deleted");
+
+    let markers = zc_core::bookmarks::load_markers(&r2_ace);
+    let kill_markers = markers.iter().filter(|m| m.kind.as_deref() == Some("kill")).count();
+    let plant_markers =
+        markers.iter().filter(|m| m.kind.as_deref() == Some("bomb_planted")).count();
+    assert_eq!(kill_markers, 5, "expected 5 kill markers without duplicates: {markers:?}");
+    assert_eq!(plant_markers, 1, "expected 1 bomb_planted marker: {markers:?}");
 
     engine.shutdown();
     let _ = std::fs::remove_dir_all(dir);

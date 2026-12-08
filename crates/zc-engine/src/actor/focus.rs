@@ -267,7 +267,7 @@ impl Actor {
         self.stop_session();
         // Never merge a newly tracked game's save into an earlier game's clip (e.g. in Screen mode).
         self.last_save = None;
-        self.last_auto = None;
+        self.recent_autos.clear();
         self.tracked = Some(Tracked {
             pid,
             exe: name.to_owned(),
@@ -497,7 +497,7 @@ impl Actor {
         }
         self.tracked = None;
         self.last_save = None;
-        self.last_auto = None;
+        self.recent_autos.clear();
         self.sync_auto_feeds();
         // A prompt about the game that just exited has nothing left to switch away from.
         self.focus_pending = None;

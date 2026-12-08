@@ -70,6 +70,19 @@ struct Cs2Snap {
     round_hs: i64,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct RoundKill {
+    at: Instant,
+    headshot: bool,
+}
+
+/// Output of [`Cs2Tracker::on_payload_at`].
+#[derive(Debug, Default)]
+pub(crate) struct Cs2Batch {
+    pub(crate) events: Vec<(&'static str, Duration)>,
+    pub(crate) full_round: bool,
+}
+
 /// Turns CS2's stream of payloads into events by comparing each with the one before.
 #[derive(Default)]
 pub(crate) struct Cs2Tracker {
@@ -77,8 +90,7 @@ pub(crate) struct Cs2Tracker {
     bomb: String,
     round_phase: String,
     prev: Option<Cs2Snap>,
-    round_kill_times: Vec<Instant>,
-    round_clipped: bool,
+    round_kills: Vec<RoundKill>,
 }
 
 impl Cs2Tracker {
@@ -90,16 +102,15 @@ impl Cs2Tracker {
         token: &str,
         now: Instant,
         wanted: &[String],
-        join_secs: u32,
-    ) -> Vec<(&'static str, Duration)> {
-        let Ok(v) = serde_json::from_str::<Value>(body) else { return Vec::new() };
+    ) -> Cs2Batch {
+        let Ok(v) = serde_json::from_str::<Value>(body) else { return Cs2Batch::default() };
         if !token.is_empty() && v["auth"]["token"].as_str() != Some(token) {
-            return Vec::new();
+            return Cs2Batch::default();
         }
         let map_phase = v["map"]["phase"].as_str().unwrap_or_default();
         let round_phase = v["round"]["phase"].as_str().unwrap_or_default();
         if map_phase.eq_ignore_ascii_case("warmup") || round_phase.eq_ignore_ascii_case("warmup") {
-            return Vec::new();
+            return Cs2Batch::default();
         }
 
         let map_name = v["map"]["name"].as_str().unwrap_or_default();
@@ -108,8 +119,7 @@ impl Cs2Tracker {
             self.prev = None;
             self.bomb.clear();
             self.round_phase.clear();
-            self.round_kill_times.clear();
-            self.round_clipped = false;
+            self.round_kills.clear();
         } else if !map_name.is_empty() && self.map.is_empty() {
             self.map = map_name.to_owned();
         }
@@ -123,8 +133,7 @@ impl Cs2Tracker {
                     p.round_kills = 0;
                     p.round_hs = 0;
                 }
-                self.round_kill_times.clear();
-                self.round_clipped = false;
+                self.round_kills.clear();
             }
             self.round_phase = round_phase.to_owned();
         }
@@ -150,16 +159,16 @@ impl Cs2Tracker {
         let (Some(me), Some(who)) =
             (v["provider"]["steamid"].as_str(), v["player"]["steamid"].as_str())
         else {
-            return out;
+            return Cs2Batch { events: out, full_round: false };
         };
         if me != who {
             // Watching someone else: keep map/bomb/phase, reset personal counters.
             self.prev = None;
-            return out;
+            return Cs2Batch { events: out, full_round: false };
         }
         let (state, stats) = (&v["player"]["state"], &v["player"]["match_stats"]);
         if !state.is_object() || !stats.is_object() {
-            return out;
+            return Cs2Batch { events: out, full_round: false };
         }
         let n = |x: &Value| x.as_i64().unwrap_or(0);
         let snap = Cs2Snap {
@@ -169,19 +178,28 @@ impl Cs2Tracker {
             round_kills: n(&state["round_kills"]),
             round_hs: n(&state["round_killhs"]),
         };
-        let Some(prev) = self.prev.replace(snap.clone()) else { return out };
+        let Some(prev) = self.prev.replace(snap.clone()) else {
+            return Cs2Batch { events: out, full_round: false };
+        };
         // A new match starts the counters over: that is a new baseline, not events.
         if snap.kills < prev.kills || snap.deaths < prev.deaths || snap.mvps < prev.mvps {
-            self.round_kill_times.clear();
-            self.round_clipped = false;
-            return out;
+            self.round_kills.clear();
+            return Cs2Batch { events: out, full_round: false };
+        }
+        // Reset round kill history if `round_kills` dropped (even if `freezetime` was skipped).
+        if snap.round_kills < prev.round_kills {
+            self.round_kills.clear();
         }
 
         let want = |id: &str| wanted.iter().any(|e| e == id);
         let got_kill = snap.kills > prev.kills;
         let got_hs = snap.round_hs > prev.round_hs;
         if got_kill {
-            self.round_kill_times.push(now);
+            let new_kills = usize::try_from(snap.kills - prev.kills).unwrap_or(1);
+            let new_hs = usize::try_from((snap.round_hs - prev.round_hs).max(0)).unwrap_or(0);
+            for i in 0..new_kills {
+                self.round_kills.push(RoundKill { at: now, headshot: i < new_hs });
+            }
         }
         let is_multi = snap.round_kills > prev.round_kills && (2..=4).contains(&snap.round_kills);
         let is_ace = snap.round_kills > prev.round_kills && snap.round_kills >= 5;
@@ -190,28 +208,31 @@ impl Cs2Tracker {
             || (got_hs && want("headshot"))
             || (is_multi && want("multi_kill"))
             || (is_ace && want("ace"));
+        let full_round = kill_triggered
+            && (2..=5).contains(&snap.round_kills)
+            && (want("multi_kill") || (is_ace && want("ace")));
         if kill_triggered {
-            // If `kill` was off and this is the 2nd kill of the round, pull Kill #1 into the batch
-            // so both kills appear in one combined clip.
-            if !self.round_clipped && self.round_kill_times.len() >= 2 {
-                let first_at = self.round_kill_times[0];
-                let ago = now.saturating_duration_since(first_at);
-                if ago <= Duration::from_secs(u64::from(join_secs.max(60))) {
+            if full_round {
+                for rk in &self.round_kills {
+                    let ago = now.saturating_duration_since(rk.at);
                     out.push(("kill", ago));
+                    if rk.headshot {
+                        out.push(("headshot", ago));
+                    }
                 }
-            }
-            if got_kill {
-                out.push(("kill", Duration::ZERO));
-            }
-            if got_hs {
-                out.push(("headshot", Duration::ZERO));
+            } else {
+                if got_kill {
+                    out.push(("kill", Duration::ZERO));
+                }
+                if got_hs {
+                    out.push(("headshot", Duration::ZERO));
+                }
             }
             if is_ace {
                 out.push(("ace", Duration::ZERO));
             } else if is_multi {
                 out.push(("multi_kill", Duration::ZERO));
             }
-            self.round_clipped = true;
         }
         if snap.mvps > prev.mvps && want("mvp") {
             out.push(("mvp", Duration::ZERO));
@@ -219,14 +240,15 @@ impl Cs2Tracker {
         if snap.deaths > prev.deaths && want("death") {
             out.push(("death", Duration::ZERO));
         }
-        out
+        Cs2Batch { events: out, full_round }
     }
 
     #[cfg(test)]
     pub(crate) fn on_payload(&mut self, body: &str, token: &str) -> Vec<&'static str> {
         let all: Vec<String> =
             zc_core::auto_clip::AutoGame::Cs2.events().iter().map(|e| e.id.to_owned()).collect();
-        self.on_payload_at(body, token, Instant::now(), &all, 30)
+        self.on_payload_at(body, token, Instant::now(), &all)
+            .events
             .into_iter()
             .map(|(id, _)| id)
             .collect()
@@ -604,19 +626,46 @@ impl DlTracker {
 // Rainbow Six Siege
 // ---------------------------------------------------------------------------
 
-/// Groups one round's kills into clip clusters and decides what events each cluster emits.
-/// `kills` are `(offset secs, headshot)`. Multi-kill means 2+ kills in the same round; the
-/// round's 5th+ kill triggers an ace on the final cluster.
-fn siege_clusters(
-    kills: &[(u32, bool)],
-    wanted: &[String],
-    join_secs: u32,
-) -> Vec<Vec<(u32, &'static str)>> {
+/// One clip batch produced from a Siege round's kills.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SiegeBatch {
+    events: Vec<(u32, &'static str)>,
+    full_round: bool,
+}
+
+/// Groups one round's kills into clip batches.
+///
+/// For standard rounds with 2–5 kills when `multi_kill` (or `ace` for 5 kills) is enabled, emits
+/// a single full-round `SiegeBatch` spanning Kill #1 through the final kill regardless of gaps.
+/// Otherwise (single kills, `multi_kill`+`ace` off, or 6+ respawn/TDM kills) clusters by
+/// `join_secs`.
+fn siege_clusters(kills: &[(u32, bool)], wanted: &[String], join_secs: u32) -> Vec<SiegeBatch> {
     if kills.is_empty() {
         return Vec::new();
     }
     let mut kills = kills.to_vec();
     kills.sort_unstable();
+
+    let total_kills = kills.len();
+    let want = |id: &str| wanted.iter().any(|e| e == id);
+
+    if (2..=5).contains(&total_kills) && (want("multi_kill") || (total_kills == 5 && want("ace"))) {
+        let mut batch = Vec::new();
+        for &(at, hs) in &kills {
+            batch.push((at, "kill"));
+            if hs {
+                batch.push((at, "headshot"));
+            }
+        }
+        if let Some(&(last_at, _)) = kills.last() {
+            if total_kills == 5 {
+                batch.push((last_at, "ace"));
+            } else {
+                batch.push((last_at, "multi_kill"));
+            }
+        }
+        return vec![SiegeBatch { events: batch, full_round: true }];
+    }
 
     let mut clusters: Vec<Vec<(u32, bool)>> = Vec::new();
     for (at, hs) in kills {
@@ -634,20 +683,13 @@ fn siege_clusters(
         }
     }
 
-    let total_kills: usize = clusters.iter().map(Vec::len).sum();
-    let round_is_multi = total_kills >= 2;
-    let round_is_ace = total_kills >= 5;
-    let want = |id: &str| wanted.iter().any(|e| e == id);
-    let num_clusters = clusters.len();
-
     let mut out = Vec::new();
-    for (idx, cluster) in clusters.into_iter().enumerate() {
+    for cluster in clusters {
         let has_hs = cluster.iter().any(|&(_, hs)| hs);
-        let is_last_cluster = idx + 1 == num_clusters;
         let triggers = want("kill")
             || (want("headshot") && has_hs)
-            || (want("multi_kill") && round_is_multi)
-            || (want("ace") && round_is_ace && is_last_cluster);
+            || (want("multi_kill") && cluster.len() >= 2)
+            || (want("ace") && cluster.len() >= 5);
         if !triggers {
             continue;
         }
@@ -659,15 +701,13 @@ fn siege_clusters(
             }
         }
         if let Some(&(last_at, _)) = cluster.last() {
-            if round_is_ace && is_last_cluster {
+            if cluster.len() >= 5 {
                 batch.push((last_at, "ace"));
-            } else if cluster.len() >= 2
-                || (round_is_multi && !want("kill") && !(want("headshot") && has_hs))
-            {
+            } else if cluster.len() >= 2 {
                 batch.push((last_at, "multi_kill"));
             }
         }
-        out.push(batch);
+        out.push(SiegeBatch { events: batch, full_round: false });
     }
     out
 }
@@ -750,9 +790,12 @@ fn siege_round(path: &Path, key: &Key, sink: &Sink) -> bool {
         .unwrap_or(0);
     let ts = replay_unix(round.timestamp);
     for cluster in clusters {
-        let events =
-            cluster.into_iter().map(|(at, id)| (id, secs_ago(now, ts, at))).collect::<Vec<_>>();
-        key.fire_batch_ago(sink, &events);
+        let events = cluster
+            .events
+            .into_iter()
+            .map(|(at, id)| (id, secs_ago(now, ts, at)))
+            .collect::<Vec<_>>();
+        key.fire_batch_ago(sink, &events, cluster.full_round);
     }
     true
 }
@@ -884,7 +927,7 @@ impl Key {
     }
 
     /// Sends a batch of `(event_id, ago_secs)` pairs to the engine as one clip.
-    fn fire_batch_ago(&self, sink: &Sink, events: &[(&'static str, i64)]) {
+    fn fire_batch_ago(&self, sink: &Sink, events: &[(&'static str, i64)], full_round: bool) {
         if events.is_empty() {
             return;
         }
@@ -895,11 +938,12 @@ impl Key {
                 .collect(),
             before: Hns::from_secs(i64::from(self.before)),
             after: Hns::from_secs(i64::from(self.after)),
+            full_round,
         });
     }
 
     /// Sends a batch of `(event_id, ago)` pairs to the engine as one clip.
-    fn fire_batch(&self, sink: &Sink, events: &[(&'static str, Duration)]) {
+    fn fire_batch(&self, sink: &Sink, events: &[(&'static str, Duration)], full_round: bool) {
         if events.is_empty() {
             return;
         }
@@ -907,6 +951,7 @@ impl Key {
             events: events.iter().map(|&(id, ago)| (id.to_owned(), Hns::from(ago))).collect(),
             before: Hns::from_secs(i64::from(self.before)),
             after: Hns::from_secs(i64::from(self.after)),
+            full_round,
         });
     }
 }
@@ -928,14 +973,9 @@ impl Feed {
                 AutoGame::Cs2 => {
                     let mut tracker = Cs2Tracker::default();
                     serve_cs2(&flag, |body| {
-                        let events = tracker.on_payload_at(
-                            body,
-                            &key.token,
-                            Instant::now(),
-                            &key.events,
-                            key.join,
-                        );
-                        key.fire_batch(&sink, &events);
+                        let batch =
+                            tracker.on_payload_at(body, &key.token, Instant::now(), &key.events);
+                        key.fire_batch(&sink, &batch.events, batch.full_round);
                     });
                 }
                 AutoGame::WarThunder => wt_poll(&flag, &key, &sink),
@@ -972,7 +1012,7 @@ fn wt_poll(stop: &AtomicBool, key: &Key, sink: &Sink) {
                 errors = 0;
                 let events =
                     tracker.on_poll_at(&body, &key.nickname, Instant::now(), window, &key.events);
-                key.fire_batch(sink, &events);
+                key.fire_batch(sink, &events, false);
                 last_dmg = tracker.last_id.unwrap_or(0);
             }
             Err(_) => {
@@ -1001,7 +1041,7 @@ fn dl_poll(stop: &AtomicBool, key: &Key, sink: &Sink, reader: Option<&RegionRead
         let started = Instant::now();
         if let Some(text) = reader(DL_REGION) {
             let events = tracker.on_text_at(&text, Instant::now(), window, &key.events);
-            key.fire_batch(sink, &events);
+            key.fire_batch(sink, &events, false);
         }
         // Short sleeps, so a stop is noticed quickly.
         while started.elapsed() < DL_POLL {
@@ -1073,10 +1113,83 @@ mod tests {
         assert_eq!(t.on_payload(&cs2("1", "1", "de_dust2", 1, 1, 0, ""), ""), ["kill"]);
         assert_eq!(
             t.on_payload(&cs2("1", "1", "de_dust2", 2, 2, 1, ""), ""),
-            ["kill", "headshot", "multi_kill"]
+            ["kill", "kill", "headshot", "multi_kill"]
         );
         assert_eq!(t.on_payload(&cs2("1", "1", "de_dust2", 2, 2, 1, ""), ""), Vec::<&str>::new());
-        assert_eq!(t.on_payload(&cs2("1", "1", "de_dust2", 5, 5, 1, ""), ""), ["kill", "ace"]);
+        assert_eq!(
+            t.on_payload(&cs2("1", "1", "de_dust2", 5, 5, 1, ""), ""),
+            ["kill", "kill", "headshot", "kill", "kill", "kill", "ace"]
+        );
+    }
+
+    #[test]
+    fn cs2_spread_out_round_multikills_and_aces_include_all_round_kills() {
+        let mut t = Cs2Tracker::default();
+        let wanted = vec!["multi_kill".to_owned(), "ace".to_owned()];
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+
+        // Baseline
+        assert!(
+            t.on_payload_at(&cs2("1", "1", "de_mirage", 0, 0, 0, ""), "", t0, &wanted)
+                .events
+                .is_empty()
+        );
+
+        // Kill 1 at t=10s: singular `kill` is off, so nothing fires yet.
+        assert!(
+            t.on_payload_at(&cs2("1", "1", "de_mirage", 1, 1, 0, ""), "", at(10), &wanted)
+                .events
+                .is_empty()
+        );
+
+        // Kill 2 at t=70s (60 s later): emits full_round=true with Kill 1 at ago=60s and Kill 2 at ago=0s.
+        let b2 = t.on_payload_at(&cs2("1", "1", "de_mirage", 2, 2, 1, ""), "", at(70), &wanted);
+        assert!(b2.full_round);
+        assert_eq!(
+            b2.events,
+            vec![
+                ("kill", Duration::from_secs(60)),
+                ("kill", Duration::ZERO),
+                ("headshot", Duration::ZERO),
+                ("multi_kill", Duration::ZERO),
+            ]
+        );
+
+        // Kill 3 at t=110s, Kill 4 at t=120s, Kill 5 at t=150s: each includes all round kills.
+        let b3 = t.on_payload_at(&cs2("1", "1", "de_mirage", 3, 3, 1, ""), "", at(110), &wanted);
+        assert!(b3.full_round);
+        assert_eq!(b3.events.iter().filter(|(id, _)| *id == "kill").count(), 3);
+        assert_eq!(b3.events.last().unwrap().0, "multi_kill");
+
+        let b5 = t.on_payload_at(&cs2("1", "1", "de_mirage", 5, 5, 1, ""), "", at(150), &wanted);
+        assert!(b5.full_round);
+        assert_eq!(b5.events.iter().filter(|(id, _)| *id == "kill").count(), 5);
+        assert_eq!(b5.events[0], ("kill", Duration::from_secs(140)));
+        assert_eq!(b5.events.last().unwrap().0, "ace");
+
+        // Next round (`round_kills` drops back to 0 even without a freezetime packet): resets history.
+        assert!(
+            t.on_payload_at(&cs2("1", "1", "de_mirage", 5, 0, 0, ""), "", at(165), &wanted)
+                .events
+                .is_empty()
+        );
+        assert!(
+            t.on_payload_at(&cs2("1", "1", "de_mirage", 6, 1, 0, ""), "", at(180), &wanted)
+                .events
+                .is_empty()
+        );
+        let next_2k =
+            t.on_payload_at(&cs2("1", "1", "de_mirage", 7, 2, 0, ""), "", at(200), &wanted);
+        assert!(next_2k.full_round);
+        assert_eq!(
+            next_2k.events,
+            vec![
+                ("kill", Duration::from_secs(20)),
+                ("kill", Duration::ZERO),
+                ("multi_kill", Duration::ZERO),
+            ]
+        );
     }
 
     #[test]
@@ -1193,23 +1306,71 @@ mod tests {
 
     #[test]
     fn siege_kills_make_multi_kills_and_an_ace() {
-        // Kills at 100 s (headshot), 105 s, then 200 s, 203 s, 206 s: five in the round.
-        let kills = [(203, false), (100, true), (206, false), (105, false), (200, false)];
         let all: Vec<String> = AutoGame::Siege.events().iter().map(|e| e.id.to_owned()).collect();
+        // Spread-out 5K Ace (even with 95 s gaps > join_secs) becomes one full-round Ace clip.
+        let kills = [(203, false), (100, true), (206, false), (105, false), (200, false)];
         let clusters = siege_clusters(&kills, &all, 10);
         assert_eq!(
             clusters,
-            vec![
-                vec![(100, "kill"), (100, "headshot"), (105, "kill"), (105, "multi_kill")],
-                vec![(200, "kill"), (203, "kill"), (206, "kill"), (206, "ace"),],
-            ]
+            vec![SiegeBatch {
+                events: vec![
+                    (100, "kill"),
+                    (100, "headshot"),
+                    (105, "kill"),
+                    (200, "kill"),
+                    (203, "kill"),
+                    (206, "kill"),
+                    (206, "ace"),
+                ],
+                full_round: true,
+            }]
         );
-        // With only multi_kill + ace enabled, 2 kills 40 s apart in the same round still trigger.
+
+        // Spread-out 2K / 3K / 4K with 60 s gaps and only `multi_kill` + `ace` enabled: one full-round clip.
         let multi_only = vec!["multi_kill".to_owned(), "ace".to_owned()];
-        let wide = siege_clusters(&[(50, false), (90, false)], &multi_only, 30);
-        assert_eq!(wide.len(), 2);
-        assert_eq!(wide[0], vec![(50, "kill"), (50, "multi_kill")]);
-        assert_eq!(wide[1], vec![(90, "kill"), (90, "multi_kill")]);
+        let wide_2k = siege_clusters(&[(50, false), (110, false)], &multi_only, 30);
+        assert_eq!(
+            wide_2k,
+            vec![SiegeBatch {
+                events: vec![(50, "kill"), (110, "kill"), (110, "multi_kill")],
+                full_round: true,
+            }]
+        );
+        let wide_3k = siege_clusters(&[(30, false), (90, false), (150, true)], &multi_only, 30);
+        assert_eq!(
+            wide_3k,
+            vec![SiegeBatch {
+                events: vec![
+                    (30, "kill"),
+                    (90, "kill"),
+                    (150, "kill"),
+                    (150, "headshot"),
+                    (150, "multi_kill"),
+                ],
+                full_round: true,
+            }]
+        );
+
+        // Only `ace` enabled on a spread-out 5K Ace still emits all 5 kills as one clip.
+        let ace_only = vec!["ace".to_owned()];
+        let wide_ace = siege_clusters(
+            &[(10, false), (70, false), (130, false), (180, false), (220, false)],
+            &ace_only,
+            30,
+        );
+        assert_eq!(wide_ace.len(), 1);
+        assert!(wide_ace[0].full_round);
+        assert_eq!(wide_ace[0].events.len(), 6);
+
+        // Respawn/TDM mode (6+ kills) falls back to `join_secs` clustering.
+        let tdm = siege_clusters(
+            &[(10, false), (15, false), (80, false), (85, false), (150, false), (155, false)],
+            &all,
+            20,
+        );
+        assert_eq!(tdm.len(), 3);
+        assert!(tdm.iter().all(|b| !b.full_round));
+
         assert!(siege_clusters(&[], &all, 10).is_empty());
     }
 
