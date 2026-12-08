@@ -540,7 +540,7 @@ impl BodyScanner {
                     if self.saw_defuser
                         && self.plant.is_none()
                         && let Some(prev) = self.prev_nonzero_clock
-                        && (prev > 46 || prev < 43)
+                        && !(43..=46).contains(&prev)
                         && (44..=45).contains(&new_clock)
                     {
                         self.plant = Some(prev);
