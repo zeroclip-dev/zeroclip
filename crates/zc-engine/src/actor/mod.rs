@@ -210,7 +210,7 @@ impl Engine {
             feeds: Feeds::default(),
             auto_pending: None,
             auto_queue: VecDeque::new(),
-            last_auto: None,
+            recent_autos: Vec::new(),
             capture_paused_since: None,
             markers: Vec::new(),
             last_save: None,
@@ -403,8 +403,9 @@ struct Actor {
     auto_pending: Option<AutoPending>,
     /// Queued non-joining auto clips waiting behind `auto_pending`.
     auto_queue: VecDeque<AutoPending>,
-    /// The last auto clip written, so a close follow-up event can merge into one extended clip.
-    last_auto: Option<LastAutoSave>,
+    /// Recent auto clips written, so follow-up or full-round events can merge into one extended
+    /// clip.
+    recent_autos: Vec<LastAutoSave>,
     /// When capture paused while keeping the DVR buffer (used to adjust late `AutoClipAgo`).
     capture_paused_since: Option<Instant>,
     /// Recent bookmarks and auto clip events in the DVR's time, for the clips cut from the buffer.
@@ -520,7 +521,7 @@ impl Actor {
         self.recorder.clear();
         self.auto_pending = None;
         self.auto_queue.clear();
-        self.last_auto = None;
+        self.recent_autos.clear();
         self.last_save = None;
         self.capture_paused_since = None;
         self.markers.clear();
@@ -545,16 +546,16 @@ impl Actor {
             }
             Command::AutoClip { label, at, before, after } => {
                 let at = at.unwrap_or_else(|| self.recorder.video_end());
-                self.on_auto_batch(vec![(label, at)], before, after);
+                self.on_auto_batch(vec![(label, at)], before, after, false);
             }
             Command::AutoClipAgo { label, ago, before, after } => {
                 let adj = self.adjust_ago_for_pause(ago);
                 match past_anchor(self.recorder.video_end(), adj) {
-                    Some(at) => self.on_auto_batch(vec![(label, at)], before, after),
+                    Some(at) => self.on_auto_batch(vec![(label, at)], before, after, false),
                     None => tracing::info!(%label, "auto clip event is older than the buffer"),
                 }
             }
-            Command::AutoClipBatch { events, before, after } => {
+            Command::AutoClipBatch { events, before, after, full_round } => {
                 let video_end = self.recorder.video_end();
                 let mut anchored = Vec::with_capacity(events.len());
                 for (label, ago) in events {
@@ -566,7 +567,7 @@ impl Actor {
                     }
                 }
                 if !anchored.is_empty() {
-                    self.on_auto_batch(anchored, before, after);
+                    self.on_auto_batch(anchored, before, after, full_round);
                 }
             }
             Command::FocusChoice(choice) => self.on_focus_choice(choice),
@@ -600,7 +601,7 @@ impl Actor {
                 if !self.settings.auto_clips.enabled {
                     self.auto_pending = None;
                     self.auto_queue.clear();
-                    self.last_auto = None;
+                    self.recent_autos.clear();
                 }
                 self.sync_auto_feeds();
                 if dvr_toggled {

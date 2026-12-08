@@ -45,6 +45,12 @@ pub enum Command {
     /// streak or a Siege round cluster). Every `(event_id, ago)` pair is bookmarked at its
     /// offset (`ago == Hns::ZERO` means just now), the clip covers
     /// `[earliest - before .. latest + after]`, and its title summarizes all events.
+    ///
+    /// When `full_round` is `true`, this batch is a complete round multi-kill / ace summary
+    /// (e.g. CS2 or Siege 2K-5K) whose kill events already include earlier kills in the same
+    /// round; overlapping earlier auto-clips from the same round are superseded without
+    /// double-counting their kill events while preserving non-kill events (such as `bomb_planted`
+    /// or `mvp`).
     AutoClipBatch {
         /// `(event_id, ago)` pairs.
         events: Vec<(String, Hns)>,
@@ -52,6 +58,9 @@ pub enum Command {
         before: Hns,
         /// Footage to keep after the latest event.
         after: Hns,
+        /// Whether this batch represents a complete round kill summary that supersedes earlier
+        /// partial kill clips from the same round.
+        full_round: bool,
     },
     /// Start or stop a manual recording.
     ToggleRecording,
