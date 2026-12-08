@@ -102,6 +102,7 @@ pub(super) struct AutoPending {
 
 impl AutoPending {
     /// Summarized display title for all events in this clip.
+    #[cfg(test)]
     pub(super) fn title(&self) -> String {
         auto_clip::summarize_events(&self.events)
     }

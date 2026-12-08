@@ -518,18 +518,21 @@ impl BodyScanner {
         if new_clock > 0 {
             match self.phase {
                 Phase::Prep => {
-                    if self.prev_nonzero_clock.is_some_and(|p| new_clock > p + 30) || new_clock > 60
-                    {
+                    let jumped_from_prep =
+                        self.prev_nonzero_clock.is_some_and(|p| new_clock > p + 30);
+                    if jumped_from_prep || new_clock > 60 {
                         self.phase = Phase::Action;
-                        self.action_secs = (new_clock + 1).clamp(60, 360);
-                        self.action_inferred = true;
+                        if jumped_from_prep || new_clock > ACTION_SECS {
+                            self.action_secs = (new_clock + 1).clamp(60, 360);
+                            self.action_inferred = true;
+                        }
                     } else if !self.prep_inferred && (14..=59).contains(&new_clock) {
                         self.prep_secs = (new_clock + 1).clamp(15, 60);
                         self.prep_inferred = true;
                     }
                 }
                 Phase::Action => {
-                    if !self.action_inferred && new_clock > 60 {
+                    if !self.action_inferred && new_clock > ACTION_SECS {
                         self.action_secs = (new_clock + 1).clamp(60, 360);
                         self.action_inferred = true;
                     }
@@ -537,7 +540,7 @@ impl BodyScanner {
                     if self.saw_defuser
                         && self.plant.is_none()
                         && let Some(prev) = self.prev_nonzero_clock
-                        && prev > 46
+                        && (prev > 46 || prev < 43)
                         && (44..=45).contains(&new_clock)
                     {
                         self.plant = Some(prev);

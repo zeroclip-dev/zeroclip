@@ -542,14 +542,13 @@ impl DlTracker {
         window: Duration,
         wanted: &[String],
     ) -> Vec<(&'static str, Duration)> {
-        let squashed = squash(text);
-        let shown = DL_KEYWORDS.iter().any(|k| squashed.contains(&squash(k)));
-        if !shown {
+        if !dl_banner(text) {
             self.shown = false;
             self.shown_since = None;
             self.last_text.clear();
             return Vec::new();
         }
+        let squashed = squash(text);
         // Reset stuck latch if a banner stays matched unusually long.
         if self.shown && self.shown_since.is_some_and(|s| now.duration_since(s) >= DL_STUCK_RESET) {
             self.shown = false;
@@ -559,7 +558,7 @@ impl DlTracker {
         self.shown = true;
         self.shown_since.get_or_insert(now);
         self.last_text = squashed;
-        if !appeared || self.last_fire.is_some_and(|t| now.duration_since(t) < DL_COOLDOWN) {
+        if !appeared || self.last_fire.is_some_and(|t| now.duration_since(t) <= DL_COOLDOWN) {
             return Vec::new();
         }
         self.last_fire = Some(now);
