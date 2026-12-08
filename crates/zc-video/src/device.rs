@@ -51,6 +51,16 @@ pub fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext), SourceErro
     // SAFETY: plain COM call on a live device; the result is the previous state.
     let _ = unsafe { multithread.SetMultithreadProtected(true) };
 
+    if let Ok(dxgi) = device.cast::<IDXGIDevice>() {
+        // Ask the WDDM scheduler for elevated GPU priority so a game saturating 100% GPU does
+        // not starve `VideoProcessorBlt` and the hardware encoder. Best-effort (requires privilege
+        // on some configurations, so failures are only logged at debug level).
+        // SAFETY: plain COM call on a live DXGI device with a valid priority in `-7..=7`.
+        if let Err(error) = unsafe { dxgi.SetGPUThreadPriority(7) } {
+            tracing::debug!(%error, "could not raise D3D11 GPU thread priority");
+        }
+    }
+
     let desc = adapter_desc(&device)?;
     let name = String::from_utf16_lossy(&desc.Description);
     tracing::info!(

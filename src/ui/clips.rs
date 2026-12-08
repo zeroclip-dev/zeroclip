@@ -619,6 +619,12 @@ pub fn make_plain_in_place(ffmpeg_path: Option<&Path>, clip: &Path) -> Result<()
     const DELAY: std::time::Duration = std::time::Duration::from_millis(50);
     let mut attempt = 0;
     loop {
+        // If a post-write merge deleted the original while ffmpeg was remuxing, discard `.tmp`
+        // rather than resurrecting the superseded file.
+        if !clip.exists() {
+            let _ = std::fs::remove_file(&tmp);
+            return Ok(());
+        }
         match std::fs::rename(&tmp, clip) {
             Ok(()) => return Ok(()),
             Err(e)

@@ -19,7 +19,7 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -127,14 +127,16 @@ struct Shared {
     /// reuses an NV12 slot after its frame left the channel, so a stalled encoder can't have
     /// queued slots overwritten under it.
     queued: AtomicUsize,
-    /// Frames lost before the channel, per 5 s health log (one per frame interval at most).
-    dropped: AtomicU64,
+    /// Frames lost because the channel queue was full, per 5 s health log.
+    dropped_queue: AtomicU64,
+    /// Frames lost because all converter NV12 ring slots were held by the encoder, per 5 s log.
+    dropped_slots: AtomicU64,
 }
 
-/// How many converted frames may wait for the encoder. Half the converter's 8-slot ring, the
+/// How many converted frames may wait for the encoder. Half the converter's 12-slot ring, the
 /// other half covers the frames the encoder itself holds; the headroom rides out GPU contention
 /// from a game without dropping.
-const QUEUE_DEPTH: usize = 4;
+const QUEUE_DEPTH: usize = 6;
 
 /// Initial duration WGC may send nothing before capture is restarted (see `run`).
 const STALL: Duration = Duration::from_secs(3);
@@ -374,7 +376,7 @@ impl FrameHandler {
         };
         match slot {
             Ok(Some(slot)) => self.hand_off(Ok(slot), frame.time),
-            Ok(None) => self.drop_frame(frame.time),
+            Ok(None) => self.drop_slots(frame.time),
             Err(e) => self.hand_off(Err(e), frame.time),
         }
     }
@@ -465,8 +467,22 @@ impl FrameHandler {
         }
         self.last_drop = Some(time);
         if self.warn_due() {
-            tracing::warn!("dropping frames: the encoder isn't keeping up");
+            tracing::warn!("dropping frames: the encoder queue is full");
         }
+        self.shared.dropped_queue.fetch_add(1, Ordering::Relaxed);
+        self.note_drop();
+    }
+
+    /// Counts a frame lost because all NV12 ring slots are still held by the encoder.
+    fn drop_slots(&mut self, time: Hns) {
+        if self.last_drop.is_some_and(|last| time - last < self.pacer.interval()) {
+            return;
+        }
+        self.last_drop = Some(time);
+        if self.warn_due() {
+            tracing::warn!("dropping frames: all NV12 encoder slots are in use");
+        }
+        self.shared.dropped_slots.fetch_add(1, Ordering::Relaxed);
         self.note_drop();
     }
 
@@ -480,9 +496,8 @@ impl FrameHandler {
         due
     }
 
-    /// Books one drop: the 5 s counter, and the watchdog's event.
+    /// Books one drop for the watchdog.
     fn note_drop(&mut self) {
-        self.shared.dropped.fetch_add(1, Ordering::Relaxed);
         (self.health)(HealthEvent::FrameDropped);
         self.dropping = true;
     }
@@ -509,8 +524,9 @@ impl FrameHandler {
             Ok(Err(TrySendError::Full((slot, _)))) => {
                 self.converter.release_slot(slot);
                 if self.warn_due() {
-                    tracing::warn!("dropping frames: the encoder isn't keeping up");
+                    tracing::warn!("dropping frames: the encoder queue is full");
                 }
+                self.shared.dropped_queue.fetch_add(1, Ordering::Relaxed);
                 self.note_drop();
             }
             Err(e) => {
@@ -543,6 +559,12 @@ fn run(
             let _ = report.send(Err(e));
             return;
         }
+    };
+    clock::boost_current_thread_priority();
+    let timer = clock::HighResTimer::new();
+    let sleep_1ms = || match &timer {
+        Some(t) => t.sleep(Duration::from_millis(1)),
+        None => thread::sleep(Duration::from_millis(1)),
     };
     let pipeline = match Pipeline::open(config, health, shared) {
         Ok(pipeline) => pipeline,
@@ -598,7 +620,8 @@ fn run(
                 tracing::info!(
                     wgc_frames = shared.arrived.swap(0, Ordering::Relaxed),
                     submitted = std::mem::take(&mut submitted),
-                    dropped = shared.dropped.swap(0, Ordering::Relaxed),
+                    dropped_queue = shared.dropped_queue.swap(0, Ordering::Relaxed),
+                    dropped_slots = shared.dropped_slots.swap(0, Ordering::Relaxed),
                     capture_open = capture.as_ref().is_some_and(|c| !c.is_closed()),
                     device = ?device_ok,
                     "video health (last 5 s)"
@@ -655,7 +678,9 @@ fn run(
                     }
                 }
             }
+            let mut did_work = false;
             while let Some(event) = encoder.next_event()? {
+                did_work = true;
                 match event {
                     EncoderEvent::NeedInput => credits += 1,
                     EncoderEvent::HaveOutput => {
@@ -671,10 +696,12 @@ fn run(
                 .ok()
                 .map_or((None, None), |mut h| (h.tick(clock::now()), h.take_crop()));
             if let Some((texture, shot_size, tx)) = pending_shot {
+                did_work = true;
                 let shot = staging_copy(&device, &context, &texture).map(|t| (t, shot_size));
                 let _ = tx.try_send(shot);
             }
             if let Some((texture, content, region, tx)) = pending_crop {
+                did_work = true;
                 // Only enqueue the GPU `CopySubresourceRegion` on the encoder thread; the OCR
                 // caller thread performs `Map` and CPU `Vec` readback off this thread.
                 let reuse = shared
@@ -688,20 +715,10 @@ fn run(
                     .map(|s| (s, context.clone(), device_gen));
                 let _ = tx.try_send(staged);
             }
-            // ponytail: a 1 ms poll; switch to IMFAsyncCallback/BeginGetEvent if it
-            // shows up in profiles.
-            if credits == 0 {
-                thread::sleep(Duration::from_millis(1));
-                continue;
-            }
             while credits > 0 && !shared.stop.load(Ordering::Acquire) {
-                let next = match frames.try_recv() {
-                    Ok(frame) => Ok(frame),
-                    Err(mpsc::TryRecvError::Empty) => frames.recv_timeout(Duration::from_millis(1)),
-                    Err(mpsc::TryRecvError::Disconnected) => Err(RecvTimeoutError::Disconnected),
-                };
-                match next {
+                match frames.try_recv() {
                     Ok((slot, pts)) => {
+                        did_work = true;
                         shared.queued.fetch_sub(1, Ordering::AcqRel);
                         if shared.keyframe.swap(false, Ordering::Relaxed)
                             && let Err(e) = encoder.force_keyframe()
@@ -723,9 +740,12 @@ fn run(
                             }
                         }
                     }
-                    Err(RecvTimeoutError::Timeout) => break,
-                    Err(RecvTimeoutError::Disconnected) => return Ok(()),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
                 }
+            }
+            if !did_work {
+                sleep_1ms();
             }
         }
         Ok(())

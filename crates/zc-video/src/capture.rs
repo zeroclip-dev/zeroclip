@@ -290,12 +290,13 @@ fn capture_error(context: &str, e: &windows::core::Error) -> SourceError {
     }
 }
 
-/// WGC's minimum gap between frames for a target of `fps`, in 100 ns ticks: half a frame period.
-/// WGC rounds the gap up to whole refreshes, so anything near a full period would skip a refresh
-/// it needs (12.5 ms on a 100 Hz display means every 20 ms: 50 fps). Half a period always leaves
-/// at least one refresh per frame slot.
+/// WGC's minimum gap between frames for a target of `fps`, in 100 ns ticks: quarter of a frame
+/// period, clamped to at least 4 ms. WGC rounds up to whole display refreshes, so half a period
+/// at 60 fps (8.33 ms) rounded up to 13.89 ms (72 Hz) on 144 Hz monitors, causing 2:1 frame-duration
+/// judder. A 4.17 ms gap lets WGC deliver every refresh on 144 Hz (6.94 ms) while still
+/// throttling 200+ Hz displays.
 fn min_update_ticks(fps: u32) -> i64 {
-    Hns::PER_SECOND / i64::from(fps.max(1)) / 2
+    (Hns::PER_SECOND / i64::from(fps.max(1)) / 4).max(Hns::from_millis(4).ticks())
 }
 
 /// A running capture session. Dropping it stops capture.
@@ -338,7 +339,7 @@ impl WgcCapture {
         let d3d = winrt_device(device).map_err(err("CreateDirect3D11DeviceFromDXGIDevice"))?;
         let size = item.Size().map_err(err("GraphicsCaptureItem::Size"))?;
         let format = if hdr_white.is_some() { FORMAT_HDR } else { FORMAT };
-        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&d3d, format, 2, size)
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&d3d, format, 3, size)
             .map_err(err("Direct3D11CaptureFramePool::CreateFreeThreaded"))?;
 
         // `TypedEventHandler` takes `Fn`, so the mutable state lives in a mutex. A
@@ -353,8 +354,12 @@ impl WgcCapture {
                     return Ok(());
                 };
                 let (on_frame, last_size, device) = &mut *state;
-                let frame = pool.TryGetNextFrame()?;
-                // Every path closes the frame, or the pool (2 buffers) runs dry and capture
+                let mut frame = pool.TryGetNextFrame()?;
+                while let Ok(newer) = pool.TryGetNextFrame() {
+                    let _ = frame.Close();
+                    frame = newer;
+                }
+                // Every path closes the frame, or the pool (3 buffers) runs dry and capture
                 // stalls; a failed step only skips this frame.
                 let handled: windows::core::Result<()> = (|| {
                     let content = frame.ContentSize()?;
@@ -364,7 +369,7 @@ impl WgcCapture {
                         return Ok(());
                     }
                     if content != *last_size {
-                        pool.Recreate(&winrt_device(device)?, format, 2, content)?;
+                        pool.Recreate(&winrt_device(device)?, format, 3, content)?;
                         *last_size = content;
                     }
                     let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
@@ -470,10 +475,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_capture_gap_is_half_a_frame() {
-        assert_eq!(min_update_ticks(60), 83_333);
-        assert_eq!(min_update_ticks(30), 166_666);
+    fn the_capture_gap_is_quarter_frame_clamped_to_4ms() {
+        assert_eq!(min_update_ticks(60), 41_666);
+        assert_eq!(min_update_ticks(30), 83_333);
+        assert_eq!(min_update_ticks(240), 40_000);
         // A zero fps setting can't divide by zero.
-        assert_eq!(min_update_ticks(0), Hns::PER_SECOND / 2);
+        assert_eq!(min_update_ticks(0), Hns::PER_SECOND / 4);
     }
 }

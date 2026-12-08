@@ -847,7 +847,7 @@ impl ZeroClipApp {
             self.show_toast(ui::overlay::ToastKind::ClipSaved { length, event: None }, cx);
             return;
         };
-        let event = zc_core::auto_clip::event_name(id).map(str::to_owned);
+        let event = Some(zc_core::auto_clip::display_event_label(id));
         if self.settings.auto_clips.toast && self.settings.overlay_toasts {
             ui::overlay::show(cx, ui::overlay::ToastKind::ClipSaved { length, event });
         }

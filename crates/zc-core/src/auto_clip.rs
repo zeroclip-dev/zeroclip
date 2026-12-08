@@ -93,8 +93,8 @@ impl AutoGame {
         match self {
             Self::Cs2 => &["cs2.exe"],
             Self::WarThunder => &["aces.exe"],
-            Self::Deadlock => &["project8.exe"],
             // The BattlEye and Vulkan launchers run as their own executables.
+            Self::Deadlock => &["project8.exe", "deadlock.exe"],
             Self::Siege => &["RainbowSix.exe", "RainbowSix_Vulkan.exe", "RainbowSix_BE.exe"],
         }
     }
@@ -152,10 +152,76 @@ pub fn more_notable<'a>(a: &'a str, b: &'a str) -> &'a str {
     if rank(b) < rank(a) { b } else { a }
 }
 
+/// Summarizes one or more combined auto-clip event ids into a concise, Windows-filename-safe
+/// display title (e.g. `"2 Kills + Bomb defused"`, `"Ace + Bomb planted"`, `"Multi-kill"`).
+#[must_use]
+pub fn summarize_events(events: &[String]) -> String {
+    let mut kill_count = 0usize;
+    let mut has_ace = false;
+    let mut has_multi = false;
+    let mut has_hs = false;
+    let mut secondary: Vec<&'static str> = Vec::new();
+
+    for id in events {
+        match id.as_str() {
+            "kill" => kill_count += 1,
+            "ace" => has_ace = true,
+            "multi_kill" => has_multi = true,
+            "headshot" => has_hs = true,
+            other => {
+                if !other.is_empty()
+                    && !secondary.contains(&other)
+                    && let Some(known) = NOTABLE.iter().copied().find(|&n| n == other)
+                {
+                    secondary.push(known);
+                }
+            }
+        }
+    }
+
+    secondary.sort_by_key(|id| NOTABLE.iter().position(|n| n == id).unwrap_or(NOTABLE.len()));
+
+    let primary = if has_ace || kill_count >= 5 {
+        Some("Ace".to_owned())
+    } else if kill_count >= 2 {
+        Some(format!("{kill_count} Kills"))
+    } else if has_multi {
+        Some("Multi-kill".to_owned())
+    } else if has_hs {
+        Some("Headshot".to_owned())
+    } else if kill_count == 1 {
+        Some("Kill".to_owned())
+    } else {
+        None
+    };
+
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(p) = primary {
+        parts.push(p);
+    }
+    for id in secondary.into_iter().take(2) {
+        if let Some(name) = event_name(id) {
+            parts.push(name.to_owned());
+        }
+    }
+
+    if parts.is_empty() { "Event".to_owned() } else { parts.join(" + ") }
+}
+
+/// Display label for an auto-clip event id or pre-summarized title (e.g. `"multi_kill"` ->
+/// `"Multi-kill"`, `"2 Kills + Bomb defused"` -> `"2 Kills + Bomb defused"`).
+#[must_use]
+pub fn display_event_label(raw: &str) -> String {
+    event_name(raw).map(str::to_owned).unwrap_or_else(|| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() { "Event".to_owned() } else { trimmed.to_owned() }
+    })
+}
+
 /// The label in a saved clip's file name: `Auto - Ace`. The Clips screen shows it as `Auto · Ace`.
 #[must_use]
 pub fn file_label(id: &str) -> String {
-    format!("Auto - {}", event_name(id).unwrap_or("Event"))
+    format!("Auto - {}", display_event_label(id))
 }
 
 /// The port CS2 posts its game state to. The config file names it, and the engine listens on it.
@@ -246,6 +312,7 @@ mod tests {
         assert_eq!(AutoGame::from_exe(r"C:\x\CS2.exe"), Some(AutoGame::Cs2));
         assert_eq!(AutoGame::from_exe("aces.exe"), Some(AutoGame::WarThunder));
         assert_eq!(AutoGame::from_exe("Project8.exe"), Some(AutoGame::Deadlock));
+        assert_eq!(AutoGame::from_exe("deadlock.exe"), Some(AutoGame::Deadlock));
         assert_eq!(AutoGame::from_exe(r"E:\S\RainbowSix_BE.exe"), Some(AutoGame::Siege));
         assert_eq!(AutoGame::from_exe("rainbowsix_vulkan.exe"), Some(AutoGame::Siege));
         assert_eq!(AutoGame::from_exe("valorant.exe"), None);
@@ -302,5 +369,23 @@ mod tests {
         assert_eq!(more_notable("multi_kill", "kill"), "multi_kill");
         assert_eq!(more_notable("death", "death"), "death");
         assert_eq!(file_label("multi_kill"), "Auto - Multi-kill");
+    }
+
+    #[test]
+    fn summarize_events_builds_count_and_mixed_titles() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        assert_eq!(summarize_events(&s(&["kill", "kill", "multi_kill"])), "2 Kills");
+        assert_eq!(
+            summarize_events(&s(&["kill", "headshot", "kill", "bomb_defused"])),
+            "2 Kills + Bomb defused"
+        );
+        assert_eq!(summarize_events(&s(&["kill", "mvp"])), "Kill + Round MVP");
+        assert_eq!(summarize_events(&s(&["kill", "kill", "kill", "kill", "kill"])), "Ace");
+        assert_eq!(summarize_events(&s(&["ace", "bomb_planted"])), "Ace + Bomb planted");
+        assert_eq!(summarize_events(&s(&["headshot", "death"])), "Headshot + Death");
+        assert_eq!(summarize_events(&[]), "Event");
+        assert_eq!(display_event_label("multi_kill"), "Multi-kill");
+        assert_eq!(display_event_label("2 Kills + Bomb defused"), "2 Kills + Bomb defused");
+        assert_eq!(file_label("2 Kills + Bomb defused"), "Auto - 2 Kills + Bomb defused");
     }
 }

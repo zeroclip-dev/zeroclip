@@ -1060,7 +1060,8 @@ impl ProfilesView {
         if i == 0 {
             return s.child(theme::caption(
                 "Saves a clip by itself when something happens in the game. Works in \
-                 Counter-Strike 2, War Thunder and Deadlock. Add one of them to turn it on.",
+                 Counter-Strike 2, Rainbow Six Siege, War Thunder and Deadlock. Add one of them \
+                 to turn it on.",
             ));
         }
         let profile = &snap.profiles.games[i - 1];

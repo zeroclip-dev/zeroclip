@@ -88,6 +88,8 @@ pub(super) struct Candidate {
     pub(super) hwnd: isize,
     /// The executable's file name.
     pub(super) exe: String,
+    /// Full path as reported by the foreground hook (for games like Siege that read beside the exe).
+    pub(super) path: String,
 }
 
 /// The game window capture follows, and its exe file name.
@@ -211,11 +213,18 @@ impl Actor {
                 if self.settings.video.capture_mode != CaptureMode::Game {
                     return false;
                 }
-                self.schedule_pending(PendingKind::AutoTrack, pid, hwnd, name, AUTO_TRACK_DEBOUNCE);
+                self.schedule_pending(
+                    PendingKind::AutoTrack,
+                    pid,
+                    hwnd,
+                    name,
+                    exe,
+                    AUTO_TRACK_DEBOUNCE,
+                );
                 false
             }
             FocusAction::Ask => {
-                self.schedule_pending(PendingKind::Prompt, pid, hwnd, name, DEBOUNCE);
+                self.schedule_pending(PendingKind::Prompt, pid, hwnd, name, exe, DEBOUNCE);
                 false
             }
         }
@@ -229,6 +238,7 @@ impl Actor {
         pid: u32,
         hwnd: isize,
         name: &str,
+        path: &str,
         debounce: Duration,
     ) {
         if let Some(pending) = self.focus_pending.as_mut()
@@ -237,9 +247,12 @@ impl Actor {
         {
             pending.candidate.pid = pid;
             pending.candidate.hwnd = hwnd;
+            if path.len() > pending.candidate.path.len() {
+                pending.candidate.path = path.to_owned();
+            }
             return;
         }
-        let candidate = Candidate { pid, hwnd, exe: name.to_owned() };
+        let candidate = Candidate { pid, hwnd, exe: name.to_owned(), path: path.to_owned() };
         self.focus_pending = Some(PendingFocus { kind, candidate, due: Instant::now() + debounce });
     }
 
@@ -252,6 +265,9 @@ impl Actor {
         // The previous game's session ends with its tracking: only the tracked game's exit is
         // acted on, so nothing else would ever stop it.
         self.stop_session();
+        // Never merge a newly tracked game's save into an earlier game's clip (e.g. in Screen mode).
+        self.last_save = None;
+        self.last_auto = None;
         self.tracked = Some(Tracked {
             pid,
             exe: name.to_owned(),
@@ -302,11 +318,11 @@ impl Actor {
                     return;
                 }
                 let candidate = pending.candidate;
-                self.track_game(candidate.pid, &candidate.exe);
+                self.track_game(candidate.pid, &candidate.path);
                 self.on_capture_focus(Focus {
                     pid: candidate.pid,
                     hwnd: candidate.hwnd,
-                    exe: &candidate.exe,
+                    exe: &candidate.path,
                 });
                 self.start_session();
                 self.status.game = self.active_game_name();
@@ -328,11 +344,11 @@ impl Actor {
     pub(super) fn on_focus_choice(&mut self, choice: FocusChoice) {
         let Some(candidate) = self.focus_prompt.take() else { return };
         if choice == FocusChoice::Switch {
-            self.track_game(candidate.pid, &candidate.exe);
+            self.track_game(candidate.pid, &candidate.path);
             self.on_capture_focus(Focus {
                 pid: candidate.pid,
                 hwnd: candidate.hwnd,
-                exe: &candidate.exe,
+                exe: &candidate.path,
             });
             self.start_session();
             self.status.game = self.active_game_name();
@@ -480,6 +496,8 @@ impl Actor {
             self.stop_dead_game_capture(&gone);
         }
         self.tracked = None;
+        self.last_save = None;
+        self.last_auto = None;
         self.sync_auto_feeds();
         // A prompt about the game that just exited has nothing left to switch away from.
         self.focus_pending = None;

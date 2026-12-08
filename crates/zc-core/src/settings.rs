@@ -116,7 +116,7 @@ impl AutoClipSettings {
     /// Footage after the event the settings offer, in seconds.
     pub const AFTER_CHOICES: [u32; 3] = [0, 5, 10];
     /// Join windows the settings offer, in seconds.
-    pub const JOIN_CHOICES: [u32; 3] = [0, 10, 20];
+    pub const JOIN_CHOICES: [u32; 5] = [0, 10, 20, 30, 45];
 }
 
 impl Default for AutoClipSettings {
@@ -125,7 +125,7 @@ impl Default for AutoClipSettings {
             enabled: true,
             before_secs: 15,
             after_secs: 5,
-            join_secs: 10,
+            join_secs: 30,
             toast: true,
             sound: false,
             cs2_token: String::new(),
@@ -1012,7 +1012,7 @@ storage = \"disk\"
     #[test]
     fn auto_clip_settings_default_and_load_from_older_files() {
         let d = AutoClipSettings::default();
-        assert_eq!((d.enabled, d.before_secs, d.after_secs, d.join_secs), (true, 15, 5, 10));
+        assert_eq!((d.enabled, d.before_secs, d.after_secs, d.join_secs), (true, 15, 5, 30));
         assert_eq!((d.toast, d.sound), (true, false));
         let older: Settings = toml::from_str("[video]\nfps = 60\n").unwrap();
         assert_eq!(older.auto_clips, d);
