@@ -169,10 +169,11 @@ pub fn summarize_events(events: &[String]) -> String {
             "multi_kill" => has_multi = true,
             "headshot" => has_hs = true,
             other => {
-                if !matches!(other, "") && !secondary.iter().any(|&s| s == other) {
-                    if let Some(known) = NOTABLE.iter().copied().find(|&n| n == other) {
-                        secondary.push(known);
-                    }
+                if !other.is_empty()
+                    && !secondary.contains(&other)
+                    && let Some(known) = NOTABLE.iter().copied().find(|&n| n == other)
+                {
+                    secondary.push(known);
                 }
             }
         }

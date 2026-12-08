@@ -74,7 +74,7 @@ impl HighResTimer {
                 None,
                 None,
                 CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                TIMER_ALL_ACCESS,
+                TIMER_ALL_ACCESS.0,
             )
         }
         .ok()?;
