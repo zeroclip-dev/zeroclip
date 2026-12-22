@@ -1,6 +1,6 @@
 [package]
 name = "zc-destinations"
-description = "ZeroClip upload destinations: the Destination trait, Discord webhooks, YouTube (bring-your-own credentials). Phase 6."
+description = "ZeroClip upload destinations: share links on Litterbox and Catbox."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,7 +8,6 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-zc-core.workspace = true
 thiserror.workspace = true
 
 [lints]
