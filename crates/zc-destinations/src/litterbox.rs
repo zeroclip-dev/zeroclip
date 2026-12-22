@@ -3,9 +3,8 @@
 //! No account is needed. Files up to 1 GB are accepted and the link expires after 72 hours.
 //! The upload API is documented at <https://litterbox.catbox.moe/tools.php>.
 //!
-//! When Litterbox fails (it has outages) and the file is at most 200 MB, [`upload`] retries on
-//! Catbox (<https://catbox.moe>), its permanent sibling. Those links never expire; see
-//! [`is_permanent`].
+//! When Litterbox fails (it has outages) and the file is at most 200 MB, the user may choose
+//! [`upload_permanent`]: Catbox (<https://catbox.moe>), its sibling, whose links never expire.
 //!
 //! We shell out to the `curl.exe` that Windows 10 (1803+) and 11 ship, so the app needs no
 //! HTTP or TLS crate for this.
@@ -28,7 +27,7 @@ const MAX_ERR_CHARS: usize = 512;
 /// Platform null sink for discarding curl response bodies.
 const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 
-/// Catbox's size cap, the permanent fallback host.
+/// Catbox's size cap, the permanent host.
 const CATBOX_MAX_BYTES: u64 = 200_000_000;
 
 /// One upload target: where to POST, the extra form fields, and the host its links live on.
@@ -66,9 +65,29 @@ const CURL_BASE_ARGS: &[&str] = &[
     "30",
 ];
 
-/// Uploads `path` and returns its link: a 72-hour Litterbox link, or, if Litterbox failed and the
-/// file fits, a permanent Catbox link (see [`is_permanent`]). Blocking: call it off the UI thread.
+/// Uploads `path` to Litterbox and returns its 72-hour link. Blocking: call it off the UI thread.
 pub fn upload(path: &Path) -> Result<String, UploadError> {
+    let size = upload_size(path, MAX_BYTES)?;
+    upload_to(&LITTERBOX, path, size)
+}
+
+/// Uploads `path` to Catbox and returns its link, which never expires (see [`is_permanent`]) and
+/// can't be deleted: call it only when the user explicitly chose that. Blocking.
+pub fn upload_permanent(path: &Path) -> Result<String, UploadError> {
+    let size = upload_size(path, CATBOX_MAX_BYTES)?;
+    upload_to(&CATBOX, path, size)
+}
+
+/// Whether to offer [`upload_permanent`] after [`upload`] failed with `error` on a file of `size`
+/// bytes: the host failed, and Catbox takes a file that big.
+#[must_use]
+pub fn can_offer_permanent(error: &UploadError, size: u64) -> bool {
+    matches!(error, UploadError::Network(_) | UploadError::Rejected(_))
+        && (1..=CATBOX_MAX_BYTES).contains(&size)
+}
+
+/// The size of `path`, if it is a non-empty regular file of at most `limit` bytes.
+fn upload_size(path: &Path, limit: u64) -> Result<u64, UploadError> {
     let meta = std::fs::metadata(path).map_err(|e| UploadError::Network(e.to_string()))?;
     if !meta.is_file() {
         return Err(UploadError::Rejected("upload path is not a regular file".into()));
@@ -77,21 +96,10 @@ pub fn upload(path: &Path) -> Result<String, UploadError> {
     if size == 0 {
         return Err(UploadError::Rejected("cannot upload an empty file".into()));
     }
-    if size > MAX_BYTES {
-        return Err(UploadError::TooLarge { size, limit: MAX_BYTES });
+    if size > limit {
+        return Err(UploadError::TooLarge { size, limit });
     }
-
-    let first = match upload_to(&LITTERBOX, path, size) {
-        Ok(url) => return Ok(url),
-        Err(e) => e,
-    };
-    // The Litterbox error is the one worth showing; Catbox is only a second chance.
-    if size <= CATBOX_MAX_BYTES
-        && let Ok(url) = upload_to(&CATBOX, path, size)
-    {
-        return Ok(url);
-    }
-    Err(first)
+    Ok(size)
 }
 
 /// Whether `url` is a Catbox link, which never expires.
@@ -482,6 +490,17 @@ mod tests {
             }
             other => panic!("unexpected error: {other:?}"),
         }
+    }
+
+    #[test]
+    fn permanent_upload_is_offered_only_for_host_failures_that_fit() {
+        let down = UploadError::Network("down".into());
+        assert!(can_offer_permanent(&down, CATBOX_MAX_BYTES));
+        assert!(can_offer_permanent(&UploadError::Rejected("HTTP 500".into()), 1));
+        assert!(!can_offer_permanent(&down, CATBOX_MAX_BYTES + 1));
+        assert!(!can_offer_permanent(&down, 0));
+        let big = UploadError::TooLarge { size: 2, limit: 1 };
+        assert!(!can_offer_permanent(&big, 2));
     }
 
     #[test]

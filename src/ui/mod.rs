@@ -134,6 +134,7 @@ pub fn shell(
                 .children(focus_prompt::banner(app, cx))
                 .children(focus_prompt::game_closed_banner(app, cx))
                 .children(rescue::banner(app, cx))
+                .children(clip_menu::permanent_banner(app, cx))
                 .children(update_banner::banner(app, cx))
         })
         .child(div().flex_1().min_h_0().overflow_hidden().child(app.screens.view(app.tab)))
