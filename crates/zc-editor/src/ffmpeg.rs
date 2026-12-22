@@ -309,7 +309,15 @@ impl Ffmpeg {
         width: u32,
         output: &Path,
     ) -> Result<(), FfmpegError> {
-        run(&self.exe, &thumbnail_args(input, at, width, output)).map(drop)
+        self.run_still(&thumbnail_args(input, at, width, output)).map(drop)
+    }
+
+    /// Runs raw arguments that make one picture and returns stdout, killing a hung ffmpeg.
+    ///
+    /// # Errors
+    /// See [`FfmpegError`].
+    pub fn run_still(&self, args: &[OsString]) -> Result<Vec<u8>, FfmpegError> {
+        run_for(&self.exe, args, Some(STILL_LIMIT), None)
     }
 
     /// Edits audio tracks and stream-copies the video; see [`audio_edit_args`].
@@ -502,10 +510,20 @@ fn search_path(name: &str) -> Option<PathBuf> {
 }
 
 /// Runs `exe` with `args` and returns its stdout. Non-zero exit is `Failed` with the last
-/// lines of stderr.
+/// lines of stderr. Jobs with progress and cancel go through [`run_with_progress`] instead.
 fn run(exe: &Path, args: &[OsString]) -> Result<Vec<u8>, FfmpegError> {
-    run_for(exe, args, None, None)
+    run_for(exe, args, Some(RUN_LIMIT), None)
 }
+
+/// How long a job without progress (a remux, say) may take: generous, since a very large
+/// recording on a slow drive is copied twice by `+faststart`.
+const RUN_LIMIT: Duration = Duration::from_secs(30 * 60);
+
+/// How long making one picture (thumbnail, timeline still) may take.
+const STILL_LIMIT: Duration = Duration::from_secs(30);
+
+/// How long a package-manager shim may take to name its target.
+const SHIM_LIMIT: Duration = Duration::from_secs(10);
 
 /// How long a probe may take before it is killed: a hung or stuck file must not hold a reader
 /// thread (and the clip's tab) forever.
@@ -659,6 +677,17 @@ fn run_for(
     limit: Option<Duration>,
     stop: Option<&dyn Fn() -> bool>,
 ) -> Result<Vec<u8>, FfmpegError> {
+    let (success, stdout, stderr) = output_for(exe, args, limit, stop)?;
+    finish(success, stdout, &stderr)
+}
+
+/// [`run_for`] before the exit status is judged: `(success, stdout, stderr)`.
+fn output_for(
+    exe: &Path,
+    args: &[OsString],
+    limit: Option<Duration>,
+    stop: Option<&dyn Fn() -> bool>,
+) -> Result<(bool, Vec<u8>, Vec<u8>), FfmpegError> {
     if stop.is_some_and(|stop| stop()) {
         return Err(FfmpegError::Cancelled);
     }
@@ -671,10 +700,6 @@ fn run_for(
         // job would flash a console window.
         // https://learn.microsoft.com/windows/win32/procthread/process-creation-flags
         cmd.creation_flags(0x0800_0000);
-    }
-    if limit.is_none() && stop.is_none() {
-        let out = cmd.output()?;
-        return finish(out.status.success(), out.stdout, &out.stderr);
     }
     let mut child = cmd.spawn()?;
     // Both pipes are drained on threads, or a chatty process would fill one and never exit.
@@ -714,7 +739,7 @@ fn run_for(
     let stdout = stdout.recv_timeout(pipe_wait).unwrap_or_default();
     let stderr = stderr.recv_timeout(pipe_wait).unwrap_or_default();
     match status {
-        Some(status) => finish(status.success(), stdout, &stderr),
+        Some(status) => Ok((status.success(), stdout, stderr)),
         None => {
             let secs = limit.map_or(0, |l| l.as_secs());
             Err(FfmpegError::Failed { stderr: format!("timed out after {secs} s") })
@@ -872,15 +897,10 @@ fn choco_shim_target(exe: &Path) -> Option<PathBuf> {
     if !lower.contains("chocolatey") {
         return None;
     }
-    let mut cmd = Command::new(exe);
-    cmd.arg("--shimgen-help").stdin(Stdio::null()).stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    let out = cmd.output().ok()?;
-    parse_shimgen_target(&String::from_utf8_lossy(&out.stdout))
+    // The exit status is not checked: only the printed line matters.
+    let args = [OsString::from("--shimgen-help")];
+    let (_, stdout, _) = output_for(exe, &args, Some(SHIM_LIMIT), None).ok()?;
+    parse_shimgen_target(&String::from_utf8_lossy(&stdout))
 }
 
 /// The ` Target: '<path>'` line of `--shimgen-help`.
@@ -2340,6 +2360,19 @@ mod tests {
         let started = Instant::now();
         let result = run_for(Path::new("cmd"), &args, None, Some(&|| true));
         assert!(matches!(result, Err(FfmpegError::Cancelled)), "{result:?}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_for_kills_the_process_at_the_limit() {
+        let args = ["/c", "ping", "-n", "30", "127.0.0.1"].map(OsString::from);
+        let started = Instant::now();
+        let result = run_for(Path::new("cmd"), &args, Some(Duration::from_millis(200)), None);
+        assert!(
+            matches!(&result, Err(FfmpegError::Failed { stderr }) if stderr.starts_with("timed out")),
+            "{result:?}"
+        );
         assert!(started.elapsed() < Duration::from_secs(10));
     }
 
