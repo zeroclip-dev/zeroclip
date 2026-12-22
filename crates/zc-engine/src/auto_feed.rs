@@ -34,8 +34,6 @@ const DL_POLL: Duration = Duration::from_secs(1);
 /// Fewest time between two Deadlock kills: a banner stays up for a few seconds, and OCR may drop
 /// out and back in while it does.
 const DL_COOLDOWN: Duration = Duration::from_secs(2);
-/// Maximum time a stuck banner stays latched before re-arming.
-const DL_STUCK_RESET: Duration = Duration::from_secs(12);
 // UNVERIFIED, TUNE ME: nobody has checked these against real Deadlock frames. If no clips
 // appear, or the wrong things make them, change the two constants below and nothing else.
 /// Where the kill banner is: `[x, y, width, height]` as fractions of the frame. A guess: the
@@ -52,6 +50,12 @@ const SIEGE_STABLE_POLLS: u8 = 2;
 const SIEGE_MAX_RETRIES: u8 = 5;
 /// The longest request body read from CS2.
 const MAX_BODY: usize = 1 << 20;
+/// The longest request headers read from CS2.
+const MAX_HEAD: usize = 16 << 10;
+/// Longest one CS2 request may take to arrive: a trickling client must not hold the listener.
+const CS2_REQUEST_TIME: Duration = Duration::from_secs(2);
+/// Most kills (or headshots) one payload can add.
+const MAX_NEW_KILLS: usize = 10;
 
 /// Where events go: the engine's inbox.
 pub(crate) type Sink = Arc<dyn Fn(Command) + Send + Sync>;
@@ -90,6 +94,8 @@ pub(crate) struct Cs2Tracker {
     bomb: String,
     round_phase: String,
     prev: Option<Cs2Snap>,
+    /// A payload for this map was handled, so a new bomb state is news even while dead.
+    seen_map: bool,
     round_kills: Vec<RoundKill>,
 }
 
@@ -104,7 +110,7 @@ impl Cs2Tracker {
         wanted: &[String],
     ) -> Cs2Batch {
         let Ok(v) = serde_json::from_str::<Value>(body) else { return Cs2Batch::default() };
-        if !token.is_empty() && v["auth"]["token"].as_str() != Some(token) {
+        if token.is_empty() || v["auth"]["token"].as_str() != Some(token) {
             return Cs2Batch::default();
         }
         let map_phase = v["map"]["phase"].as_str().unwrap_or_default();
@@ -117,6 +123,7 @@ impl Cs2Tracker {
         if !map_name.is_empty() && !self.map.is_empty() && self.map != map_name {
             self.map = map_name.to_owned();
             self.prev = None;
+            self.seen_map = false;
             self.bomb.clear();
             self.round_phase.clear();
             self.round_kills.clear();
@@ -140,7 +147,7 @@ impl Cs2Tracker {
 
         let bomb = v["round"]["bomb"].as_str().unwrap_or_default().to_ascii_lowercase();
         if !bomb.is_empty() && bomb != self.bomb {
-            if !self.bomb.is_empty() || self.prev.is_some() {
+            if !self.bomb.is_empty() || self.seen_map {
                 match bomb.as_str() {
                     "planted" if wanted.iter().any(|e| e == "bomb_planted") => {
                         out.push(("bomb_planted", Duration::ZERO));
@@ -155,6 +162,7 @@ impl Cs2Tracker {
         } else if bomb.is_empty() && !self.bomb.is_empty() {
             self.bomb.clear();
         }
+        self.seen_map |= !map_name.is_empty();
 
         let (Some(me), Some(who)) =
             (v["provider"]["steamid"].as_str(), v["player"]["steamid"].as_str())
@@ -195,8 +203,10 @@ impl Cs2Tracker {
         let got_kill = snap.kills > prev.kills;
         let got_hs = snap.round_hs > prev.round_hs;
         if got_kill {
-            let new_kills = usize::try_from(snap.kills - prev.kills).unwrap_or(1);
-            let new_hs = usize::try_from((snap.round_hs - prev.round_hs).max(0)).unwrap_or(0);
+            let count =
+                |d: i64| usize::try_from(d.max(0)).map_or(MAX_NEW_KILLS, |d| d.min(MAX_NEW_KILLS));
+            let new_kills = count(snap.kills.saturating_sub(prev.kills));
+            let new_hs = count(snap.round_hs.saturating_sub(prev.round_hs));
             for i in 0..new_kills {
                 self.round_kills.push(RoundKill { at: now, headshot: i < new_hs });
             }
@@ -255,13 +265,26 @@ impl Cs2Tracker {
     }
 }
 
+/// One `read`, refused once `stop` is raised or `deadline` has passed.
+fn read_some(
+    r: &mut impl Read,
+    chunk: &mut [u8],
+    stop: &AtomicBool,
+    deadline: Instant,
+) -> io::Result<usize> {
+    if stop.load(Ordering::Relaxed) || Instant::now() >= deadline {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    r.read(chunk)
+}
+
 /// The body of one HTTP request: waits for the headers, then `Content-Length` bytes.
-fn read_body(r: &mut impl Read) -> io::Result<String> {
+fn read_body(r: &mut impl Read, stop: &AtomicBool, deadline: Instant) -> io::Result<String> {
     let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidData, m.to_owned());
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     let (head_end, len) = loop {
-        let n = r.read(&mut chunk)?;
+        let n = read_some(r, &mut chunk, stop, deadline)?;
         if n == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
@@ -275,7 +298,7 @@ fn read_body(r: &mut impl Read) -> io::Result<String> {
                 .unwrap_or(0);
             break (at + 4, len);
         }
-        if buf.len() > MAX_BODY {
+        if buf.len() > MAX_HEAD {
             return Err(bad("headers too long"));
         }
     };
@@ -283,7 +306,7 @@ fn read_body(r: &mut impl Read) -> io::Result<String> {
         return Err(bad("body too long"));
     }
     while buf.len() < head_end + len {
-        let n = r.read(&mut chunk)?;
+        let n = read_some(r, &mut chunk, stop, deadline)?;
         if n == 0 {
             break;
         }
@@ -316,8 +339,9 @@ fn serve_cs2(stop: &AtomicBool, mut on_body: impl FnMut(&str)) {
             Ok((mut stream, _)) => {
                 // An accepted socket can inherit the listener's non-blocking mode.
                 let _ = stream.set_nonblocking(false);
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                if let Ok(body) = read_body(&mut stream) {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                let deadline = Instant::now() + CS2_REQUEST_TIME;
+                if let Ok(body) = read_body(&mut stream, stop, deadline) {
                     let _ = stream.write_all(
                         b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                     );
@@ -548,7 +572,6 @@ pub(crate) fn dl_banner(text: &str) -> bool {
 #[derive(Default)]
 pub(crate) struct DlTracker {
     shown: bool,
-    shown_since: Option<Instant>,
     last_text: String,
     last_fire: Option<Instant>,
     last_kill: Option<Instant>,
@@ -566,19 +589,14 @@ impl DlTracker {
     ) -> Vec<(&'static str, Duration)> {
         if !dl_banner(text) {
             self.shown = false;
-            self.shown_since = None;
             self.last_text.clear();
             return Vec::new();
         }
         let squashed = squash(text);
-        // Reset stuck latch if a banner stays matched unusually long.
-        if self.shown && self.shown_since.is_some_and(|s| now.duration_since(s) >= DL_STUCK_RESET) {
-            self.shown = false;
-        }
+        // No timed re-arm: a banner stuck on screen is still one kill. New text or a gap re-arms.
         let changed = self.shown && !self.last_text.is_empty() && squashed != self.last_text;
         let appeared = !self.shown || changed;
         self.shown = true;
-        self.shown_since.get_or_insert(now);
         self.last_text = squashed;
         if !appeared || self.last_fire.is_some_and(|t| now.duration_since(t) <= DL_COOLDOWN) {
             return Vec::new();
@@ -766,10 +784,18 @@ fn sleep_stop(stop: &AtomicBool, duration: Duration) -> bool {
     stop.load(Ordering::Relaxed)
 }
 
+/// `std::fs::read`, refusing a file over `max` bytes before allocating for it.
+fn read_capped(path: &Path, max: u64) -> io::Result<Vec<u8>> {
+    if std::fs::metadata(path)?.len() > max {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "file too large"));
+    }
+    std::fs::read(path)
+}
+
 /// Reads one finished round and hands its kill clusters to the engine. Returns `true` if the
 /// replay parsed cleanly, `false` if reading or parsing failed (so the caller can retry).
 fn siege_round(path: &Path, key: &Key, sink: &Sink) -> bool {
-    let parsed = std::fs::read(path)
+    let parsed = read_capped(path, r6_replay::MAX_FILE_BYTES)
         .map_err(|e| e.to_string())
         .and_then(|data| r6_replay::parse_round(&data).map_err(|e| e.to_string()));
     let round = match parsed {
@@ -890,18 +916,18 @@ struct Key {
 
 impl Key {
     /// What `game`'s feed needs, or `None` when it should not run: auto clips off (globally, for
-    /// the game, or with no event picked), a War Thunder profile with no name yet, or Siege when
-    /// the tracked game isn't it (`game_path` is the tracked game's exe path, if it has one).
+    /// the game, or with no event picked), a War Thunder profile with no name yet, CS2 with no
+    /// token yet, or the tracked game isn't it (`game_path` is the tracked game's exe path, if it
+    /// has one). Tracking lasts until the game exits, so alt-tab keeps the feed.
     fn for_game(s: &Settings, game: AutoGame, game_path: Option<&str>) -> Option<Self> {
         let a = &s.auto_clips;
-        if game == AutoGame::Deadlock
-            && game_path.and_then(AutoGame::from_exe) != Some(AutoGame::Deadlock)
-        {
+        let game_path = game_path.filter(|p| AutoGame::from_exe(p) == Some(game))?;
+        if game == AutoGame::Cs2 && a.cs2_token.is_empty() {
             return None;
         }
-        let profile = game_path
-            .filter(|p| AutoGame::from_exe(p) == Some(game))
-            .and_then(|p| s.profiles.find(p))
+        let profile = s
+            .profiles
+            .find(game_path)
             .or_else(|| game.exes().iter().find_map(|exe| s.profiles.find(exe)))?;
         let events = profile.auto_clips.active_events(game);
         if !a.enabled || !profile.auto_clips.enabled || !s.dvr.enabled || events.is_empty() {
@@ -912,7 +938,7 @@ impl Key {
             return None;
         }
         let replay_dir = match game {
-            AutoGame::Siege => Some(siege_replay_dir(game_path?)?),
+            AutoGame::Siege => Some(siege_replay_dir(game_path)?),
             _ => None,
         };
         Some(Self {
@@ -1099,7 +1125,7 @@ mod tests {
 
     fn cs2(me: &str, who: &str, map: &str, kills: i64, rk: i64, hs: i64, bomb: &str) -> String {
         format!(
-            r#"{{"provider":{{"steamid":"{me}"}},"map":{{"name":"{map}"}},
+            r#"{{"provider":{{"steamid":"{me}"}},"auth":{{"token":"t"}},"map":{{"name":"{map}"}},
             "round":{{"phase":"live","bomb":"{bomb}"}},
             "player":{{"steamid":"{who}","state":{{"round_kills":{rk},"round_killhs":{hs}}},
             "match_stats":{{"kills":{kills},"deaths":1,"mvps":0}}}}}}"#
@@ -1109,15 +1135,15 @@ mod tests {
     #[test]
     fn cs2_kills_build_up_to_multi_kills_and_an_ace() {
         let mut t = Cs2Tracker::default();
-        assert!(t.on_payload(&cs2("1", "1", "de_dust2", 0, 0, 0, ""), "").is_empty(), "baseline");
-        assert_eq!(t.on_payload(&cs2("1", "1", "de_dust2", 1, 1, 0, ""), ""), ["kill"]);
+        assert!(t.on_payload(&cs2("1", "1", "de_dust2", 0, 0, 0, ""), "t").is_empty(), "baseline");
+        assert_eq!(t.on_payload(&cs2("1", "1", "de_dust2", 1, 1, 0, ""), "t"), ["kill"]);
         assert_eq!(
-            t.on_payload(&cs2("1", "1", "de_dust2", 2, 2, 1, ""), ""),
+            t.on_payload(&cs2("1", "1", "de_dust2", 2, 2, 1, ""), "t"),
             ["kill", "kill", "headshot", "multi_kill"]
         );
-        assert_eq!(t.on_payload(&cs2("1", "1", "de_dust2", 2, 2, 1, ""), ""), Vec::<&str>::new());
+        assert_eq!(t.on_payload(&cs2("1", "1", "de_dust2", 2, 2, 1, ""), "t"), Vec::<&str>::new());
         assert_eq!(
-            t.on_payload(&cs2("1", "1", "de_dust2", 5, 5, 1, ""), ""),
+            t.on_payload(&cs2("1", "1", "de_dust2", 5, 5, 1, ""), "t"),
             ["kill", "kill", "headshot", "kill", "kill", "kill", "ace"]
         );
     }
@@ -1131,20 +1157,20 @@ mod tests {
 
         // Baseline
         assert!(
-            t.on_payload_at(&cs2("1", "1", "de_mirage", 0, 0, 0, ""), "", t0, &wanted)
+            t.on_payload_at(&cs2("1", "1", "de_mirage", 0, 0, 0, ""), "t", t0, &wanted)
                 .events
                 .is_empty()
         );
 
         // Kill 1 at t=10s: singular `kill` is off, so nothing fires yet.
         assert!(
-            t.on_payload_at(&cs2("1", "1", "de_mirage", 1, 1, 0, ""), "", at(10), &wanted)
+            t.on_payload_at(&cs2("1", "1", "de_mirage", 1, 1, 0, ""), "t", at(10), &wanted)
                 .events
                 .is_empty()
         );
 
         // Kill 2 at t=70s (60 s later): emits full_round=true with Kill 1 at ago=60s and Kill 2 at ago=0s.
-        let b2 = t.on_payload_at(&cs2("1", "1", "de_mirage", 2, 2, 1, ""), "", at(70), &wanted);
+        let b2 = t.on_payload_at(&cs2("1", "1", "de_mirage", 2, 2, 1, ""), "t", at(70), &wanted);
         assert!(b2.full_round);
         assert_eq!(
             b2.events,
@@ -1157,12 +1183,12 @@ mod tests {
         );
 
         // Kill 3 at t=110s, Kill 4 at t=120s, Kill 5 at t=150s: each includes all round kills.
-        let b3 = t.on_payload_at(&cs2("1", "1", "de_mirage", 3, 3, 1, ""), "", at(110), &wanted);
+        let b3 = t.on_payload_at(&cs2("1", "1", "de_mirage", 3, 3, 1, ""), "t", at(110), &wanted);
         assert!(b3.full_round);
         assert_eq!(b3.events.iter().filter(|(id, _)| *id == "kill").count(), 3);
         assert_eq!(b3.events.last().unwrap().0, "multi_kill");
 
-        let b5 = t.on_payload_at(&cs2("1", "1", "de_mirage", 5, 5, 1, ""), "", at(150), &wanted);
+        let b5 = t.on_payload_at(&cs2("1", "1", "de_mirage", 5, 5, 1, ""), "t", at(150), &wanted);
         assert!(b5.full_round);
         assert_eq!(b5.events.iter().filter(|(id, _)| *id == "kill").count(), 5);
         assert_eq!(b5.events[0], ("kill", Duration::from_secs(140)));
@@ -1170,17 +1196,17 @@ mod tests {
 
         // Next round (`round_kills` drops back to 0 even without a freezetime packet): resets history.
         assert!(
-            t.on_payload_at(&cs2("1", "1", "de_mirage", 5, 0, 0, ""), "", at(165), &wanted)
+            t.on_payload_at(&cs2("1", "1", "de_mirage", 5, 0, 0, ""), "t", at(165), &wanted)
                 .events
                 .is_empty()
         );
         assert!(
-            t.on_payload_at(&cs2("1", "1", "de_mirage", 6, 1, 0, ""), "", at(180), &wanted)
+            t.on_payload_at(&cs2("1", "1", "de_mirage", 6, 1, 0, ""), "t", at(180), &wanted)
                 .events
                 .is_empty()
         );
         let next_2k =
-            t.on_payload_at(&cs2("1", "1", "de_mirage", 7, 2, 0, ""), "", at(200), &wanted);
+            t.on_payload_at(&cs2("1", "1", "de_mirage", 7, 2, 0, ""), "t", at(200), &wanted);
         assert!(next_2k.full_round);
         assert_eq!(
             next_2k.events,
@@ -1195,27 +1221,27 @@ mod tests {
     #[test]
     fn cs2_bomb_changes_fire_once_and_ignore_case() {
         let mut t = Cs2Tracker::default();
-        t.on_payload(&cs2("1", "1", "m", 0, 0, 0, ""), "");
-        assert_eq!(t.on_payload(&cs2("1", "1", "m", 0, 0, 0, "Planted"), ""), ["bomb_planted"]);
-        assert!(t.on_payload(&cs2("1", "1", "m", 0, 0, 0, "planted"), "").is_empty());
-        assert_eq!(t.on_payload(&cs2("1", "1", "m", 0, 0, 0, "defused"), ""), ["bomb_defused"]);
-        assert!(t.on_payload(&cs2("1", "1", "m", 0, 0, 0, "exploded"), "").is_empty());
+        t.on_payload(&cs2("1", "1", "m", 0, 0, 0, ""), "t");
+        assert_eq!(t.on_payload(&cs2("1", "1", "m", 0, 0, 0, "Planted"), "t"), ["bomb_planted"]);
+        assert!(t.on_payload(&cs2("1", "1", "m", 0, 0, 0, "planted"), "t").is_empty());
+        assert_eq!(t.on_payload(&cs2("1", "1", "m", 0, 0, 0, "defused"), "t"), ["bomb_defused"]);
+        assert!(t.on_payload(&cs2("1", "1", "m", 0, 0, 0, "exploded"), "t").is_empty());
     }
 
     #[test]
     fn cs2_ignores_spectating_and_resets_on_a_new_map_or_lower_counters() {
         let mut t = Cs2Tracker::default();
-        t.on_payload(&cs2("1", "1", "a", 3, 0, 0, ""), "");
-        assert!(t.on_payload(&cs2("1", "2", "a", 9, 4, 0, ""), "").is_empty(), "someone else");
-        assert!(t.on_payload(&cs2("1", "1", "a", 9, 0, 0, ""), "").is_empty(), "new baseline");
-        assert!(t.on_payload(&cs2("1", "1", "b", 12, 3, 0, ""), "").is_empty(), "new map");
-        assert!(t.on_payload(&cs2("1", "1", "b", 0, 0, 0, ""), "").is_empty(), "counters down");
-        assert_eq!(t.on_payload(&cs2("1", "1", "b", 1, 1, 0, ""), ""), ["kill"]);
+        t.on_payload(&cs2("1", "1", "a", 3, 0, 0, ""), "t");
+        assert!(t.on_payload(&cs2("1", "2", "a", 9, 4, 0, ""), "t").is_empty(), "someone else");
+        assert!(t.on_payload(&cs2("1", "1", "a", 9, 0, 0, ""), "t").is_empty(), "new baseline");
+        assert!(t.on_payload(&cs2("1", "1", "b", 12, 3, 0, ""), "t").is_empty(), "new map");
+        assert!(t.on_payload(&cs2("1", "1", "b", 0, 0, 0, ""), "t").is_empty(), "counters down");
+        assert_eq!(t.on_payload(&cs2("1", "1", "b", 1, 1, 0, ""), "t"), ["kill"]);
     }
 
     #[test]
     fn cs2_rejects_missing_null_non_string_and_wrong_tokens() {
-        let base = cs2("1", "1", "a", 0, 0, 0, "");
+        let base = cs2("1", "1", "a", 0, 0, 0, "").replace(r#""auth":{"token":"t"},"#, "");
         let with =
             |auth: &str| base.replace(r#"{"provider""#, &format!(r#"{{"auth":{auth},"provider""#));
         let mut t = Cs2Tracker::default();
@@ -1227,6 +1253,8 @@ mod tests {
         assert!(t.prev.is_none(), "non-string token must be rejected");
         assert!(t.on_payload(&with(r#"{"token":"nope"}"#), "secret").is_empty());
         assert!(t.prev.is_none(), "a wrong token changes nothing");
+        assert!(t.on_payload(&with(r#"{"token":""}"#), "").is_empty());
+        assert!(t.prev.is_none(), "no token of our own means no auth, not open access");
         t.on_payload(&with(r#"{"token":"secret"}"#), "secret");
         assert!(t.prev.is_some());
         t.on_payload("not json", "secret");
@@ -1234,10 +1262,40 @@ mod tests {
     }
 
     #[test]
+    fn cs2_bomb_plant_fires_while_dead_from_the_start() {
+        let mut t = Cs2Tracker::default();
+        assert!(t.on_payload(&cs2("1", "2", "a", 0, 0, 0, ""), "t").is_empty());
+        assert_eq!(t.on_payload(&cs2("1", "2", "a", 0, 0, 0, "planted"), "t"), ["bomb_planted"]);
+        assert!(t.on_payload(&cs2("1", "2", "b", 0, 0, 0, "planted"), "t").is_empty(), "new map");
+    }
+
+    #[test]
+    fn cs2_absurd_counters_are_clamped() {
+        let mut t = Cs2Tracker::default();
+        t.on_payload(&cs2("1", "1", "a", 0, 0, i64::MIN, ""), "t");
+        t.on_payload(&cs2("1", "1", "a", i64::MAX, 0, i64::MAX, ""), "t");
+        assert_eq!(t.round_kills.len(), MAX_NEW_KILLS);
+    }
+
+    #[test]
     fn http_body_is_read_by_content_length() {
         let req = b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhelloEXTRA";
-        assert_eq!(read_body(&mut &req[..]).unwrap(), "hello");
-        assert!(read_body(&mut &b"GET / HTTP/1.1\r\n"[..]).is_err());
+        let (stop, later) = (AtomicBool::new(false), Instant::now() + Duration::from_secs(60));
+        assert_eq!(read_body(&mut &req[..], &stop, later).unwrap(), "hello");
+        assert!(read_body(&mut &b"GET / HTTP/1.1\r\n"[..], &stop, later).is_err());
+    }
+
+    #[test]
+    fn http_requests_are_bounded_in_time_and_header_size() {
+        let req = b"POST / HTTP/1.1\r\nContent-Length: 0\r\n\r\n";
+        let (stop, later) = (AtomicBool::new(false), Instant::now() + Duration::from_secs(60));
+        assert!(read_body(&mut &req[..], &stop, Instant::now()).is_err(), "past the deadline");
+        stop.store(true, Ordering::Relaxed);
+        assert!(read_body(&mut &req[..], &stop, later).is_err(), "stopping");
+        stop.store(false, Ordering::Relaxed);
+        let long = vec![b'a'; MAX_HEAD + 1];
+        let error = read_body(&mut &long[..], &stop, later).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
@@ -1287,6 +1345,16 @@ mod tests {
         assert!(!dl_banner("Kill Streak!"));
         assert!(!dl_banner("Haze killed Seven"));
         assert!(!dl_banner(""));
+    }
+
+    #[test]
+    fn dl_stuck_banner_fires_once() {
+        let (mut t, now, win) = (DlTracker::default(), Instant::now(), Duration::from_secs(10));
+        assert_eq!(t.on_text("you killed A", now, win), ["kill"]);
+        for n in 1..60 {
+            let later = now + Duration::from_secs(n);
+            assert!(t.on_text("you killed A", later, win).is_empty(), "fired again at {n}s");
+        }
     }
 
     #[test]
@@ -1396,16 +1464,33 @@ mod tests {
     }
 
     #[test]
+    fn oversized_replays_are_not_read() {
+        let path = std::env::temp_dir().join(format!("zc-capped-{}.rec", std::process::id()));
+        std::fs::write(&path, b"12345").unwrap();
+        assert_eq!(read_capped(&path, 5).unwrap(), b"12345");
+        assert!(read_capped(&path, 4).is_err());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn feeds_run_only_for_games_that_are_on_and_named() {
         let mut s = Settings::default();
-        assert!(Key::for_game(&s, AutoGame::Cs2, None).is_none(), "profile switch is off");
+        let cs2 = Some(r"D:\Games\cs2.exe");
+        s.auto_clips.cs2_token = "t".into();
+        assert!(Key::for_game(&s, AutoGame::Cs2, cs2).is_none(), "profile switch is off");
         s.profiles.games[0].auto_clips.enabled = true;
-        let key = Key::for_game(&s, AutoGame::Cs2, None).unwrap();
+        assert!(Key::for_game(&s, AutoGame::Cs2, None).is_none(), "game not running");
+        let other = Some(r"D:\Games\aces.exe");
+        assert!(Key::for_game(&s, AutoGame::Cs2, other).is_none(), "another game is running");
+        s.auto_clips.cs2_token.clear();
+        assert!(Key::for_game(&s, AutoGame::Cs2, cs2).is_none(), "no token");
+        s.auto_clips.cs2_token = "t".into();
+        let key = Key::for_game(&s, AutoGame::Cs2, cs2).unwrap();
         assert_eq!(key.events, ["multi_kill", "ace", "mvp", "bomb_defused"]);
         s.auto_clips.enabled = false;
-        assert!(Key::for_game(&s, AutoGame::Cs2, None).is_none(), "master switch is off");
+        assert!(Key::for_game(&s, AutoGame::Cs2, cs2).is_none(), "master switch is off");
         s.auto_clips.enabled = true;
-        assert!(Key::for_game(&s, AutoGame::WarThunder, None).is_none(), "no aces.exe profile");
+        assert!(Key::for_game(&s, AutoGame::WarThunder, other).is_none(), "no aces.exe profile");
 
         // Siege profiles keyed by RainbowSix_Vulkan.exe or RainbowSix_BE.exe are found too.
         s.profiles.games.retain(|g| !g.exe.eq_ignore_ascii_case("RainbowSix.exe"));
