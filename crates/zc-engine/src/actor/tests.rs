@@ -1063,6 +1063,68 @@ fn game_mode_captures_a_profiled_game_window_only() {
     engine.shutdown();
 }
 
+/// A video source whose window is smaller every time capture starts again.
+struct ResizingVideo {
+    starts: u32,
+}
+
+impl VideoSource for ResizingVideo {
+    fn start(
+        &mut self,
+        _: &VideoStart,
+        _: SharedSink,
+        _: Emit<HealthEvent>,
+    ) -> Result<Codec, SourceError> {
+        self.starts += 1;
+        Ok(Codec::Hevc)
+    }
+    fn format(&self) -> Option<TrackInfo> {
+        let width = 1920 - 2 * self.starts;
+        Some(TrackInfo {
+            track: TrackId::Video,
+            label: "Video".into(),
+            kind: TrackKind::Video { codec: Codec::Hevc, width, height: 1080, fps: 60 },
+            codec_private: Vec::new(),
+        })
+    }
+    fn stop(&mut self) {}
+    fn request_keyframe(&mut self) {}
+    fn screenshot(&mut self, _: &Path) -> Result<(), SourceError> {
+        Err(SourceError::Unsupported("none".into()))
+    }
+}
+
+#[test]
+fn a_recording_stops_when_capture_resumes_in_another_size() {
+    let dir = std::env::temp_dir().join(format!("zeroclip-resize-{}", std::process::id()));
+    let mut settings = Settings::default();
+    settings.dvr.storage = DvrStorage::Ram;
+    settings.profiles.games.iter_mut().for_each(|game| game.session_recording = false);
+    settings.recording.output_dir = Some(dir.clone());
+    let input = FakeInput::default();
+    let ports = Ports {
+        input: Some(Box::new(input.clone())),
+        video: Some(Box::new(ResizingVideo { starts: 0 })),
+        ..Ports::default()
+    };
+    let (engine, _) = spawn_in(settings, ports);
+    wait_for(&engine, |e| matches!(e, EngineEvent::Status(_)));
+    let emit = input.0.lock().unwrap().clone().expect("input started");
+    emit(OsEvent::Foreground { pid: 42, hwnd: 100, exe: CS2.into(), fullscreen: false });
+    wait_for_focus(&engine, CS2, true);
+    engine.send(Command::ToggleRecording).unwrap();
+    wait_for(&engine, |e| matches!(e, EngineEvent::RecordingStarted { .. }));
+    emit(OsEvent::Foreground { pid: 7, hwnd: 900, exe: DISCORD.into(), fullscreen: false });
+    wait_for(&engine, |e| matches!(e, EngineEvent::Status(s) if !s.capturing));
+    emit(OsEvent::Foreground { pid: 42, hwnd: 100, exe: CS2.into(), fullscreen: false });
+    wait_for(
+        &engine,
+        |e| matches!(e, EngineEvent::Warning(m) if m.ends_with("the recording was stopped.")),
+    );
+    engine.shutdown();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Focus `exe` as `pid` on the synthetic input, and wait until the engine has handled it.
 fn focus_app(
     engine: &EngineHandle,
