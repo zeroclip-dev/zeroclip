@@ -912,7 +912,7 @@ fn parse_shimgen_target(help: &str) -> Option<PathBuf> {
 }
 
 /// Kills `pid` and its child processes on Windows without blocking the caller.
-fn kill_pid_tree(pid: u32) {
+fn kill_pid_tree(pid: u32) -> Option<Child> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -920,23 +920,30 @@ fn kill_pid_tree(pid: u32) {
         let taskkill = Path::new(&root).join("System32").join("taskkill.exe");
         // Non-blocking spawn: `CancelToken::cancel` may be invoked on the UI thread, and on
         // Windows dropping the `Child` handle closes it without leaving a zombie process.
-        let _ = Command::new(taskkill)
+        Command::new(taskkill)
             .args(["/F", "/T", "/PID"])
             .arg(pid.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .creation_flags(0x0800_0000)
-            .spawn();
+            .spawn()
+            .ok()
     }
     #[cfg(not(windows))]
-    let _ = pid;
+    {
+        let _ = pid;
+        None
+    }
 }
 
 /// Kills `child` and everything it started. A shim (Chocolatey) runs the real tool as a child, and
 /// that one keeps the pipes open after the shim dies.
 fn kill_tree(child: &mut Child) {
-    kill_pid_tree(child.id());
+    // Wait for `taskkill`: killing the parent first leaves it no tree to walk.
+    if let Some(mut taskkill) = kill_pid_tree(child.id()) {
+        let _ = taskkill.wait();
+    }
     // Also covers a failed taskkill, and non-Windows builds.
     let _ = child.kill();
 }
