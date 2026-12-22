@@ -185,6 +185,12 @@ pub fn local_kills(round: &Round) -> Vec<(u32, bool)> {
 /// Maximum decompressed bytes read from a single replay file (256 MiB), guarding against bombs
 /// while comfortably covering full-length ranked/overtime rounds (commonly 60–90+ MiB).
 const MAX_DECOMPRESSED: usize = 256 << 20;
+/// Largest `.rec` file worth reading: real ones stay well under this.
+pub const MAX_FILE_BYTES: u64 = 128 << 20;
+/// Most players and kills kept for one round; far above any real match, so a crafted file cannot
+/// make the duplicate checks quadratic.
+const MAX_PLAYERS: usize = 64;
+const MAX_KILLS: usize = 1024;
 /// Maximum consecutive false `ZSTD_MAGIC` hits before giving up.
 const MAX_BAD_MAGICS: usize = 32;
 
@@ -275,15 +281,17 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 struct Cursor<'a> {
     b: &'a [u8],
     pos: usize,
+    /// Bytes [`Cursor::seek`] may still search.
+    budget: usize,
 }
 
 impl<'a> Cursor<'a> {
     fn new(b: &'a [u8]) -> Self {
-        Self { b, pos: 0 }
+        Self { b, pos: 0, budget: usize::MAX }
     }
 
     fn at(b: &'a [u8], pos: usize) -> Self {
-        Self { b, pos }
+        Self { b, pos, budget: usize::MAX }
     }
 
     fn take(&mut self, n: usize) -> Option<&'a [u8]> {
@@ -321,8 +329,11 @@ impl<'a> Cursor<'a> {
 
     /// Advance to just past the next occurrence of `pattern`.
     fn seek(&mut self, pattern: &[u8]) -> Option<()> {
-        let i = find(&self.b[self.pos..], pattern)?;
-        self.pos += i + pattern.len();
+        let rest = &self.b[self.pos..];
+        let hay = &rest[..rest.len().min(self.budget)];
+        let found = find(hay, pattern).map(|i| i + pattern.len());
+        self.budget -= found.unwrap_or(hay.len());
+        self.pos += found?;
         Some(())
     }
 }
@@ -390,6 +401,7 @@ fn read_header(c: &mut Cursor) -> Result<Header, ReplayError> {
         }
     }
     players.extend(cur.take());
+    players.truncate(MAX_PLAYERS);
 
     let num = |key: &'static str| -> Result<i64, ReplayError> {
         props.get(key).and_then(|v| v.parse().ok()).ok_or(ReplayError::Field(key))
@@ -426,6 +438,14 @@ fn parse_datetime(s: &str) -> Option<i64> {
     let (y, mo, d, h, mi, se) =
         (it.next()??, it.next()??, it.next()??, it.next()??, it.next()??, it.next()??);
     if it.next().is_some() || !(1..=12).contains(&mo) || !(1..=31).contains(&d) {
+        return None;
+    }
+    // Bounds that also keep the arithmetic below from overflowing.
+    if !(1970..=9999).contains(&y)
+        || !(0..24).contains(&h)
+        || !(0..60).contains(&mi)
+        || !(0..=60).contains(&se)
+    {
         return None;
     }
     // Days since 1970-01-01 (Howard Hinnant's days_from_civil).
@@ -467,6 +487,8 @@ struct BodyScanner {
     action_inferred: bool,
     saw_defuser: bool,
     has_profile: bool,
+    /// Shared by every player packet's seeks, so a crafted file cannot rescan the body per marker.
+    seek_budget: usize,
     tail: Vec<u8>,
 }
 
@@ -489,6 +511,7 @@ impl BodyScanner {
             action_inferred: false,
             saw_defuser: false,
             has_profile,
+            seek_budget: MAX_DECOMPRESSED,
             tail: Vec::new(),
         }
     }
@@ -519,11 +542,11 @@ impl BodyScanner {
             match self.phase {
                 Phase::Prep => {
                     let jumped_from_prep =
-                        self.prev_nonzero_clock.is_some_and(|p| new_clock > p + 30);
+                        self.prev_nonzero_clock.is_some_and(|p| new_clock > p.saturating_add(30));
                     if jumped_from_prep || new_clock > 60 {
                         self.phase = Phase::Action;
                         if jumped_from_prep || new_clock > ACTION_SECS {
-                            self.action_secs = (new_clock + 1).clamp(60, 360);
+                            self.action_secs = new_clock.saturating_add(1).clamp(60, 360);
                             self.action_inferred = true;
                         }
                     } else if !self.prep_inferred && (14..=59).contains(&new_clock) {
@@ -533,7 +556,7 @@ impl BodyScanner {
                 }
                 Phase::Action => {
                     if !self.action_inferred && new_clock > ACTION_SECS {
-                        self.action_secs = (new_clock + 1).clamp(60, 360);
+                        self.action_secs = new_clock.saturating_add(1).clamp(60, 360);
                         self.action_inferred = true;
                     }
                     // Fallback post-plant detection if `"0.00"` defuser timer formatting changes.
@@ -568,9 +591,11 @@ impl BodyScanner {
             let rest = &body[i..];
             let at = |p: &[u8]| rest.starts_with(p).then(|| Cursor::at(body, i + p.len()));
             if let Some(mut c) = at(PLAYER) {
+                c.budget = self.seek_budget;
                 if let Some(p) = read_player(&mut c, self.header.code, self.has_profile) {
                     merge_player(&mut self.players, p);
                 }
+                self.seek_budget = c.budget;
             } else if let Some(mut c) = at(TIME) {
                 // `readTime`: the clock is a whole number of seconds left.
                 if self.header.code >= Y8S1
@@ -580,7 +605,7 @@ impl BodyScanner {
                 }
             } else if let Some(mut c) = at(FEEDBACK) {
                 if let (Some(clock_secs), Some((killer, target, headshot))) =
-                    (self.clock, read_kill(&mut c))
+                    (self.clock.filter(|_| self.kills.len() < MAX_KILLS), read_kill(&mut c))
                 {
                     let post_plant = self.phase == Phase::PostPlant;
                     // Dedupe duplicate packets for the same kill within 2 s, without dropping
@@ -696,7 +721,7 @@ fn read_player(c: &mut Cursor, code: i64, has_profile: bool) -> Option<Player> {
 fn merge_player(players: &mut Vec<Player>, p: Player) {
     match players.iter_mut().find(|e| e.username == p.username) {
         Some(e) => e.profile_id = p.profile_id,
-        None if !p.username.is_empty() => players.push(p),
+        None if !p.username.is_empty() && players.len() < MAX_PLAYERS => players.push(p),
         None => {}
     }
 }
@@ -923,6 +948,39 @@ mod tests {
         // Out-of-range clocks saturate instead of underflowing.
         assert_eq!(event_offset_secs(500, None), 45);
         assert_eq!(event_offset_secs(99, Some(500)), 45);
+    }
+
+    #[test]
+    fn hostile_clocks_and_dates_do_not_panic() {
+        let mut body = time_packet(u32::MAX - 1);
+        body.extend(time_packet(u32::MAX));
+        assert!(parse_round(&file("9211553", &body)).is_ok());
+        assert_eq!(parse_datetime("9223372036854775807-01-01-00-00-00"), None);
+        assert_eq!(parse_datetime("2026-01-01-9223372036854775807-00-00"), None);
+    }
+
+    #[test]
+    fn seeks_players_and_kills_are_bounded() {
+        let mut c = Cursor::new(b"aaaaaaXY");
+        c.budget = 4;
+        assert!(c.seek(b"XY").is_none());
+        assert_eq!(c.budget, 0);
+
+        let mut players = Vec::new();
+        for i in 0..=MAX_PLAYERS {
+            merge_player(
+                &mut players,
+                Player { id: 0, profile_id: String::new(), username: i.to_string() },
+            );
+        }
+        assert_eq!(players.len(), MAX_PLAYERS);
+
+        let mut body = time_packet(150);
+        for i in 0..=MAX_KILLS {
+            body.extend(kill_packet("Me", &i.to_string(), false));
+        }
+        let round = parse_round(&file("9211553", &body)).unwrap();
+        assert_eq!(round.kills.len(), MAX_KILLS);
     }
 
     #[test]
