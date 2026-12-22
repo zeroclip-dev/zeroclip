@@ -566,13 +566,20 @@ impl Actor {
                 self.status.watchdog = WatchdogState::Running;
                 self.status.capturing = true;
                 let format = self.ports.video.as_ref().and_then(|video| video.format());
+                let changed = video_format_changed(self.video_track.as_ref(), format.as_ref());
+                // A recording left open while capture was paused has the old size and codec in
+                // its header, so it can't carry the new frames.
+                if changed && self.recording.as_ref().is_some_and(|r| r.id.is_some()) {
+                    self.stop_recording();
+                    self.emit(EngineEvent::Warning(
+                        "The video size or codec changed, so the recording was stopped.".into(),
+                    ));
+                }
                 // Same game, but a new size or codec (window resized, fullscreen toggled): the
                 // buffered GOPs can't share a clip's sample description with the new ones. A
                 // rescue waiting for the dump slot still needs the old footage, as in
                 // `on_capture_focus`.
-                if self.rescue_waiting.is_none()
-                    && video_format_changed(self.video_track.as_ref(), format.as_ref())
-                {
+                if self.rescue_waiting.is_none() && changed {
                     tracing::info!("video format changed; clearing the DVR buffer");
                     self.clear_dvr();
                 }

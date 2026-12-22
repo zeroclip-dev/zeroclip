@@ -178,6 +178,10 @@ impl Settings {
     const MAX_LOADED_BITRATE_KBPS: u32 = 500_000;
     /// Lowest video bitrate a loaded file may ask for, kbit/s. Zero would break the encoder.
     const MIN_LOADED_BITRATE_KBPS: u32 = 100;
+    /// Largest RAM ceiling a loaded file may ask for: the top of the UI's memory limit stepper.
+    const MAX_LOADED_RAM_CEILING_MIB: u32 = 16_384;
+    /// Longest buffer a loaded file may ask for: the UI's 240 minutes.
+    const MAX_LOADED_BUFFER_SECS: u32 = 240 * 60;
 
     /// Pulls numbers read from a hand-edited or damaged settings file into the ranges
     /// [`problems`](Self::problems) enforces, so a bad value can't size a buffer from nonsense
@@ -196,7 +200,12 @@ impl Settings {
             .min_by_key(|b| b.abs_diff(self.audio.bitrate_kbps))
             .unwrap_or(192);
         video.keyframe_interval_ms = video.keyframe_interval_ms.clamp(500, 4_000);
-        self.dvr.ram_ceiling_mib = self.dvr.ram_ceiling_mib.max(64);
+        self.dvr.ram_ceiling_mib =
+            self.dvr.ram_ceiling_mib.clamp(64, Self::MAX_LOADED_RAM_CEILING_MIB);
+        let profiles = &mut self.profiles;
+        for profile in std::iter::once(&mut profiles.default).chain(&mut profiles.games) {
+            profile.buffer_secs = profile.buffer_secs.min(Self::MAX_LOADED_BUFFER_SECS);
+        }
         self.storage.write_chunk_mib = self.storage.write_chunk_mib.clamp(1, 64);
         self.storage.hdd_write_mb_per_sec = self.storage.hdd_write_mb_per_sec.clamp(1, 10_000);
         self.player.volume = self.player.volume.min(100);
@@ -1106,6 +1115,18 @@ storage = \"disk\"
         assert_eq!(s.profiles.games.len(), 1);
         assert_eq!(s.profiles.games[0].buffer_secs, 60);
         assert_eq!(s.profiles.default, ProfileSet::default().default);
+    }
+
+    #[test]
+    fn sanitize_loaded_bounds_the_ram_ceiling_and_buffer_lengths() {
+        let mut s = Settings::default();
+        s.dvr.ram_ceiling_mib = u32::MAX;
+        s.profiles.default.buffer_secs = u32::MAX;
+        s.profiles.games[0].buffer_secs = u32::MAX;
+        s.sanitize_loaded();
+        assert_eq!(s.dvr.ram_ceiling_mib, 16_384);
+        assert_eq!(s.profiles.default.buffer_secs, 14_400);
+        assert_eq!(s.profiles.games[0].buffer_secs, 14_400);
     }
 
     #[test]

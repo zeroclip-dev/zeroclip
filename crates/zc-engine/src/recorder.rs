@@ -28,6 +28,9 @@ use crate::disk_dvr::{DiskClip, DiskPlan, DiskRing};
 /// 5 ms target, so encoder and audio threads never wait long for the lock.
 const SNAPSHOT_CHUNK_BYTES: usize = 4 << 20;
 
+/// Times a disk-mode copy is planned again after the writer lapped its oldest staged GOP.
+const STAGED_RETRIES: u32 = 2;
+
 /// Counters for things that went wrong on the hot path. Read by the engine and
 /// turned into health events / UI warnings off the hot path.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -64,6 +67,8 @@ pub(crate) struct ClipPlan {
     disk: Option<(Arc<DiskRing>, DiskPlan)>,
     /// Where the clip ends, if it isn't at the newest frame.
     until: Option<Hns>,
+    /// The length asked for, to plan again if the copy comes up short.
+    window: Hns,
 }
 
 /// A planned clip after its staged part was copied.
@@ -174,9 +179,33 @@ impl Recorder {
     /// stream, so this copies at most the staging area, and the ring isn't read at all here.
     /// A packet the writer laps during the copy is left out, and the clip starts at the next
     /// keyframe.
+    ///
+    /// In disk mode, losing the oldest staged GOP cuts the clip off from the ring's footage, so
+    /// it is planned and copied again. If that keeps happening, the short clip is kept.
     pub(crate) fn copy_plan(&self, plan: ClipPlan) -> Result<Copied, DvrError> {
+        let (window, until) = (plan.window, plan.until);
+        let (mut copied, mut short) = self.copy_once(plan)?;
+        for _ in 0..STAGED_RETRIES {
+            if !short {
+                break;
+            }
+            // An error here (the buffer was cleared meanwhile) must not lose the copy in hand.
+            match self.plan_clip(window, until).and_then(|plan| self.copy_once(plan)) {
+                Ok(next) => (copied, short) = next,
+                Err(_) => break,
+            }
+        }
+        if short {
+            tracing::warn!("the clip is shorter than asked: the buffer was overwritten mid-copy");
+        }
+        Ok(copied)
+    }
+
+    /// One pass of [`copy_plan`](Self::copy_plan). The flag says the ring's footage had to be
+    /// left out.
+    fn copy_once(&self, plan: ClipPlan) -> Result<(Copied, bool), DvrError> {
         let started = Instant::now();
-        let ClipPlan { staged, disk, until } = plan;
+        let ClipPlan { staged, disk, until, window: _ } = plan;
         let first_staged = staged.packets.iter().find(|p| p.meta.track == TrackId::Video);
         let first_staged = first_staged.map(|p| p.meta.pts);
         let mut longest_hold = Duration::ZERO;
@@ -199,10 +228,14 @@ impl Recorder {
         // resumes. Leave it out rather than cut a clip with a hole in it.
         let staged_whole = clip.video().next().map(|p| p.meta.pts) == first_staged;
         Ok(match disk {
-            Some((ring, plan)) if staged_whole && !plan.is_empty() => {
-                Copied::Disk(DiskClip::new(clip, ring, plan, until))
+            Some((ring, plan)) if !plan.is_empty() => {
+                if staged_whole {
+                    (Copied::Disk(DiskClip::new(clip, ring, plan, until)), false)
+                } else {
+                    (Copied::Ram(clip), true)
+                }
             }
-            _ => Copied::Ram(clip),
+            _ => (Copied::Ram(clip), false),
         })
     }
 
@@ -385,13 +418,13 @@ impl State {
             None => self.dvr.plan_snapshot(window),
         };
         let Some(ring) = &self.disk else {
-            return Ok(ClipPlan { staged: plan(window)?, disk: None, until });
+            return Ok(ClipPlan { staged: plan(window)?, disk: None, until, window });
         };
         let oldest = self.dvr.oldest_pts().ok_or(DvrError::Empty)?;
         let end = until.unwrap_or_else(|| self.dvr.newest_video_end());
         let target = end.saturating_sub(window);
         if oldest <= target {
-            return Ok(ClipPlan { staged: plan(window)?, disk: None, until });
+            return Ok(ClipPlan { staged: plan(window)?, disk: None, until, window });
         }
         let upper = until.map_or(oldest, |end| oldest.min(end));
         let disk = ring.plan(upper, target);
@@ -404,7 +437,7 @@ impl State {
             // `i64::MAX` reaches back to the oldest staged GOP, as `DvrBuffer::resize` does.
             plan(Hns(i64::MAX))?
         };
-        Ok(ClipPlan { staged, disk: Some((Arc::clone(ring), disk)), until })
+        Ok(ClipPlan { staged, disk: Some((Arc::clone(ring), disk)), until, window })
     }
 }
 
@@ -464,8 +497,10 @@ mod tests {
 
     use zc_core::media::Packet;
     use zc_core::testing::SyntheticStream;
+    use zc_mux::pacing::WritePacer;
 
     use super::*;
+    use crate::disk_dvr::Persister;
 
     /// Checks a clip the way a player would: it starts on a keyframe, its video runs on
     /// without a gap, and every packet is the one the stream made, unchanged.
@@ -563,6 +598,41 @@ mod tests {
             stop.store(true, Ordering::Relaxed);
         });
         assert!(clips > 0, "no snapshot succeeded, so nothing was checked");
+    }
+
+    #[test]
+    fn a_lapped_disk_copy_is_planned_again_instead_of_cut_short() {
+        let dir = std::env::temp_dir().join(format!("zc-recorder-lap-{}", std::process::id()));
+        let config = DvrConfig { video_bytes: 400_000, audio_bytes: 200_000 };
+        let recorder = Arc::new(Recorder::new(config));
+        let ring = Arc::new(DiskRing::create(&dir, 10_000_000).expect("ring file"));
+        let mut stream = SyntheticStream::new();
+        for p in stream.take_secs(4) {
+            recorder.push(p.view());
+        }
+        let persister =
+            Persister::start(&recorder, &ring, WritePacer::unlimited()).expect("thread");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ring.oldest_start().is_none() {
+            assert!(Instant::now() < deadline, "nothing reached the ring");
+            thread::sleep(Duration::from_millis(10));
+        }
+        drop(persister);
+        // Staging moves past what the ring got first, so a long clip needs both.
+        for p in stream.take_secs(5) {
+            recorder.push(p.view());
+        }
+        let plan = recorder.plan_clip(Hns::from_secs(60), None).expect("plan");
+        // The writer laps the planned staged GOPs before they are copied.
+        for p in stream.take_secs(2) {
+            recorder.push(p.view());
+        }
+        let copied = recorder.copy_plan(plan).expect("copy");
+        assert!(matches!(copied, Copied::Disk(_)), "the ring's footage was left out");
+        drop(copied);
+        recorder.detach_ring();
+        drop(ring);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
