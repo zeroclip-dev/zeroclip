@@ -489,11 +489,8 @@ pub fn mix_audio_chunk_live(
 /// One small picture of `path` at `at`, `w` x `h` pixels, for the timeline's thumbnails. `None`
 /// when ffmpeg can't make it.
 pub fn still(ffmpeg: &Ffmpeg, path: &Path, at: Hns, w: u32, h: u32) -> Option<Arc<RenderImage>> {
-    let mut cmd = Command::new(&ffmpeg.exe);
-    cmd.args(thumb_args(path, at, w, h)).stdin(Stdio::null()).stderr(Stdio::null());
-    no_window(&mut cmd);
-    let out = cmd.output().ok()?;
-    let buffer = RgbaImage::from_raw(w, h, out.stdout)?;
+    let out = ffmpeg.run_still(&thumb_args(path, at, w, h)).ok()?;
+    let buffer = RgbaImage::from_raw(w, h, out)?;
     Some(Arc::new(RenderImage::new(vec![Frame::new(buffer)])))
 }
 

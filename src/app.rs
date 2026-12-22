@@ -105,6 +105,8 @@ pub struct ZeroClipApp {
     pub clip_menu: Option<(PathBuf, Point<Pixels>)>,
     /// Focus for the open menu, so Esc reaches it.
     pub menu_focus: FocusHandle,
+    /// A clip whose Litterbox upload failed, waiting for a yes to the permanent Catbox one.
+    pub permanent_offer: Option<PathBuf>,
     /// The metadata database (waveform cache). `None` when it couldn't be opened.
     pub store: Option<Arc<Mutex<zc_store::Store>>>,
     pub open_apps: ui::components::open_apps::OpenAppsList,
@@ -284,7 +286,7 @@ impl ZeroClipApp {
         {
             notices.push_front(Notice {
                 level: NoticeLevel::Warning,
-                text: "The editor and thumbnails need ffmpeg. Open Settings > Editor and choose Download ffmpeg, or install your own and set its location there.".into(),
+                text: "The editor and thumbnails need ffmpeg. In Settings, switch to Advanced, open the Advanced section and choose Download ffmpeg, or install your own and set its location there.".into(),
             });
         }
 
@@ -323,6 +325,7 @@ impl ZeroClipApp {
             clips: ui::clips::ClipList::default(),
             share_links,
             clip_menu: None,
+            permanent_offer: None,
             menu_focus: cx.focus_handle(),
             store,
             open_apps: Default::default(),
@@ -396,7 +399,7 @@ impl ZeroClipApp {
         }
     }
 
-    /// Settings > Editor > "Download ffmpeg": fetches the pinned upstream build beside the exe.
+    /// Settings > Advanced > Editor > "Download ffmpeg": fetches the pinned upstream build beside the exe.
     /// Runs only on this click, never at startup.
     pub fn download_ffmpeg(&mut self, cx: &mut Context<Self>) {
         if self.ffmpeg_downloading {

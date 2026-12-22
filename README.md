@@ -8,7 +8,7 @@ beforehand.
 
 Free for personal use, Windows only.
 
-> **Early release (v0.1).** It works well on our PCs but hasn't been tested on many
+> **Early release (v0.2).** It works well on our PCs but hasn't been tested on many
 > other machines yet. If something breaks, please
 > [open an issue](https://github.com/zeroclip-dev/zeroclip/issues).
 
@@ -26,8 +26,8 @@ Free for personal use, Windows only.
 
 ![Player: clip playback with kill and bookmark markers on the timeline](assets/screenshots/player.png)
 
-**Editor.** Trim, split, reorder and mix a clip's tracks without re-encoding. The timeline shows
-thumbnails and each track's waveform.
+**Editor.** Trim, split, reorder and mix a clip's tracks. The timeline shows thumbnails and each
+track's waveform.
 
 ![Editor: preview, timeline with two pieces, waveforms and per-track volume](assets/screenshots/editor.png)
 
@@ -52,10 +52,11 @@ save a clip on their own.
 
 Your clips show up in the **Clips** tab. ZeroClip lives in the system tray while it runs.
 
-ffmpeg, which the editor, thumbnails and smooth-seeking clips use, is not in the installer or the zip (it is
-GPL, so ZeroClip doesn't ship it). ZeroClip asks you to get it: press **Download ffmpeg** in Settings > Editor
-to fetch the pinned upstream build next to ZeroClip (checked against its SHA-256), or install your own and set
-its path there. Recording and saving clips work without it.
+ffmpeg, which the editor, thumbnails and smooth-seeking clips use, is not in the installer or the
+zip (it is GPL, so ZeroClip doesn't ship it). ZeroClip asks you to get it: in **Settings**, switch
+to **Advanced**, open the **Advanced** section and press **Download ffmpeg** under Editor to fetch
+the pinned upstream build next to ZeroClip (checked against its SHA-256), or install your own and
+set its path there. Recording and saving clips work without it.
 
 ## Hotkeys
 
@@ -80,13 +81,15 @@ There are also hotkeys for screenshots, bookmarks and push-to-talk. To change an
   shares (in Deadlock, the kill banner on screen) and never touches the game itself.
 - **Share links.** Right-click a clip and choose **Share link** to upload it to
   [Litterbox](https://litterbox.catbox.moe) and copy a link to it. The file is deleted after
-  3 days. If Litterbox is down, clips up to 200 MB go to [Catbox](https://catbox.moe) instead,
-  and that link never expires. **Shared links** in the Clips tab lists your links and when each
-  one expires.
+  3 days. If Litterbox is down, ZeroClip offers to upload clips up to 200 MB to
+  [Catbox](https://catbox.moe) instead; that link never expires and the file can't be deleted, so
+  nothing is sent there unless you say yes. **Shared links** in the Clips tab lists your links and
+  when each one expires.
 - **Clip library.** Browse clips and screenshots, filter by game, and play them in the built-in
   player.
 - **Editor.** Trim, split, reorder, add black gaps, and set the volume of each track. Exports
-  are near-instant because the video isn't re-encoded.
+  are near-instant when the video is copied as is. A cut that doesn't start on a keyframe, or a
+  black gap, re-encodes the video.
 - **Crash-safe.** If a game crashes, ZeroClip saves what it had and asks whether to keep it. A
   recording cut short by a crash is repaired the next time ZeroClip starts.
 - **Popups that stay out of your clips.** Short notices confirm a saved clip or warn you when

@@ -11,6 +11,8 @@ use gpui::{
 };
 
 use super::clips::Kind;
+use super::components::banner::banner as strip;
+use super::components::button::{button_danger, button_ghost};
 use super::overlay::ToastKind;
 use super::{icons, theme};
 use crate::app::{NoticeLevel, ZeroClipApp};
@@ -139,6 +141,112 @@ fn menu_rule() -> gpui::Div {
     div().h(px(1.)).my(px(4.)).mx(px(6.)).bg(rgb(theme::BORDER_SUBTLE))
 }
 
+/// Uploads `path` in the background and copies the link. `permanent` means Catbox (never expires,
+/// can't be deleted); only the button of [`permanent_banner`] sets it.
+fn share(path: PathBuf, permanent: bool, cx: &mut Context<ZeroClipApp>) {
+    let name = file_name(&path);
+    cx.spawn(async move |this, cx| {
+        let _ = this.update(cx, |app, cx| {
+            app.permanent_offer = None;
+            app.notify(NoticeLevel::Info, format!("Uploading {name}…"));
+            app.show_toast(ToastKind::Sharing { name: name.clone() }, cx);
+            cx.notify();
+        });
+        let file = path.clone();
+        let (result, offer) = cx
+            .background_executor()
+            .spawn(async move {
+                if permanent {
+                    return (zc_destinations::litterbox::upload_permanent(&file), false);
+                }
+                let result = zc_destinations::litterbox::upload(&file);
+                let offer = result.as_ref().is_err_and(|error| {
+                    std::fs::metadata(&file).is_ok_and(|m| {
+                        zc_destinations::litterbox::can_offer_permanent(error, m.len())
+                    })
+                });
+                (result, offer)
+            })
+            .await;
+        let _ = this.update(cx, |app, cx| {
+            match result {
+                Ok(url) => {
+                    tracing::info!(%url, "share link created");
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.clone()));
+                    let lasts = if zc_destinations::litterbox::is_permanent(&url) {
+                        "It doesn't expire."
+                    } else {
+                        "It works for 3 days."
+                    };
+                    app.notify(NoticeLevel::Info, format!("Link copied: {url}. {lasts}"));
+                    app.record_share(name.clone(), url.clone(), cx);
+                    app.show_toast(ToastKind::ShareCopied { url }, cx);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "share upload failed");
+                    let (message, reason) = match error {
+                        zc_destinations::UploadError::TooLarge { .. } => {
+                            let m =
+                                "Clips over 1 GB can't be shared yet. Trim it in the editor first.";
+                            (m.to_string(), m.to_string())
+                        }
+                        other => (format!("Couldn't share {name}: {other}"), other.to_string()),
+                    };
+                    app.notify(NoticeLevel::Error, message);
+                    app.show_toast(ToastKind::ShareFailed { reason }, cx);
+                    if offer {
+                        app.permanent_offer = Some(path);
+                    }
+                }
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+fn file_name(path: &std::path::Path) -> String {
+    path.file_name().map_or_else(|| "clip".to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+/// The strip offering Catbox after a Litterbox upload failed. Nothing is sent until the click.
+pub fn permanent_banner(
+    app: &ZeroClipApp,
+    cx: &mut Context<ZeroClipApp>,
+) -> Option<impl IntoElement> {
+    let name = file_name(app.permanent_offer.as_deref()?);
+    Some(
+        strip()
+            .child(div().flex_1().min_w(px(220.)).font_weight(FontWeight::MEDIUM).child(format!(
+                "Upload {name} to Catbox instead? That link never expires and the file can't be \
+                 deleted."
+            )))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        button_danger("share-permanent", "Upload permanently to Catbox").on_click(
+                            cx.listener(|app, _, _, cx| {
+                                if let Some(path) = app.permanent_offer.take() {
+                                    share(path, true, cx);
+                                }
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(button_ghost("share-permanent-cancel", "Cancel").on_click(cx.listener(
+                        |app, _, _, cx| {
+                            app.permanent_offer = None;
+                            cx.notify();
+                        },
+                    ))),
+            ),
+    )
+}
+
 /// The open menu, if any: watch, edit, show in Explorer, rename, delete.
 pub fn layer(
     app: &ZeroClipApp,
@@ -178,54 +286,7 @@ pub fn layer(
             |app, path, _, cx| app.open_in_editor(path, false, cx),
         ));
         items.push(item("menu-share", Some("link"), "Share link", false, |_app, path, _, cx| {
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "clip".to_string());
-            cx.spawn(async move |this, cx| {
-                let _ = this.update(cx, |app, cx| {
-                    app.notify(NoticeLevel::Info, format!("Uploading {name}…"));
-                    app.show_toast(ToastKind::Sharing { name: name.clone() }, cx);
-                    cx.notify();
-                });
-                let result = cx
-                    .background_executor()
-                    .spawn(async move { zc_destinations::litterbox::upload(&path) })
-                    .await;
-                let _ = this.update(cx, |app, cx| {
-                    match result {
-                        Ok(url) => {
-                            tracing::info!(%url, "share link created");
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.clone()));
-                            let lasts = if zc_destinations::litterbox::is_permanent(&url) {
-                                "It doesn't expire."
-                            } else {
-                                "It works for 3 days."
-                            };
-                            app.notify(NoticeLevel::Info, format!("Link copied: {url}. {lasts}"));
-                            app.record_share(name.clone(), url.clone(), cx);
-                            app.show_toast(ToastKind::ShareCopied { url }, cx);
-                        }
-                        Err(error) => {
-                            tracing::warn!(%error, "share upload failed");
-                            let (message, reason) = match error {
-                                zc_destinations::UploadError::TooLarge { .. } => {
-                                    let m = "Clips over 1 GB can't be shared yet. Trim it in the editor first.";
-                                    (m.to_string(), m.to_string())
-                                }
-                                other => (
-                                    format!("Couldn't share {name}: {other}"),
-                                    other.to_string(),
-                                ),
-                            };
-                            app.notify(NoticeLevel::Error, message);
-                            app.show_toast(ToastKind::ShareFailed { reason }, cx);
-                        }
-                    }
-                    cx.notify();
-                });
-            })
-            .detach();
+            share(path, false, cx)
         }));
         items.push(menu_rule().into_any_element());
         row_count += 3;

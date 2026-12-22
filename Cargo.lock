@@ -5870,7 +5870,6 @@ name = "zc-destinations"
 version = "0.2.0"
 dependencies = [
  "thiserror 2.0.20",
- "zc-core",
 ]
 
 [[package]]

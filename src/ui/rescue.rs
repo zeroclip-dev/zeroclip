@@ -62,10 +62,16 @@ pub fn resolve(path: &Path, choice: RescueChoice) -> (Option<Notice>, bool) {
                 Err(error) => (notice(NoticeLevel::Error, io_text("keep", path, &error)), false),
             }
         }
-        RescueChoice::Discard => match std::fs::remove_file(path) {
-            Ok(()) => (notice(NoticeLevel::Info, "Discarded the rescued footage.".into()), false),
-            Err(error) => (notice(NoticeLevel::Error, io_text("discard", path, &error)), false),
-        },
+        // To the Recycle Bin, so a mis-click can be undone. It needs a full path.
+        RescueChoice::Discard => {
+            match std::path::absolute(path).and_then(|full| zc_win::shell::recycle(&full)) {
+                Ok(()) => {
+                    let text = "Moved the rescued footage to the Recycle Bin.".into();
+                    (notice(NoticeLevel::Info, text), false)
+                }
+                Err(error) => (notice(NoticeLevel::Error, io_text("discard", path, &error)), false),
+            }
+        }
     }
 }
 
@@ -175,7 +181,7 @@ mod tests {
     }
 
     #[test]
-    fn discard_deletes_the_file() {
+    fn discard_takes_the_file_away() {
         let dir = scratch("discard");
         let tmp = dir.join("recovery-2.mp4.tmp");
         std::fs::write(&tmp, b"x").expect("file");
