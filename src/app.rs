@@ -95,6 +95,8 @@ pub struct ZeroClipApp {
     /// Latest status from the engine.
     pub status: EngineStatus,
     pub tab: Tab,
+    /// The tab the player was opened from; its Close button goes back there.
+    pub player_return: Tab,
     /// Newest first.
     pub notices: VecDeque<Notice>,
     pub clips: ui::clips::ClipList,
@@ -309,6 +311,7 @@ impl ZeroClipApp {
             settings,
             status: EngineStatus::default(),
             tab: Tab::Home,
+            player_return: Tab::Clips,
             notices,
             tray,
             quitting: false,
@@ -502,6 +505,9 @@ impl ZeroClipApp {
     pub fn play_clip(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let ffmpeg = self.settings.editor.ffmpeg_path.clone();
         self.screens.player().update(cx, |player, cx| player.open(path, ffmpeg, cx));
+        if self.tab != Tab::Player {
+            self.player_return = self.tab;
+        }
         self.tab = Tab::Player;
         cx.notify();
     }

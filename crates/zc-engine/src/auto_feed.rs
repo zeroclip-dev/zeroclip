@@ -626,6 +626,10 @@ impl DlTracker {
 // Rainbow Six Siege
 // ---------------------------------------------------------------------------
 
+/// Extra tail on Siege clips. A replay only has whole-second round clocks against the round's
+/// start time; on real clips the kill landed up to 4 s after the computed moment.
+const SIEGE_LATE_SLACK_SECS: i64 = 5;
+
 /// One clip batch produced from a Siege round's kills.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SiegeBatch {
@@ -926,7 +930,7 @@ impl Key {
         })
     }
 
-    /// Sends a batch of `(event_id, ago_secs)` pairs to the engine as one clip.
+    /// Sends a batch of `(event_id, ago_secs)` pairs from a Siege replay as one clip.
     fn fire_batch_ago(&self, sink: &Sink, events: &[(&'static str, i64)], full_round: bool) {
         if events.is_empty() {
             return;
@@ -937,7 +941,7 @@ impl Key {
                 .map(|&(id, ago)| (id.to_owned(), Hns::from_secs(ago.max(0))))
                 .collect(),
             before: Hns::from_secs(i64::from(self.before)),
-            after: Hns::from_secs(i64::from(self.after)),
+            after: Hns::from_secs(i64::from(self.after) + SIEGE_LATE_SLACK_SECS),
             full_round,
         });
     }

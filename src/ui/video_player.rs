@@ -990,7 +990,7 @@ impl Render for VideoPlayerView {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.pause(cx);
                                     let _ = this.app.update(cx, |app, cx| {
-                                        app.tab = crate::app::Tab::Clips;
+                                        app.tab = app.player_return;
                                         cx.notify();
                                     });
                                 })),

@@ -583,13 +583,13 @@ impl BodyScanner {
                     (self.clock, read_kill(&mut c))
                 {
                     let post_plant = self.phase == Phase::PostPlant;
-                    // Dedupe duplicate packets for the same kill within 2 s, without dropping
-                    // repeat kills on the same player in respawn modes (TDM/Arcade).
+                    // Siege repeats one kill's packet across several clock seconds (seen 4 s apart
+                    // in a real replay); the window stays short so respawn modes keep repeat kills.
                     if !self.kills.iter().any(|k| {
                         k.killer == killer
                             && k.target == target
                             && k.post_plant == post_plant
-                            && k.clock_secs.abs_diff(clock_secs) <= 2
+                            && k.clock_secs.abs_diff(clock_secs) <= 10
                     }) {
                         let offset_secs = self.offset_for(clock_secs);
                         self.kills.push(Kill {
@@ -840,6 +840,17 @@ mod tests {
         assert_eq!(local_username(&round), Some("Me"));
         // 45 + (180 - 150) = 75; plant at 45 + 80 = 125, then 125 + (44 - 40) = 129
         assert_eq!(local_kills(&round), [(75, true), (129, false)]);
+    }
+
+    #[test]
+    fn a_kill_repeated_across_clock_seconds_counts_once() {
+        let mut body = Vec::new();
+        for clock in [132, 130, 128] {
+            body.extend(time_packet(clock));
+            body.extend(kill_packet("Me", "Other", false));
+        }
+        let round = parse_round(&file("9211553", &body)).unwrap();
+        assert_eq!(round.kills.len(), 1);
     }
 
     #[test]
