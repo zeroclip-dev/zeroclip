@@ -399,7 +399,7 @@ impl ZeroClipApp {
         }
     }
 
-    /// Settings > Editor > "Download ffmpeg": fetches the pinned upstream build beside the exe.
+    /// Settings > Advanced > Editor > "Download ffmpeg": fetches the pinned upstream build beside the exe.
     /// Runs only on this click, never at startup.
     pub fn download_ffmpeg(&mut self, cx: &mut Context<Self>) {
         if self.ffmpeg_downloading {
