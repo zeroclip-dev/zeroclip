@@ -719,9 +719,10 @@ fn read_player(c: &mut Cursor, code: i64, has_profile: bool) -> Option<Player> {
 
 /// r6-dissect merges the packet into the header entry with the same name, else appends.
 fn merge_player(players: &mut Vec<Player>, p: Player) {
+    let full = players.len() >= MAX_PLAYERS;
     match players.iter_mut().find(|e| e.username == p.username) {
         Some(e) => e.profile_id = p.profile_id,
-        None if !p.username.is_empty() && players.len() < MAX_PLAYERS => players.push(p),
+        None if !p.username.is_empty() && !full => players.push(p),
         None => {}
     }
 }
